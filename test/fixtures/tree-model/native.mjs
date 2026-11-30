@@ -61,7 +61,7 @@ export async function nativeFixture(t, script = ({ role }) => minimal[role] ?? '
     mountWriterTools: async agentCtx => { for (const name of ['writer_read', 'writer_finish']) agentCtx.tools.register(defineTool({ name, description: 'Synthetic broker marker; no filesystem access', parameters: {}, output: { schema: { type: 'json' }, render: (_args, result) => [{ type: 'text', text: JSON.stringify(result) }] }, execute: async () => { toolRuns.push(name); return { ok: true }; } })); } });
   const unregister = registerTreeRequestAuthority(business, owner);
   if (fixtureOptions.nativeModels) nativeRecords = new NativeModelRecords(repo, owner);
-  const transport = new DeepSeekTransport({ ledger, artifactDirectory: join(root, 'requests'), provider, modelPolicies: { [model]: ledger.modelPolicy() }, endpoint, allowLocalTestEndpoint: true, timeoutMs: 3000, requestIdentity: options => nativeRequestIdentity(business, ctx.sessions, options), beforeDispatch: options => assertNativeRequestCurrent(ctx, options) });
+  const transport = new DeepSeekTransport({ ledger, artifactDirectory: join(root, 'requests'), provider, modelPolicies: { [model]: ledger.modelPolicy() }, endpoint, allowLocalTestEndpoint: true, timeoutMs: fixtureOptions.requestTimeoutMs ?? 3000, requestIdentity: options => nativeRequestIdentity(business, ctx.sessions, options), beforeDispatch: options => assertNativeRequestCurrent(ctx, options) });
   let closing;
   const shutdown = () => closing ??= (async () => {
     try { await owner.close(); for (const handle of handles) await handle.dispose();
