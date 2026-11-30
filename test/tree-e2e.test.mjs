@@ -13,6 +13,8 @@ import BasicCompaction from '@deepseek-ai/dsh-compaction-basic';
 import { appendPluginRecord } from '@deepseek-ai/dsh-session';
 import { ownedCompactionClass } from '../src/tree/host-context.mjs';
 import { active } from './fixtures/tree-model/native.mjs';
+import { inductionResult } from './fixtures/tree-model/contracts.mjs';
+import { INDUCTION_PROTOCOL } from '../src/tree/induction-prompt.mjs';
 import { digest } from '../src/tree/contracts.mjs';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { correctE01Assignment } from '../scripts/tree-experiment/e01-exercise.mjs';
@@ -20,6 +22,7 @@ import { correctE01Assignment } from '../scripts/tree-experiment/e01-exercise.mj
 const summary = () => ({ summary: { oneLine: '合成事项已整理', status: '合成测试已进行', outputs: [], decisions: [], next: '继续合成测试', pending: [] }, broaden: [], retrospect: { understandings: [], methods: [] } });
 
 const answer = ({ role, input }) => {
+  if (input?.outputProtocol === INDUCTION_PROTOCOL) return inductionResult();
   if (role === 'attribution') return { actions: [{ action: 'continue', nodeId: input.scope.nodeIds[0] }], statusChanges: [] };
   if (role === 'learning') return checkpointResult();
   if (role === 'verification') return emptyVerification();
@@ -348,7 +351,7 @@ test('B7 E01/E05 thirty logical turns, three goals, two native sessions and real
         source: 'assistant_inferred', sourceIds: [user.id] }] });
     }
     if (row.role === 'verification') return emptyVerification();
-    if (row.role === 'consolidation') return summary();
+    if (row.role === 'consolidation') return row.input.outputProtocol === INDUCTION_PROTOCOL ? inductionResult() : summary();
     return '已收到这条合成信息。';
   });
   const first = await f.main('scope-main-one'), second = await f.main('scope-main-two');
@@ -398,7 +401,7 @@ test('B7 E01/E05 thirty logical turns, three goals, two native sessions and real
 });
 
 test('native compaction finishes while a learning checkpoint still owns the same goal', async t => {
-  const f = await integratedFixture(t, row => row.role === 'consolidation' ? summary() : answer(row));
+  const f = await integratedFixture(t, row => row.input?.nativeCompaction ? summary() : answer(row));
   const agent = await f.main('independent-native-compaction');
   const first = await f.turn(agent, '压缩前的合成经历。' + '合成原文。'.repeat(128));
   await f.turn(agent, '另一条原话。' + '模拟文本。'.repeat(64));

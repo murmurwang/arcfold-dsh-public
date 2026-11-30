@@ -23,7 +23,9 @@ import { ConsolidationService } from './consolidation.mjs';
 import { WriterRouter, itemInput } from './learning.mjs';
 import { CheckpointLearningService, LEARNING_CHECKPOINT_TURNS } from './checkpoint-learning.mjs';
 import { CHECKPOINT_LEARNING } from './checkpoint-prompt.mjs';
-import { VerificationService, ConsolidationReflection } from './verification.mjs';
+import { VerificationService } from './verification.mjs';
+import { InductionService } from './induction.mjs';
+import { INDUCTION_PROTOCOL } from './induction-prompt.mjs';
 import { EpisodeSignals, evidenceResolver } from './signals.mjs';
 import { MetricsService } from './metrics.mjs';
 import { SignalReflectionService } from './signal-reflection.mjs';
@@ -97,6 +99,9 @@ class RuntimeContextBuilder extends ContextBuilder {
 
 /** Composition around DSH's existing loop. This scheduler runs owned jobs only;
  * it never follows up a main Agent or invents another human turn. */
+const retiredConsolidation = job => job.role === 'consolidation' && !job.trigger?.nativeCompaction &&
+  job.input?.outputProtocol !== INDUCTION_PROTOCOL;
+
 export class TreeRuntime {
   constructor({ repository, host, createUserMessage, defineTool, modelConfig, ledgerLookup, resourcesFor, artifacts, createWriterOptions,
     jobs, owner, inputTokenCount, tokenCounter, annotations, browserScope, snapshotsFor, followConversationModel = false, nativeModels = false }) {
@@ -125,7 +130,7 @@ export class TreeRuntime {
     // Attribution is already enclosed in the main admission interval. Other
     // roles may overlap on the wire, but commit only between main admissions.
     this.owner.beforeResult = job => job.role === 'attribution' || job.trigger.nativeCompaction ? undefined : this.admissions.acquire(this.shutdown.signal);
-    this.consolidation = new ConsolidationService({ repository, experience: this.experience, contextBuilder: this.builder, jobs: this.jobs });
+    this.consolidation = new ConsolidationService({ repository });
     // Bind background work to the originating durable job rather than to a
     // mutable global selection shared by several conversations.
     const sourceForBackground = (origin = {}) => {
@@ -153,7 +158,7 @@ export class TreeRuntime {
     this.learning = new CheckpointLearningService({ ...common, signals: this.signals });
     this.verification = new VerificationService(common);
     this.signalReflection = new SignalReflectionService({ ...common, learning: this.learning });
-    this.reflection = new ConsolidationReflection({ repository, consolidation: this.consolidation, resolveSource: this.resolveSource, writerRouter: this.writers });
+    this.induction = new InductionService({ ...common, learning: this.learning });
     this.reports = new LocalReports({ repository, resolveSource: this.resolveSource });
     this.metrics = new MetricsService({ repository, experience: this.experience, signals: this.signals, readScope: this.readScope });
     this.attribution = new AttributionService({ repository, sources: this.sources, contextBuilder: this.builder, jobs: this.jobs, modelOwner: this.owner,
@@ -198,7 +203,8 @@ export class TreeRuntime {
       }
     });
     const recovered = await timing.step('recover-model-owner', () => this.owner.recover(job =>
-      job.role !== 'learning' || job.input.outputProtocol === CHECKPOINT_LEARNING || ['submitted', 'unknown'].includes(job.status)));
+      ['submitted', 'unknown'].includes(job.status) || !retiredConsolidation(job) &&
+      (job.role !== 'learning' || job.input.outputProtocol === CHECKPOINT_LEARNING)));
     timing.step('recover-cancel-prepared', () => {
       for (const job of this.repo.list('tree_jobs', j => j.role === 'verification' && !j.input.sourceRecheck &&
           j.input.outputProtocol !== REFLECTION_PROTOCOL && ['queued', 'prepared', 'result_received', 'validated'].includes(j.status))) {
@@ -207,6 +213,9 @@ export class TreeRuntime {
       for (const job of this.repo.list('tree_jobs', j => j.role === 'learning' &&
           j.input.outputProtocol !== CHECKPOINT_LEARNING && ['queued', 'prepared', 'result_received', 'validated'].includes(j.status))) {
         this.jobs.transition(job.id, 'stale', { error: { code: 'LEARNING_PROTOCOL_RETIRED', message: 'Original learning evidence retained after the switch to checkpoints' } });
+      }
+      for (const job of this.repo.list('tree_jobs', j => retiredConsolidation(j) && ['queued', 'prepared', 'result_received', 'validated'].includes(j.status))) {
+        this.jobs.transition(job.id, 'stale', { error: { code: 'CONSOLIDATION_PROTOCOL_RETIRED', message: 'Old consolidation proposals are retained as history' } });
       }
       for (const job of this.repo.list('tree_jobs', j => j.role === 'main' && j.status === 'prepared')) {
         // Native human sessions are never automatically resumed by this worker.
@@ -239,7 +248,8 @@ export class TreeRuntime {
     }
     if (job.role === 'learning' && job.input.outputProtocol !== CHECKPOINT_LEARNING)
       fail('JOB_STALE', 'Legacy learning output is retained for review after upgrading');
-    const services = { learning: this.learning, consolidation: this.reflection, verification: job.input.outputProtocol === REFLECTION_PROTOCOL ? this.signalReflection : this.verification, script_writer: this.writers };
+    if (retiredConsolidation(job)) fail('JOB_STALE', 'Legacy consolidation output is retained as history');
+    const services = { learning: this.learning, consolidation: this.induction, verification: job.input.outputProtocol === REFLECTION_PROTOCOL ? this.signalReflection : this.verification, script_writer: this.writers };
     return services[job.role].applyResult(result, context);
   }
   mainJob(sessionId, nativeTurn) { return this.repo.list('tree_jobs', j => j.role === 'main' && j.trigger.nativeSessionId === sessionId && j.trigger.nativeTurn === nativeTurn)[0]; }
@@ -586,21 +596,6 @@ export class TreeRuntime {
       return { turnId, status, inputCommitted: false, learningIntents: [] };
     });
   }
-  enqueueSummary(plan) {
-    const key = digest([plan.nodeId, plan.sourceWatermark, plan.reason]);
-    const old = this.repo.get('tree_jobs', digest(['model_job', 'consolidation', key])); if (old) return old;
-    // A cross-session departure can be discovered in the same scan as the
-    // idle timeout (or while its summary is already running). Both consolidate
-    // the same batch. Preserve the fallback if the other attempt ended badly.
-    const alternate = { node_leave: 'leave_timeout', leave_timeout: 'node_leave' }[plan.reason];
-    if (alternate) {
-      const alternateKey = digest([plan.nodeId, plan.sourceWatermark, alternate]);
-      const existing = this.repo.get('tree_jobs', digest(['model_job', 'consolidation', alternateKey]));
-      if (existing && !['failed', 'invalid_output', 'stale', 'cancelled'].includes(existing.status)) return existing;
-    }
-    const frozen = this.consolidation.freeze(plan);
-    return this.jobs.enqueue({ role: 'consolidation', key, nodeIds: [plan.nodeId], input: frozen.input, revisionSet: frozen.revisions, config: this.backgroundModelConfig('consolidation', { turnId: plan.throughTurnIds.at(-1), nodeIds: [plan.nodeId] }), trigger: { kind: plan.reason === 'node_leave' ? 'leave_timeout' : plan.reason, modelSourceTurnId: plan.throughTurnIds.at(-1) } });
-  }
   afterCommit(job) {
     if (job?.status !== 'committed') return;
     if (job.trigger.nativeCompaction) return;
@@ -686,7 +681,8 @@ export class TreeRuntime {
     try { this.planScan(); } catch (error) { if (!this.closed) this.diagnostic('scan_planning', error); }
     const ready = [...this.repo.list('tree_jobs', j => j.status === 'prepared' && j.role), ...this.jobs.queued()]
       .filter(job => (job.role !== 'learning' || job.input.outputProtocol === CHECKPOINT_LEARNING) &&
-        (job.role !== 'verification' || job.input.outputProtocol === REFLECTION_PROTOCOL || job.input.sourceRecheck) && !job.trigger?.nativeCompaction);
+        (job.role !== 'verification' || job.input.outputProtocol === REFLECTION_PROTOCOL || job.input.sourceRecheck) &&
+        !job.trigger?.nativeCompaction && !retiredConsolidation(job));
     let started = false;
     for (const job of ready.filter(j => !['main', 'attribution'].includes(j.role))) {
       if (this.workers.size >= 2 || this.workers.has(job.id)) continue;
@@ -702,6 +698,7 @@ export class TreeRuntime {
               if (updated?.status === 'queued') started = true;
             } catch (problem) { this.diagnostic('signal_reflection', problem, { jobId: job.id, nodeId: job.nodeIds[0] }); }
           }
+          if (job.input.outputProtocol === INDUCTION_PROTOCOL && !job.submittedAt) started = true;
         }
         continue;
       }
@@ -724,13 +721,13 @@ export class TreeRuntime {
         reason ||= completed ? 'node_complete' : departure ?? (pending.length >= LEARNING_CHECKPOINT_TURNS ? 'turn_count' : null);
         if (pending.length && reason) {
           this.learning.enqueue(node.id, reason, pending);
-        } else if (!pending.length && (completed || departure)) {
-          if (this.signalReflection.active(node.id)) continue;
-          diagnosticKind = 'summary_plan';
-          reason = completed ? 'node_complete' : departure;
-          const plan = this.consolidation.plan(node.id, reason);
-          if (plan) this.enqueueSummary(plan);
+          continue;
         }
+        if (!node.learnedThroughTurnId || this.signalReflection.active(node.id)) continue;
+        diagnosticKind = 'induction_plan';
+        reason = pending.length ? null : completed ? 'node_complete' : departed.has(node.id) ? 'node_leave' : null;
+        const plan = this.induction.plan(node, reason);
+        if (plan && !this.signalReflection.active(plan.nodeId)) this.induction.enqueue(plan);
       } catch (error) { if (!busy.has(error.code)) this.diagnostic(diagnosticKind, error, { nodeId: node.id, reason }); }
     }
   }

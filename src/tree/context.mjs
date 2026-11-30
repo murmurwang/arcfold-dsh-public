@@ -38,7 +38,7 @@ function selectItem({ item, version, method, previous }, own) {
   const origin = truncated && !method ? [sourceNames[version.sourceKind], validationNames[item.validation]].join('；') + '；' : '';
   const text = truncated ? origin + chars.slice(0, itemBodyLimit - [...origin].length).join('') + `…（已截断，使用 arcfold_read_item 读取条目 ${item.id} 全文）` : body;
   const methodDetail = !truncated && (ownLong ? 'long' : method?.short && !method.long ? 'short' : null);
-  return { id: item.id, type, text, itemVersion: item.activeVersion,
+  return { id: item.id, type, text, itemVersion: item.activeVersion, bodyChars: Math.min(chars.length, itemBodyLimit),
     fullText: !truncated && (!method || Boolean(methodDetail)),
     ...(ownLong ? { ownOnly: true } : {}), ...(methodDetail ? { methodDetail } : {}) };
 }
@@ -51,7 +51,7 @@ export function renderLayer(value) {
     rows.push({ id: rowId, text: rowId + ' ' + type + ' · ' + singleLine(parts.filter(Boolean).join('；')), ...evidence });
   };
   add(id, '目标', [name, statusNames[status], statusOrigins[statusOrigin]]);
-  for (const { id, type, text, fullText: _fullText, ...evidence } of value.items) add(id, type, [text], evidence);
+  for (const { id, type, text, bodyChars: _bodyChars, fullText: _fullText, ...evidence } of value.items) add(id, type, [text], evidence);
   if (value.experience) {
     const { version, oneLine, body } = value.experience, summaryVersion = { nodeId: id, version };
     if (oneLine) add(id + '/概况', '经历概况', [oneLine], { summaryVersion });
@@ -296,6 +296,15 @@ export class ContextBuilder extends DomainService {
       instruction: '这些是同一目标在其他聊天的原话和答复，不代表用户已采纳助手建议。若未覆盖所需经历，用历史工具查证。' };
     return [{ key: 'cross-session:' + digest([...selected].sort()), nodeId: null, version: digest([value, assignments]),
       text: canonicalJson(value), sourceRefs: refs, itemVersions: [], summaryVersions: [], turnAssignments: assignments }];
+  }
+  itemBodyCounts(path) {
+    const own = path.at(-1);
+    const sizes = new Map(path.toReversed().map(nodeId => [nodeId, 0]));
+    for (const row of this.activeItems(path, { includeFacts: true })) {
+      const nodeId = row.item.nodeId;
+      sizes.set(nodeId, sizes.get(nodeId) + selectItem(row, nodeId === own).bodyChars);
+    }
+    return [...sizes].map(([nodeId, chars]) => ({ nodeId, chars }));
   }
   build(nodeIds, role = 'main') {
     const main = role === 'main', paths = nodeIds.map(id => this.repo.ancestors(id)), layers = new Map();

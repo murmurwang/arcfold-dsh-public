@@ -3,8 +3,7 @@ import assert from 'node:assert/strict';
 import { integratedFixture } from './fixtures/tree-integration/native.mjs';
 import { checkpointResult, emptyVerification } from './fixtures/tree-learning/helpers.mjs';
 
-const summary = () => ({ summary: { oneLine: '合成目标已整理', status: '合成进展', outputs: [], decisions: [], next: '', pending: [] },
-  broaden: [], kept: [], retrospect: { understandings: [], methods: [] }, setDown: null });
+import { inductionResult } from './fixtures/tree-model/contracts.mjs';
 
 test('native provider receives the other session’s same-goal answer without sibling history', async t => {
   const f = await integratedFixture(t, (row, runtime) => {
@@ -16,7 +15,7 @@ test('native provider receives the other session’s same-goal answer without si
     }
     if (row.role === 'learning') return checkpointResult();
     if (row.role === 'verification') return emptyVerification();
-    if (row.role === 'consolidation') return summary();
+    if (row.role === 'consolidation') return inductionResult();
     return JSON.stringify(row.body.messages).includes('相册私有') ? '相册独有答复' : '集合、慢行观察、结束收尾';
   });
   // This fixture checks context selection. The attribution deadline has its
@@ -34,7 +33,7 @@ test('native provider receives the other session’s same-goal answer without si
   assert.ok(!request.includes('相册独有答复'));
 });
 
-test('a new session leaving a goal schedules exactly one consolidation per switch', async t => {
+test('a new session leaving a goal schedules exactly one induction per completed departure', async t => {
   const f = await integratedFixture(t, (row, runtime) => {
     if (row.role === 'attribution') {
       const name = row.input.sources.find(s => s.origin === 'user').text.split('：')[0];
@@ -43,7 +42,7 @@ test('a new session leaving a goal schedules exactly one consolidation per switc
     }
     if (row.role === 'learning') return checkpointResult();
     if (row.role === 'verification') return emptyVerification();
-    if (row.role === 'consolidation') return summary();
+    if (row.role === 'consolidation') return inductionResult();
     return '合成答复';
   });
   f.runtime.attribution.timers = { setTimeout: callback => setTimeout(callback, 60_000), clearTimeout };
@@ -55,7 +54,7 @@ test('a new session leaving a goal schedules exactly one consolidation per switc
   };
   const leaves = () => f.repo.list('tree_jobs', job => job.role === 'consolidation');
   const check = expected => {
-    assert.deepEqual(leaves().map(job => [job.nodeIds[0], job.input.summaryPlan.reason, job.status]).sort(),
+    assert.deepEqual(leaves().map(job => [job.nodeIds[0], job.trigger.reason, job.status]).sort(),
       expected.map(id => [id, 'node_leave', 'committed']).sort());
     assert.equal(f.requests.filter(request => request.role === 'consolidation').length, expected.length);
   };
@@ -66,8 +65,10 @@ test('a new session leaving a goal schedules exactly one consolidation per switc
   const [y] = (await turn(b, '乙：第一轮')).nodeIds;
   assert.notEqual(x, y);
   check([x]);
-  assert.deepEqual(leaves()[0].input.summaryPlan.throughTurnIds, [first.id, second.id, third.id]);
-  assert.equal(f.runtime.builder.glance(f.repo.get('tree_nodes', x)).oneLine, '合成目标已整理');
+  const learning = f.repo.list('tree_jobs', job => job.role === 'learning' && job.nodeIds[0] === x)[0];
+  assert.deepEqual(learning.input.turns.map(row => row.turnId), [first.id, second.id, third.id]);
+  assert.equal(leaves()[0].input.induction.turnId, third.id);
+  assert.equal(f.runtime.builder.glance(f.repo.get('tree_nodes', x)).oneLine, '合成概况');
   await turn(b, '乙：第二轮，仍是乙');
   check([x]);
   await turn(a, '甲：第四轮，回到甲');

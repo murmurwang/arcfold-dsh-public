@@ -93,7 +93,7 @@ test('C11 final JSON is parsed exactly; reasoning, incomplete JSON and surroundi
 test('threshold summaries cannot include retrospective proposals', () => {
   const e = envelope('consolidation'); e.trigger.reason = 'threshold'; assert.throws(() => validateOutput('consolidation', full.consolidation, e), { code: 'OUTPUT_THRESHOLD' }); validateOutput('consolidation', minimal.consolidation, e);
 });
-test('consolidation on completing or leaving a goal permits retrospective learning; a threshold summary does not', () => {
+test('archived non-native consolidation results still parse with their recorded trigger', () => {
   const input = envelope('consolidation');
   for (const reason of ['leave_timeout', 'node_leave', 'node_complete']) { input.trigger.reason = reason; assert.deepEqual(validateOutput('consolidation', full.consolidation, input), full.consolidation); }
   const summaryAndPromotion = { ...full.consolidation, retrospect: { understandings: [], methods: [] } };

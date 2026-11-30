@@ -1,6 +1,7 @@
 import { canonicalJson, recordedItemReads } from './contracts.mjs';
 import { CHECKPOINT_LEARNING } from './checkpoint-prompt.mjs';
 import { REFLECTION_PROTOCOL } from './reflection-prompt.mjs';
+import { INDUCTION_PROTOCOL } from './induction-prompt.mjs';
 
 // The frozen job input is also the envelope that validates model output. It
 // carries refs, hashes and bookkeeping that only the program reads. The model
@@ -54,6 +55,18 @@ export function modelView(input) {
     return walk({ ...pick(input, ['role', 'jobId', 'outputProtocol', 'catalog', 'summary', 'episode', 'signalTypes']),
       turns: input.turns.map(turn => pick(turn, ['turnId', 'sources', 'visibleItemIds'])),
       trigger: { reason: input.trigger.reason }, scope: pick(input.scope, ['nodeId', 'path']) });
+  }
+  if (input.role === 'consolidation' && input.outputProtocol === INDUCTION_PROTOCOL) {
+    const understandings = input.understandings.map(item =>
+      pick(item, ['id', 'nodeId', 'version', 'content', 'source', 'subsumed', 'truncated', 'userProtected']));
+    const methods = input.methods.map(item => ({
+      ...pick(item, ['id', 'nodeId', 'version', 'excerpt', 'userProtected']),
+      servesItemId: item.implementation.servesItemId,
+      hasHooks: item.implementation.hooks.length > 0,
+      hasScripts: item.implementation.scripts.length > 0,
+    }));
+    return { ...pick(input, ['role', 'jobId', 'outputProtocol', 'nodes']),
+      trigger: { reason: input.trigger.reason }, understandings, methods };
   }
   if (input.role === 'verification' && input.outputProtocol === REFLECTION_PROTOCOL) {
     const candidates = new Map(input.catalog.map(item => [item.id, item.version]));

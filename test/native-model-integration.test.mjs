@@ -6,7 +6,8 @@ import { defineTool } from '@deepseek-ai/dsh-tools';
 import { TreeRepository } from '../src/tree/repository.mjs';
 import { TreeJobs } from '../src/tree/jobs.mjs';
 import { nativeModelConfig } from '../src/tree/native-models.mjs';
-import { envelope } from './fixtures/tree-model/contracts.mjs';
+import { envelope, inductionResult, minimal } from './fixtures/tree-model/contracts.mjs';
+import { INDUCTION_PROTOCOL } from '../src/tree/induction-prompt.mjs';
 
 const first = { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'off' };
 const second = { provider: 'synthetic-other', model: 'synthetic-other-model' };
@@ -14,8 +15,7 @@ function reply({ role, input }) {
   if (role === 'attribution') return { actions: [{ action: 'continue', nodeId: input.scope.nodeIds[0] }], statusChanges: [] };
   if (role === 'learning') return checkpointResult();
   if (role === 'verification') return emptyVerification();
-  if (role === 'consolidation') return { summary: { ...checkpointResult().summary, outputs: [], decisions: [] },
-    broaden: [], retrospect: { understandings: [], methods: [] } };
+  if (role === 'consolidation') return input.outputProtocol === INDUCTION_PROTOCOL ? inductionResult() : minimal.consolidation;
   return '合成回复';
 }
 

@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { bootstrapFixture } from './fixtures/tree-integration/bootstrap.mjs';
 import { checkpointResult, emptyVerification } from './fixtures/tree-learning/helpers.mjs';
+import { inductionResult, minimal } from './fixtures/tree-model/contracts.mjs';
+import { INDUCTION_PROTOCOL } from '../src/tree/induction-prompt.mjs';
 import { digest } from '../src/tree/contracts.mjs';
 
 async function checkpoint(fixture, turn) {
@@ -68,8 +70,7 @@ test('two conversations do not exchange their background model choices', async t
     if (role === 'attribution') return { actions: [{ action: 'create', name: input.sources.find(source => source.role === 'user').text }], statusChanges: [] };
     if (role === 'learning') return checkpointResult();
     if (role === 'verification') return emptyVerification();
-    if (role === 'consolidation') return { summary: { ...checkpointResult().summary, outputs: [], decisions: [] },
-      broaden: [], retrospect: { understandings: [], methods: [] } };
+    if (role === 'consolidation') return input.outputProtocol === INDUCTION_PROTOCOL ? inductionResult() : minimal.consolidation;
     return '合成回复';
   };
   const fixture = await bootstrapFixture(t, answer, { webOnly: true, desktop: true, webMainModel: 'deepseek-v4-pro' });
