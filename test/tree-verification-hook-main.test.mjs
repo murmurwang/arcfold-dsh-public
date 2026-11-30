@@ -1,17 +1,31 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { integratedFixture } from './fixtures/tree-integration/native.mjs';
-import { emptyLearning, emptyVerification } from './fixtures/tree-learning/helpers.mjs';
+import { checkpointResult } from './fixtures/tree-learning/helpers.mjs';
+import { minimal } from './fixtures/tree-model/contracts.mjs';
+import { REFLECTION_PROTOCOL } from '../src/tree/reflection-prompt.mjs';
 import { method } from './fixtures/tree-domain/helpers.mjs';
 import { ItemService } from '../src/tree/items.mjs';
 
 test('a verified harden reminder reaches the next main request only in its method scope', async t => {
   const reminder = '交付草稿前逐项核对合成清单。';
-  let createGoal = '整理草稿', verification = emptyVerification();
+  let createGoal = '整理草稿', methodId, longItemId, readNext = false, verify = true;
   const f = await integratedFixture(t, ({ role, input }) => {
     if (role === 'attribution') return { actions: [createGoal ? { action: 'create', name: createGoal } : { action: 'continue', nodeId: input.scope.nodeIds[0] }], statusChanges: [] };
-    if (role === 'learning') return emptyLearning();
-    if (role === 'verification') return verification;
+    if (role === 'learning') return checkpointResult({ signals: verify ? input.turns.filter(turn =>
+      turn.sources.some(source => source.role === 'user' && source.text.includes('请核对清单'))).map(turn =>
+      ({ type: 'remind_method', turnId: turn.turnId, sourceId: turn.sources.find(source => source.role === 'user').id })) : [] });
+    if (role === 'verification' && input.outputProtocol === REFLECTION_PROTOCOL) {
+      const [signal] = input.signals;
+      return { attributions: input.signals.map(entry => ({ signalId: entry.id, itemId: methodId, followed: false, reason: '答复漏了核对清单' })),
+        fixes: [{ op: 'harden', itemId: methodId, itemVersion: 1, signalIds: [signal.id], reason: '合成答复漏做核对',
+          sourceIds: [signal.sourceId], detail: { hooks: [{ moment: 'user_message', action: 'add_context', conditions: [], message: reminder }] } }], notes: [] };
+    }
+    if (role !== 'main') return minimal[role];
+    if (readNext) {
+      readNext = false;
+      return { tool: { id: 'reflection-read-long', name: 'arcfold_read_item', args: { itemId: longItemId } } };
+    }
     return '合成答复。';
   });
   const agent = await f.main('harden-main'), first = await f.turn(agent, '整理草稿。');
@@ -21,17 +35,27 @@ test('a verified harden reminder reaches the next main request only in its metho
   const proposal = { ...method(first.userSourceRefs), hooks: [] };
   const [id] = items.commitLegacyProposal({ requestId: 'fixture-method', expected: {},
     input: { nodeId, understandings: [], methods: [proposal], supplements: [] } }).result.methods.itemIds;
+  methodId = id;
+  [longItemId] = items.commitProposal({ requestId: 'fixture-long-fact', expected: {},
+    input: { nodeId, facts: [{ content: '用于检查截断的合成原话。'.repeat(70), source: 'user_expressed', sourceRefs: first.userSourceRefs }] } }).result.facts.itemIds;
   createGoal = null;
-  await f.turn(agent, '修改草稿，请核对清单。');
-  const job = f.runtime.verification.enqueue(nodeId, { reason: 'stagnation' });
-  const evidence = [job.input.effects.at(-1).input[0].id];
-  verification = { ...emptyVerification(),
-    operations: [{ op: 'harden', targetId: id, targetVersion: 1, stage: 'use', reason: '本轮漏做核对', evidence,
-      detail: { hooks: [{ moment: 'turn_end', action: 'remind_user', conditions: [], message: reminder }], scriptRequests: [] } }],
-    verifications: [{ methodId: id, methodVersion: 1, result: 'not_met', opportunityCount: 1, observed: '答复漏了清单', evidence }] };
-  const applied = await f.owner.run(job.id);
+  readNext = true;
+  const withRead = await f.turn(agent, '修改草稿，请核对清单。');
+  const withoutRead = await f.turn(agent, '草稿又修改了，请核对清单。');
+  f.runtime.learning.requestCompaction(nodeId);
+  await f.runtime.idle();
+  const [applied] = f.repo.list('tree_jobs', job => job.input.outputProtocol === REFLECTION_PROTOCOL);
   assert.equal(applied.status, 'committed', JSON.stringify(applied.error));
-  verification = emptyVerification();
+  const { input } = f.requests.find(row => row.input?.outputProtocol === REFLECTION_PROTOCOL);
+  assert.ok(input.turns.every(turn => turn.fullItemIds.includes(methodId) && turn.truncatedItemIds.includes(longItemId)));
+  const readIds = new Map(input.turns.map(turn => [turn.turnId, turn.readItemIds]));
+  assert.ok(readIds.get(withRead.id).includes(longItemId));
+  assert.equal(readIds.get(withoutRead.id).includes(longItemId), false);
+  assert.deepEqual(applied.resultRef.rejected, []);
+  assert.deepEqual(applied.resultRef.attributions.map(row => row.stage), ['用上', '用上']);
+  assert.ok(applied.resultRef.attributions.every(row => row.exposureIds.length));
+  assert.equal(f.repo.list('tree_repairs', row => row.itemId === methodId)[0].stage, '用上');
+  verify = false;
 
   const mainRequests = () => f.requests.filter(row => row.role === 'main');
   const hasReminder = request => request.body.messages.some(m => m.content?.some(block => block.type === 'text' && block.text.includes(reminder)));

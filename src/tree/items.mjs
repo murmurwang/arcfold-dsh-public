@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { REFLECTION_PROTOCOL } from './reflection-prompt.mjs';
 import { array, canonicalJson, digest, fail, integer, oneOf, shape, text, validateLong, validateMethodLink, validateShort, CATEGORIES, LEGACY_CATEGORIES } from './contracts.mjs';
 import { DomainService } from './tree.mjs';
 
@@ -371,15 +372,32 @@ export class ItemService extends DomainService {
       // actual exposure. Its trusted adapter validates every snapshot before
       // any mutation and supplies those exact snapshots for this transaction.
       // No command/model field can provide this authority.
-      const exposure = this.context().reviewExposure?.(input.exposureId) ?? this.repo.get('tree_exposures', input.exposureId);
-      if (!exposure || exposure.kind === 'source_recheck' || exposure.revoked || !exposure.itemVersions.some(v => v.itemId === item.id && v.version === input.version)) fail('EXPOSURE_REQUIRED', 'Review must bind an actual exposure of this version');
+      const reviewContext = this.context(), exposure = input.exposureId
+        ? reviewContext.reviewExposure?.(input.exposureId) ?? this.repo.get('tree_exposures', input.exposureId) : null;
+      const reflection = reviewContext.reflectionJob && this.repo.get('tree_jobs', reviewContext.reflectionJob);
+      if (reviewContext.reflectionJob) {
+        const candidate = reflection?.input?.catalog?.find(row => row.id === item.id);
+        if (reviewContext.actor.role !== 'verification' || reflection?.id !== reviewContext.actor.id ||
+            reflection?.status !== 'validated' || reflection?.input?.outputProtocol !== REFLECTION_PROTOCOL ||
+            input.windowId !== reflection.id || candidate?.version !== input.version || candidate.nodeId !== item.nodeId ||
+            !['rewrite', 'move', 'harden', 'withdraw', 'mark_changed'].includes(input.operation))
+          fail('REFLECTION_AUTHORITY', 'Review requires one validated reflection binding this candidate and version');
+        const frozenRefs = new Set(reflection.input.sources.map(source => canonicalJson(source.ref)));
+        this.refs(input.sourceRefs);
+        if (input.sourceRefs.some(ref => !frozenRefs.has(canonicalJson(ref)))) fail('REFLECTION_SOURCE', 'Review evidence must come from this reflection');
+        this.scoped(item.nodeId);
+      } else if (!exposure || exposure.kind === 'source_recheck' || exposure.revoked ||
+          !exposure.itemVersions.some(v => v.itemId === item.id && v.version === input.version)) {
+        fail('EXPOSURE_REQUIRED', 'Review must bind an actual exposure of this version');
+      }
       this.refs(input.sourceRefs); this.refs(input.opportunityRefs, { required: false });
-      if (item.userProtected && this.context().actor.kind !== 'user' && input.operation !== 'support') fail('USER_PROTECTED', 'A model cannot modify protected content');
-      if (this.context().actor.kind === 'model' && !exposure.nodeIds.some(id => (this.context().nodeIds ?? []).includes(id))) fail('OUT_OF_SCOPE', 'Exposure is outside reviewer scope');
+      if (item.userProtected && reviewContext.actor.kind !== 'user' && input.operation !== 'support') fail('USER_PROTECTED', 'A model cannot modify protected content');
+      if (!reflection && reviewContext.actor.kind === 'model' && !exposure.nodeIds.some(id => (reviewContext.nodeIds ?? []).includes(id))) fail('OUT_OF_SCOPE', 'Exposure is outside reviewer scope');
+      const allowedDestinations = reflection?.input.allowedIds.nodeIds ?? exposure.nodeIds;
       const result = input.opportunityRefs.length ? oneOf(input.result ?? 'unclear', ['met', 'not_met', 'unclear'], 'verification result') : 'unclear';
       const reviewId = digest(['review', item.id, input.version, input.windowId]);
       if ((item.reviews ?? []).some(r => r.id === reviewId)) return { itemId: item.id, duplicateWindow: true };
-      const review = { id: reviewId, version: input.version, windowId: input.windowId, operation: input.operation, result, sourceRefs: input.sourceRefs, opportunityRefs: input.opportunityRefs, exposureId: exposure.id, reason: input.reason };
+      const review = { id: reviewId, version: input.version, windowId: input.windowId, operation: input.operation, result, sourceRefs: input.sourceRefs, opportunityRefs: input.opportunityRefs, exposureId: exposure?.id ?? null, ...(reflection ? { reflectionJobId: reflection.id } : {}), reason: input.reason };
       let updates = { reviews: [...(item.reviews ?? []), review] };
       if (input.operation === 'support') {
         const supportingNodes = new Set(); const observedSources = new Set();
@@ -400,7 +418,7 @@ export class ItemService extends DomainService {
         this.node(input.toNodeId); const ancestors = this.repo.ancestors(item.nodeId).map(n => n.id), chain = item.originChain ?? [item.originNodeId];
         if (input.operation === 'promote' && (input.toNodeId === item.nodeId || !ancestors.includes(input.toNodeId))) fail('INVALID_PROMOTION', 'Promotion is restricted to ancestors');
         if (input.operation === 'demote' && (input.toNodeId === item.nodeId || !chain.includes(input.toNodeId) || !this.repo.ancestors(input.toNodeId).some(n => n.id === item.nodeId))) fail('INVALID_DEMOTION', 'Demotion requires a recorded origin below current scope');
-        if (input.operation === 'move' && !exposure.nodeIds.includes(input.toNodeId)) fail('OUT_OF_SCOPE', 'Move requires evidence in its target scope');
+        if (input.operation === 'move' && !allowedDestinations.includes(input.toNodeId)) fail('OUT_OF_SCOPE', 'Move requires evidence in its target scope');
         updates = { ...updates, nodeId: input.toNodeId, validation: 'unverified', originChain: [...new Set([...chain, input.toNodeId])] };
         for (const h of this.repo.list('tree_hooks', h => h.methodId === item.id && h.enabled)) this.replace('tree_hooks', h, { scopeNodeId: input.toNodeId });
       } else if (['rewrite', 'harden', 'merge'].includes(input.operation)) {
@@ -412,8 +430,17 @@ export class ItemService extends DomainService {
         }
         const version = item.activeVersion + 1, old = this.version(item.id, item.activeVersion);
         const refs = [...new Map([...old.sourceRefs, ...(merged ? this.version(merged.id, merged.activeVersion).sourceRefs : []), ...input.sourceRefs].map(ref => [canonicalJson(ref), ref])).values()];
-        if (item.kind === 'method') this.#method({ ...input.replacement, ...linkedFields(old.content), sourceRefs: refs }, item.nodeId, { legacy: !old.content.servesItemId, previous: item });
-        else {
+        if (item.kind === 'method') {
+          const previous = this.repo.get('tree_methods', methodId(item.id, item.activeVersion));
+          const disabled = reflection ? previous.hooks.filter(ref =>
+            this.repo.get('tree_hooks', digest(['hook_version', ref.id, ref.version]))?.manuallyDisabled) : [];
+          const link = reflection ? { ...linkedFields(old.content), ...linkedFields(input.replacement) } : linkedFields(old.content);
+          this.#method({ ...input.replacement, ...link, sourceRefs: refs }, item.nodeId, { legacy: !link.servesItemId, previous: item });
+          for (const ref of disabled) {
+            const hook = this.repo.get('tree_hooks', digest(['hook_version', ref.id, version]));
+            if (hook) this.replace('tree_hooks', hook, { enabled: false, manuallyDisabled: true });
+          }
+        } else {
           if (input.operation === 'harden') fail('METHOD_REQUIRED', 'Only methods can be hardened');
           text(input.replacement, 'replacement', 2000);
           this.repo.save('tree_item_versions', { id: versionId(item.id, version), itemId: item.id, version, content: input.replacement, sourceKind: 'assistant_inferred', sourceRefs: refs, supersedes: old.version, reason: input.reason });

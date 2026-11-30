@@ -43,7 +43,8 @@ export class TreeUIService {
     const correctionOwner = intent => rows.find(j => j.role === 'verification' && j.trigger?.intentId === intent.id);
     return rows.filter(j => j.role || (j.kind !== 'learning' || !owner(j)) && (j.kind !== 'verification' || !correctionOwner(j))).map(j => ({ id: j.id, role: j.role ?? j.kind, status: j.status,
       current: (assignment(j) === undefined || assignment(j) === turn.assignmentRevision) && (j.role !== 'learning' || owner(j)?.id === j.id), error: j.error?.code ?? j.error ?? null,
-      rejectedItems: j.rejectedItems ?? [] }));
+      rejectedItems: j.resultRef?.rejected ?? j.rejectedItems ?? [],
+      ...(j.resultRef?.notes?.length ? { notes: j.resultRef.notes } : {}) }));
   }
   page(rows, payload, key) {
     const limit = payload.limit ?? 50; integer(limit, 'limit', 1, 100);
@@ -270,7 +271,7 @@ export class TreeUIService {
     const event = this.repo.get('tree_change_events', receipt.eventIds[0]), ref = { sessionId: 'arcfold-ui:' + this.repo.rootId(), seq: event.ordinal, sha256: digest(event) };
     const id = digest(['ui-repair', receipt.id]);
     this.repo.command('recordUserCorrectionObservation', { requestId: id, expected: {}, input: { receiptId: receipt.id, sourceRefs: [ref] } }, { kind: 'program', id: 'tree-ui' }, () => {
-      this.repo.save('tree_repairs', { id, producerRole: value.producerRole, producerJobId: value.producerJobId, itemId: value.itemId ?? null, itemVersion: value.itemVersion ?? null, stage: 'generate', type: value.type, sourceSignalIds: [], nodeIds: value.nodeIds, reason: value.reason, requestId: receipt.requestId, evidenceRefs: [ref], countsAsError: value.eligible ? null : false, eligibleForDiagnosis: value.eligible, attribution: 'source_bound_observation' }); return { repairId: id };
+      this.repo.save('tree_repairs', { id, producerRole: value.producerRole, producerJobId: value.producerJobId, itemId: value.itemId ?? null, itemVersion: value.itemVersion ?? null, stage: value.producerRole === 'attribution' ? '挂对' : '学到', type: value.type, sourceSignalIds: [], nodeIds: value.nodeIds, reason: value.reason, requestId: receipt.requestId, evidenceRefs: [ref], countsAsError: value.eligible ? null : false, eligibleForDiagnosis: value.eligible, attribution: 'source_bound_observation' }); return { repairId: id };
     });
   }
   requireSubtree(id, scope) { for (const n of this.repo.list('tree_nodes', n => !n.deleted && this.repo.ancestors(n.id).some(a => a.id === id))) this.scoped(n.id, scope); }

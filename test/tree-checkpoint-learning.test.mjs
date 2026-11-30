@@ -86,6 +86,7 @@ test('checkpoint scan responds to leave, idle, completion, and twenty turns', t 
   TreeRuntime.prototype.planScan.call({
     repo: { list: () => nodes },
     consolidation: { departedGoals: () => ['left'], dueGoals: () => ['idle'] },
+    signalReflection: { active: () => false },
     learning: { planCorrections() {}, pendingTurns: id => Array(id === 'count' ? 20 : id === 'less' ? 19 : 1).fill(null), enqueue: (id, reason) => queued.push([id, reason]) },
     diagnostic: (_kind, error) => { throw error; },
   });

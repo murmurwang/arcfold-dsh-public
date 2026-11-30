@@ -39,6 +39,7 @@ function selectItem({ item, version, method, previous }, own) {
   const text = truncated ? origin + chars.slice(0, itemBodyLimit - [...origin].length).join('') + `…（已截断，使用 arcfold_read_item 读取条目 ${item.id} 全文）` : body;
   const methodDetail = !truncated && (ownLong ? 'long' : method?.short && !method.long ? 'short' : null);
   return { id: item.id, type, text, itemVersion: item.activeVersion,
+    fullText: !truncated && (!method || Boolean(methodDetail)),
     ...(ownLong ? { ownOnly: true } : {}), ...(methodDetail ? { methodDetail } : {}) };
 }
 
@@ -50,7 +51,7 @@ export function renderLayer(value) {
     rows.push({ id: rowId, text: rowId + ' ' + type + ' · ' + singleLine(parts.filter(Boolean).join('；')), ...evidence });
   };
   add(id, '目标', [name, statusNames[status], statusOrigins[statusOrigin]]);
-  for (const { id, type, text, ...evidence } of value.items) add(id, type, [text], evidence);
+  for (const { id, type, text, fullText: _fullText, ...evidence } of value.items) add(id, type, [text], evidence);
   if (value.experience) {
     const { version, oneLine, body } = value.experience, summaryVersion = { nodeId: id, version };
     if (oneLine) add(id + '/概况', '经历概况', [oneLine], { summaryVersion });
@@ -324,7 +325,8 @@ export class ContextBuilder extends DomainService {
       }) : null;
       const text = layerRows ? layerText(layerRows) : canonicalJson({ ...value, instruction: '同一节点以最后一份背景为准；旧版中没有继续列出的内容已撤销。' });
       return { key: `node:${node.id}`, nodeId: node.id, version: digest(layerRows ?? value), text,
-        ...(layerRows ? { layerRows, own } : {}),
+        ...(layerRows ? { layerRows, own, truncatedItemVersions: value.items.filter(row => !row.fullText)
+          .map(row => ({ itemId: row.id, version: row.itemVersion })) } : {}),
         sourceRefs: [...rows.flatMap(r => r.version.sourceRefs), ...(summary?.sourceRefs ?? [])],
         itemVersions: rows.map(r => ({ itemId: r.item.id, version: r.item.activeVersion })), summaryVersions: summary ? [{ nodeId: node.id, version: summary.version }] : [] };
     });
@@ -392,7 +394,8 @@ export class ContextBuilder extends DomainService {
       const methodInstructions = snapshot.segments.flatMap(s => (s.layerRows ?? []).filter(row => row.methodDetail)
         .map(row => ({ itemId: row.id, version: row.itemVersion, kind: row.methodDetail })));
       this.repo.save('tree_exposures', { id, invocationId, role: snapshot.role, nodeIds: snapshot.nodeIds, itemVersions: snapshot.itemVersions, visibleItemVersions: visibleVersions, summaryVersions: snapshot.summaryVersions,
-        ...(snapshot.role === 'main' ? { methodInstructions } : {}),
+        ...(snapshot.role === 'main' ? { methodInstructions,
+          truncatedItemVersions: snapshot.segments.flatMap(segment => segment.truncatedItemVersions ?? []) } : {}),
         backgroundNodeIds: [...new Set(snapshot.ancestorPaths.flat())],
         components, renderedHash: messages ? digest(messages) : snapshot.renderedHash, contextKey: snapshot.key, treeRevision: snapshot.treeRevision, modelSessionId: sessionId, boundaryIndex, scopeEpoch: snapshot.scopeEpoch,
         bytes: messages ? backgroundTextBytes(messages.map(m => m.content[0].text)) : snapshot.bytes }); return { exposureId: id };

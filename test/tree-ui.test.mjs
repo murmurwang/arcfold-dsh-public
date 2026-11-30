@@ -17,7 +17,6 @@ import { EpisodeSignals, evidenceResolver } from '../src/tree/signals.mjs';
 import { createTreeHandler, installTreeWeb, treeInvocations } from '../packages/method-ui/src/tree-host.mjs';
 import { digest } from '../src/tree/contracts.mjs';
 import { ItemService } from '../src/tree/items.mjs';
-import { VerificationService } from '../src/tree/verification.mjs';
 import React, { act } from 'react';
 import { JSDOM } from 'jsdom';
 import { createTreeSource } from '../packages/method-ui/src/tree-source.mjs';
@@ -393,22 +392,11 @@ test('a long-only learned method can be edited without inventing a short rule', 
   assert.equal(item.activeVersion, 2); assert.equal(bundle.short, null); assert.equal(bundle.long.steps, '先核对来源，再改写');
 });
 
-test('a verification result for a learned method is shown on its card', async t => {
+test('a historical verification result for a learned method is still shown on its card', async t => {
   const f = uiFixture(t), node = f.create('合成检验方法'); f.asModel('learning', [node]);
   const [id] = f.propose(node, { methods: [method([f.ref])] }).methods.itemIds;
-  const turn = await f.turn(node, '请按这个做法继续'); await f.builder.activate(turn.sessionId, turn.id, { cancelPrevious: () => {} });
-  const invocation = digest(['synthetic-main-invocation', turn.id]);
-  f.repo.command('fixtureMainInvocation', f.cmd({ turnId: turn.id }), { kind: 'program', id: 'fixture' }, () => {
-    f.repo.save('tree_invocations', { id: invocation, jobId: 'fixture-main', role: 'main', nativeSessionId: turn.sessionId, nativeTurn: turn.nativeTurn, nativeStep: 1, ordinal: 1, modelConfigHash: digest('fixture'), promptHash: digest('fixture'), inputHash: digest('fixture'), allowedTools: [], state: 'result_received' }); return {};
-  });
-  f.builder.expose(turn.sessionId, invocation, 1, f.builder.capture(turn.sessionId));
-  const verification = new VerificationService({ repository: f.repo, experience: f.experience, contextBuilder: f.builder, jobs: f.jobs, modelConfig: f.config, clusters: f.clusters });
-  const job = verification.enqueue(node), evidence = job.input.effects.at(-1).input[0].id;
-  const output = { operations: [], missed: [], verifications: [{ methodId: id, methodVersion: 1, result: 'met', observed: '本轮按做法核对了已有决定', opportunityCount: 1, evidence: [evidence] }], formatFixes: [], clusters: [], proposals: { understandings: [], methods: [] }, probes: [] };
-  f.jobs.prepare(job.id); f.jobs.submit(job.id);
-  f.jobs.receive(job.id, { message: { role: 'assistant', content: [{ type: 'text', text: JSON.stringify(output) }] }, nativeLogRef: 'synthetic-ui-verification#1', eventsHash: digest(output) });
-  assert.equal(f.jobs.validate(job.id).status, 'validated');
-  assert.equal(f.jobs.commit(job.id, (result, context) => verification.applyResult(result, context)).status, 'committed');
+  const item = f.repo.get('tree_items', id);
+  f.repo.transaction(() => f.repo.save('tree_items', { ...item, evaluations: [{ version: 1, result: 'met', observed: '本轮按做法核对了已有决定' }] }, item.revision));
   const dom = await domFixture(t, f); await dom.render(React.createElement(TreeView, { source: dom.source })); await dom.click('合成检验方法');
   await act(async () => document.querySelector('.tree-item>summary').click());
   assert.match(document.body.textContent, /达到预期 · 本轮按做法核对了已有决定/);

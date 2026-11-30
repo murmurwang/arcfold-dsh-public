@@ -13,6 +13,7 @@ function scanner(t) {
   const f = learningFixture(t), diagnostics = [], enqueued = [], started = [];
   const runtime = Object.assign(Object.create(TreeRuntime.prototype), {
     closed: false, repo: f.repo, consolidation: f.consolidation, workers: new Map(),
+    signalReflection: { active: () => false },
     learning: { planCorrections() {}, enqueue() {}, pendingTurns: () => [] }, verification: { enqueueCorrection() {} },
     jobs: { queued: () => [], prepare() {}, transition() {} },
     diagnostic: (kind, error, extra = {}) => diagnostics.push({ kind, code: error.code, ...extra }),

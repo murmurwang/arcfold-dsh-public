@@ -189,35 +189,4 @@ export class MetricsService {
       assignedNodeCount, logicalTurns: turns.length, assignedNodesPer100Turns: turns.length >= 100 ? assignedNodeCount * 100 / turns.length : null,
       userStatusChoices: Object.fromEntries(['active', 'paused', 'completed', 'abandoned'].map(status => [status, eligible.filter(o => o.type === 'status' && o.after === status).length])), byType: Object.fromEntries(['created', 'name', 'parentId', 'status'].map(type => [type, eligible.filter(o => o.type === type).length])), observations, valueJudgment: null };
   }
-  stagnation(nodeId) {
-    // Judge whole blocks of ten settled turns. The block's turn ids are the
-    // trigger key, so each block is reviewed at most once instead of once per
-    // later turn.
-    const node = this.repo.get('tree_nodes', nodeId), all = this.turns(nodeId), end = Math.floor(all.length / 10) * 10, turns = all.slice(end - 10, end);
-    if (node?.status !== 'active' || end === 0) return null;
-    const progress = turns.map(t => this.repo.meta().progressEvidence?.[t.id] ?? { turnId: t.id, state: 'unclassified', sourceRefs: this.experience.material(t).sources.map(s => s.ref), confirmedOutputs: [], confirmedDecisions: [] });
-    if (progress.some(p => p.confirmedOutputs.length || p.confirmedDecisions.length)) return null;
-    return { nodeId, turnIds: turns.map(t => t.id), progress, status: 'candidate_only', needsSemanticReview: true };
-  }
-}
-
-export class ReflectionTriggers {
-  constructor({ repository, metrics, clusters, verification, readScope }) { Object.assign(this, { repo: repository, metrics, clusters, verification, readScope }); }
-  once(key, input, enqueue) {
-    const old = this.repo.meta().reflectionTriggers?.[key]; if (old) return this.repo.get('tree_jobs', old.jobId);
-    return this.repo.transaction(() => {
-      const job = enqueue(); this.repo.command('recordReflectionTrigger', { requestId: key, expected: {}, input }, program, () => { const meta = this.repo.meta(); this.repo.save('tree_meta', { ...meta, reflectionTriggers: { ...meta.reflectionTriggers, [key]: { ...input, jobId: job.id } } }, meta.revision); return { jobId: job.id }; }); return job;
-    });
-  }
-  scan(nodeId, options = {}) { return this.readScope ? this.readScope.run(() => this.scanCurrent(nodeId, options)) : this.scanCurrent(nodeId, options); }
-  scanCurrent(nodeId, { summaryId = null, previousWindow = null, currentWindow = null, parentJobId = null } = {}) {
-    const jobs = [];
-    for (const category of CATEGORIES.filter(c => c !== 'proceeded')) { const cluster = this.clusters.candidate(category, signalPolarity(category)); if (cluster) jobs.push(this.once(digest(['reflect-cluster', cluster.id, cluster.revision]), { kind: 'cluster', clusterId: cluster.id }, () => this.verification.enqueue(cluster.nodeId, { reason: 'cluster', clusterIds: [cluster.id], parentJobId }))); }
-    if (summaryId) jobs.push(this.once(digest(['reflect-summary', summaryId]), { kind: 'routine', summaryId }, () => this.verification.enqueue(nodeId, { reason: 'window', summaryId, parentJobId })));
-    const stagnation = this.metrics.stagnation(nodeId);
-    if (stagnation) jobs.push(this.once(digest(['reflect-stagnation', nodeId, stagnation.turnIds]), { kind: 'stagnation', ...stagnation }, () => this.verification.enqueue(nodeId, { reason: 'stagnation', parentJobId })));
-    const trend = this.metrics.compare(previousWindow, currentWindow);
-    if (trend.comparable && trend.notImproved.length) jobs.push(this.once(digest(['reflect-trend', previousWindow.id, currentWindow.id]), { kind: 'trend', previousWindow: previousWindow.id, currentWindow: currentWindow.id, trend }, () => this.verification.enqueue(nodeId, { reason: 'window', summaryId, parentJobId })));
-    return [...new Map(jobs.map(j => [j.id, j])).values()];
-  }
 }
