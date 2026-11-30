@@ -171,6 +171,14 @@ export function validateRecord(kind, record) {
   if (kind === 'tree_exposures') {
     oneOf(record.role, RECORDED_ROLES, 'role'); integer(record.treeRevision, 'treeRevision'); integer(record.boundaryIndex, 'boundaryIndex', 0);
     if (record.backgroundNodeIds !== undefined) array(record.backgroundNodeIds, 'backgroundNodeIds', 100000).forEach(id => text(id, 'background node id', 512));
+    if (record.components !== undefined) {
+      integer(record.bytes, 'background bytes', 0);
+      for (const component of array(record.components, 'background components', 100000)) {
+        shape(component, ['key', 'version', 'textHash']);
+        text(component.key, 'component key', 512); text(component.version, 'component version', 512);
+        if (!/^[a-f0-9]{64}$/.test(component.textHash)) fail('INVALID_RECORD', 'A background component requires a SHA-256 fingerprint');
+      }
+    }
     for (const ref of record.itemVersions) { shape(ref, ['itemId', 'version']); text(ref.itemId, 'itemId', 512); integer(ref.version, 'item version'); }
     for (const ref of record.summaryVersions) { shape(ref, ['nodeId', 'version']); text(ref.nodeId, 'nodeId', 512); integer(ref.version, 'summary version'); }
   }

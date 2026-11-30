@@ -48,6 +48,9 @@ test('continuing after a connection error refreshes a background change between 
   const job = f.runtime.mainJob(agent.session.id, 2), invocation = f.repo.get('tree_invocations', job.invocationIds[0]);
   const exposure = f.repo.list('tree_exposures', e => e.invocationId === invocation.id)[0];
   assert.equal(exposure.contextKey, expected.key);
+  const layers = agent.session.deriveMessages().filter(m => m.source?.layer);
+  assert.ok(layers.some(m => m.content[0].text.includes('更新后的合成概貌')));
+  assert.deepEqual(exposure.visibleItemVersions, expected.itemVersions);
   const headerTools = agent.session.requestHeader().tools.map(t => t.name).sort();
   const wireTools = f.requests.filter(r => r.role === 'main').at(-1).body.tools.map(t => t.name).sort();
   for (const name of ['bash', 'read', 'write', 'edit', 'glob', 'grep']) assert.ok(headerTools.includes(name), name);

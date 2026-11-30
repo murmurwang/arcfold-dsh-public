@@ -89,6 +89,10 @@ test('actual main retry retains the native header tool list', async t => {
   assert.equal(agent.session.snapshotEvents().findLast(e => e.type === 'turn/end').data.reason.kind, 'completed');
   const requests = f.requests.filter(r => r.role === 'main');
   assert.equal(requests.length, 2);
+  assert.deepEqual(requests[0].body.messages, requests[1].body.messages);
+  const layers = agent.session.deriveMessages().filter(m => m.source?.layer);
+  assert.equal(layers.length, 1);
+  assert.equal(layers[0].source.layer.mode, 'full');
   const header = agent.session.requestHeader().tools.map(t => t.name).sort();
   for (const name of ['bash', 'read', 'write', 'edit', 'glob', 'grep']) assert.ok(header.includes(name), name);
   for (const request of requests) assert.deepEqual(request.body.tools.map(t => t.name).sort(), header);

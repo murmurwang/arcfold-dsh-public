@@ -5,6 +5,163 @@ import { TREE_CONTEXT_SOURCE, assertOwnedCompaction } from './host-context.mjs';
 const actor = { kind: 'program', id: 'tree-context' };
 const versionId = (id, version) => digest(['item_version', id, version]);
 const retired = 'arcfold/tree-context-retired';
+const layerFormat = 'lines-v1';
+const layerInstruction = '同一编号以最后一行为准；标为撤回的不再适用。';
+const statusNames = { active: '进行中', paused: '已暂停', completed: '已完成', abandoned: '已放弃' };
+const statusOrigins = { user: '用户设定', model: '助手判断', cascade: '随上级变化' };
+const sourceNames = { user_expressed: '用户表达', assistant_inferred: '助手推断', unknown: '来源未明' };
+const validationNames = { unverified: '未核验', supported: '已有支持', refuted: '已有反证' };
+const singleLine = text => text.replace(/\r\n|[\r\n\u2028\u2029]/g, ' ↵ ');
+const labelled = (label, value) => value ? label + ' ' + value : '';
+const changesHeading = id => id + ' 目标背景更新';
+export const backgroundTextBytes = texts => texts.reduce((size, text) => size + Buffer.byteLength(text), 0);
+
+// Render the selected snapshot. The row id, item version and evidence anchors
+// stay stable when the same facts are sent across several native requests.
+export function renderLayer(value) {
+  const rows = [], { id, name, status, statusOrigin } = value.target;
+  const add = (rowId, type, parts, evidence = {}) => {
+    rows.push({ id: rowId, text: rowId + ' ' + type + ' · ' + singleLine(parts.filter(Boolean).join('；')), ...evidence });
+  };
+  add(id, '目标', [name, statusNames[status], statusOrigins[statusOrigin]]);
+  for (const item of value.understandings) {
+    const previous = item.previous;
+    add(item.id, '理解', [item.content, sourceNames[item.source], validationNames[item.validation],
+      labelled('前一版', previous?.content), labelled('发展依据', previous?.basis)], { itemVersion: item.version });
+  }
+  const methods = new Map(value.rules.map(rule => [rule.id, { version: rule.version, short: rule.text }]));
+  for (const method of value.methods) methods.set(method.id, { ...methods.get(method.id), version: method.version, name: method.name, description: method.description });
+  for (const [itemId, method] of [...methods].sort(([a], [b]) => a.localeCompare(b))) {
+    const s = method.short;
+    add(itemId, '方法', [method.name, method.description, labelled('何时用', s?.situation), labelled('怎样做', s?.action),
+      labelled('依据', s?.basis), labelled('何时不用', s?.notApplicable)], { itemVersion: method.version });
+  }
+  if (value.experience) {
+    const { version, oneLine, body } = value.experience, summaryVersion = { nodeId: id, version };
+    if (oneLine) add(id + '/概况', '经历概况', [oneLine], { summaryVersion });
+    if (body) {
+      const decisions = body.decisions?.map(d => [d.what, d.by === 'user' ? '用户' : '助手', d.when].filter(Boolean).join(' / '));
+      for (const [label, content] of [['做到哪', body.status], ['已有产出', body.outputs?.join('；')],
+        ['已有决定', decisions?.join('；')], ['下一步', body.next], ['待定', body.pending?.join('；')]]) {
+        if (content) add(id + '/' + label, label, [content], { summaryVersion, ownOnly: true });
+      }
+    }
+  }
+  for (const child of value.children) add(id + '/子目标/' + child.id, '子目标', [child.name, statusNames[child.status],
+    statusOrigins[child.statusOrigin], child.possiblySetDown ? '可能已放下' : '', child.oneLine], { ownOnly: true, childId: child.id });
+  for (const probe of value.probes) add(probe.itemId + '/待核对', '待核对', [probe.what],
+    { ownOnly: true, probe: { itemId: probe.itemId, version: probe.version, textHash: digest(probe.what) } });
+  return rows;
+}
+
+function layerText(rows, heading = null) {
+  return [...(heading ? [heading] : []), ...rows.map(row => row.text), layerInstruction].join('\n');
+}
+const sameRow = (row, old) => old && row.text === old.text && row.itemVersion === old.itemVersion;
+
+// The text is stored once, in the actual message. The matching row identities
+// and version numbers let the host interpret deltas without parsing prose.
+function readLayer(nodeId, messages) {
+  if (!messages.length) return null;
+  const rows = new Map();
+  let changeBytes = 0;
+  for (const [index, { source, content }] of messages.entries()) {
+    const mode = index === 0 ? 'full' : 'changes';
+    const text = content[0]?.text, layer = source.layer;
+    if (layer?.format !== layerFormat || layer.mode !== mode || !Array.isArray(layer.rows) || !Array.isArray(source.itemVersions) ||
+        content.length !== 1 || content[0].type !== 'text' || typeof text !== 'string') return null;
+    const lines = text.split('\n');
+    if (lines.pop() !== layerInstruction || (index > 0 && lines.shift() !== changesHeading(nodeId)) || lines.length !== layer.rows.length) return null;
+    const itemVersions = new Map(source.itemVersions.map(v => [v.itemId, v.version]));
+    if (itemVersions.size !== source.itemVersions.length) return null;
+    for (const [index, row] of layer.rows.entries()) {
+      if (!row || typeof row.id !== 'string' || !lines[index].startsWith(row.id + ' ')) return null;
+      const itemVersion = itemVersions.get(row.id);
+      if (row.removed) {
+        if (mode !== 'changes' || itemVersion !== undefined || lines[index] !== row.id + ' 撤回') return null;
+        rows.delete(row.id);
+      } else rows.set(row.id, { ...row, itemVersion, text: lines[index] });
+      itemVersions.delete(row.id);
+    }
+    if (itemVersions.size) return null;
+    if (index > 0) changeBytes += Buffer.byteLength(text);
+  }
+  return { rows, changeBytes };
+}
+
+const componentGroups = messages => {
+  const byKey = new Map();
+  for (const message of messages) {
+    const key = message.source.componentKey;
+    if (!byKey.has(key)) byKey.set(key, []);
+    byKey.get(key).push(message);
+  }
+  return byKey;
+};
+const componentSource = segment => ({ kind: TREE_CONTEXT_SOURCE, componentKey: segment.key, componentVersion: segment.version });
+const textMessage = (source, text) => ({ source, content: [{ type: 'text', text }] });
+function writeLayer(segment, rows, mode) {
+  const itemVersions = rows.filter(row => row.itemVersion !== undefined).map(row => ({ itemId: row.id, version: row.itemVersion }));
+  const source = { ...componentSource(segment), itemVersions,
+    layer: { format: layerFormat, mode, rows: rows.map(({ text, itemVersion, ...row }) => row) } };
+  return textMessage(source, layerText(rows, mode === 'changes' ? changesHeading(segment.nodeId) : null));
+}
+
+/** Plan against the actual session surface, including partial or old layers. */
+export function planTreeContext(snapshot, messages, reusable) {
+  const groups = componentGroups(messages), kept = new Set(), additions = [];
+  for (const segment of snapshot.segments) {
+    const previous = groups.get(segment.key) ?? [];
+    if (segment.layerRows) {
+      const eligible = previous.every(m => reusable(m.source) && (segment.own || !m.source.layer?.rows?.some(row => row.ownOnly)));
+      const previousLayer = eligible && readLayer(segment.nodeId, previous);
+      if (previousLayer) {
+        const currentIds = new Set(segment.layerRows.map(row => row.id));
+        const changes = segment.layerRows.filter(row => !sameRow(row, previousLayer.rows.get(row.id)));
+        for (const id of previousLayer.rows.keys()) if (!currentIds.has(id)) changes.push({ id, text: id + ' 撤回', removed: true });
+        if (!changes.length) { previous.forEach(m => kept.add(m)); continue; }
+        const delta = writeLayer(segment, changes, 'changes');
+        if (previousLayer.changeBytes + Buffer.byteLength(delta.content[0].text) <= Buffer.byteLength(segment.text) / 2) {
+          previous.forEach(m => kept.add(m));
+          additions.push(delta);
+          continue;
+        }
+      }
+      additions.push(writeLayer(segment, segment.layerRows, 'full'));
+      continue;
+    }
+    const eligible = previous.filter(m => (!segment.key.startsWith('cross-session:') || m.source.componentVersion === segment.version) && reusable(m.source));
+    eligible.forEach(m => kept.add(m));
+    const last = eligible.at(-1)?.source;
+    if (last?.componentVersion === segment.version) continue;
+    let text = segment.text, overview;
+    if (segment.key === 'global-overview') {
+      overview = JSON.parse(segment.text).globalOverview;
+      if (last?.overview) {
+        const old = new Map(last.overview.map(row => [row.id, row])), now = new Set(overview.map(row => row.id));
+        const changes = [...overview.filter(row => !old.has(row.id) || canonicalJson(row) !== canonicalJson(old.get(row.id))), ...[...old.values()].filter(row => !now.has(row.id)).map(row => ({ id: row.id, removed: true }))];
+        text = canonicalJson({ globalOverviewChanges: changes, instruction: '只更新这些节点；同一编号以最后一行为准，removed 表示不再列入进行中概貌。' });
+      }
+    }
+    additions.push(textMessage({ ...componentSource(segment), sourceRefs: segment.sourceRefs, itemVersions: segment.itemVersions, summaryVersions: segment.summaryVersions,
+      ...(segment.turnAssignments ? { turnAssignments: segment.turnAssignments } : {}), ...(overview ? { overview } : {}) }, text));
+  }
+  return { retained: messages.filter(m => kept.has(m)), retire: messages.filter(m => !kept.has(m)), additions };
+}
+
+export function visibleTreeItems(snapshot, messages) {
+  const groups = componentGroups(messages), visible = new Map();
+  for (const segment of snapshot.segments) {
+    if (!segment.layerRows) continue;
+    const actual = readLayer(segment.nodeId, groups.get(segment.key) ?? []);
+    if (!actual || actual.rows.size !== segment.layerRows.length || segment.layerRows.some(row => !sameRow(row, actual.rows.get(row.id))))
+      fail('CONTEXT_STALE', 'Full background and changes must reconstruct the current target rows');
+    for (const row of actual.rows.values()) if (row.itemVersion !== undefined) visible.set(row.id, row.itemVersion);
+  }
+  if (visible.size !== snapshot.itemVersions.length || snapshot.itemVersions.some(v => visible.get(v.itemId) !== v.version))
+    fail('CONTEXT_STALE', 'Visible item versions differ from the current selection');
+  return snapshot.itemVersions.map(v => ({ itemId: v.itemId, version: visible.get(v.itemId) }));
+}
 
 export class ContextBuilder extends DomainService {
   constructor(options) { super(options); this.sources = options.sources; this.mounted = new Map(); }
@@ -40,6 +197,7 @@ export class ContextBuilder extends DomainService {
     return summary;
   }
   reusableComponent(source) {
+    if (source.layer) return this.#reusableLayer(source);
     if (!Array.isArray(source.sourceRefs)) return false;
     let available;
     try {
@@ -50,6 +208,35 @@ export class ContextBuilder extends DomainService {
       (source.itemVersions ?? []).every(v => { const item = this.repo.get('tree_items', v.itemId); return item && !item.stale && !['invalid', 'subsumed'].includes(item.lifecycle); }) &&
       (source.turnAssignments ?? []).every(v => { const turn = this.repo.get('tree_turns', v.turnId); return turn?.status === 'settled' && turn.assignmentRevision === v.assignmentRevision && turn.nodeIds.includes(v.nodeId); }) &&
       (source.summaryVersions ?? []).every(v => Boolean(this.summary({ id: v.nodeId, currentSummaryId: digest(['summary', v.nodeId, v.version]) })));
+  }
+  #reusableLayer({ componentKey, layer, itemVersions }) {
+    if (layer.format !== layerFormat || !Array.isArray(layer.rows) || !Array.isArray(itemVersions) || !componentKey?.startsWith('node:')) return false;
+    const nodeId = componentKey.slice('node:'.length), checkedSummaries = new Set();
+    try {
+      for (const { itemId, version } of itemVersions) {
+        const item = this.repo.get('tree_items', itemId), row = this.repo.get('tree_item_versions', versionId(itemId, version));
+        if (item?.nodeId !== nodeId || item.stale || ['invalid', 'subsumed'].includes(item.lifecycle) ||
+            !row || !row.sourceRefs.every(this.resolveSource)) return false;
+      }
+      for (const row of layer.rows) {
+        if (row.removed) continue;
+        if (row.childId) {
+          const child = this.repo.get('tree_nodes', row.childId);
+          if (child?.parentId !== nodeId || child.deleted) return false;
+        }
+        if (row.summaryVersion) {
+          const { nodeId, version } = row.summaryVersion, key = digest(['summary', nodeId, version]);
+          if (!checkedSummaries.has(key) && !this.summary({ id: nodeId, currentSummaryId: key })) return false;
+          checkedSummaries.add(key);
+        }
+        if (row.probe) {
+          const item = this.repo.get('tree_items', row.probe.itemId);
+          if (item?.nodeId !== nodeId || item.lifecycle !== 'active' || !item.probe || item.activeVersion !== row.probe.version ||
+              digest(item.probe.what) !== row.probe.textHash || item.probe.evidenceRefs?.some(ref => !this.resolveSource(ref))) return false;
+        }
+      }
+      return true;
+    } catch { return false; }
   }
   crossSessionSegments(nodeIds, sessionId, currentTurn) {
     const selected = new Set(nodeIds);
@@ -99,9 +286,17 @@ export class ContextBuilder extends DomainService {
         methods: rows.filter(r => r.method?.long).map(({ item, method }) => ({ id: item.id, version: item.activeVersion, name: method.long.name, description: method.long.description })),
         experience: summary ? { version: summary.version, oneLine: summary.oneLine, ...(own ? { body: summary.body } : {}) } : null,
         children: own ? this.repo.list('tree_nodes', n => !n.deleted && n.parentId === node.id).map(n => ({ id: n.id, name: n.name, status: n.status, ...this.glance(n) })).sort((a, b) => a.id.localeCompare(b.id)) : [],
-        probes: own ? this.repo.list('tree_items', i => i.nodeId === node.id && i.lifecycle === 'active' && i.probe).map(i => ({ itemId: i.id, version: i.activeVersion, what: i.probe.what })) : [] };
-      const text = canonicalJson({ ...value, instruction: '同一节点以最后一份背景为准；旧版中没有继续列出的内容已撤销。' });
+        probes: own ? this.repo.list('tree_items', i => i.nodeId === node.id && i.lifecycle === 'active' && i.probe)
+          .filter(i => role !== 'main' || !i.probe.evidenceRefs?.some(ref => !this.resolveSource(ref)))
+          .map(i => ({ itemId: i.id, version: i.activeVersion, what: i.probe.what })) : [] };
+      const layerRows = role === 'main' ? renderLayer(value).map(row => {
+        const child = row.childId && this.repo.get('tree_nodes', row.childId);
+        const childSummary = child && !child.summaryNameStale && this.summary(child);
+        return childSummary?.oneLine ? { ...row, summaryVersion: { nodeId: child.id, version: childSummary.version } } : row;
+      }) : null;
+      const text = layerRows ? layerText(layerRows) : canonicalJson({ ...value, instruction: '同一节点以最后一份背景为准；旧版中没有继续列出的内容已撤销。' });
       return { key: `node:${node.id}`, nodeId: node.id, version: digest(value), text,
+        ...(layerRows ? { layerRows, own } : {}),
         sourceRefs: [...rows.flatMap(r => r.version.sourceRefs), ...(summary?.sourceRefs ?? [])],
         itemVersions: rows.map(r => ({ itemId: r.item.id, version: r.item.activeVersion })), summaryVersions: summary ? [{ nodeId: node.id, version: summary.version }] : [] };
     });
@@ -114,7 +309,8 @@ export class ContextBuilder extends DomainService {
       sourceRefs: this.repo.list('tree_nodes', n => !n.deleted && n.status === 'active').flatMap(n => this.summary(n)?.sourceRefs ?? []), itemVersions: [],
       summaryVersions: this.repo.list('tree_nodes', n => !n.deleted && n.status === 'active').flatMap(n => { const summary = this.summary(n); return summary ? [{ nodeId: n.id, version: summary.version }] : []; }) });
     return { role, nodeIds: [...nodeIds], ancestorPaths: paths.map(p => p.map(n => n.id)), segments, itemVersions, summaryVersions,
-      treeRevision: this.repo.meta().treeRevision, renderedHash: digest(segments), bytes: Buffer.byteLength(segments.map(s => s.text).join('\n')) };
+      treeRevision: this.repo.meta().treeRevision, renderedHash: digest(segments),
+      bytes: role === 'main' ? backgroundTextBytes(segments.map(s => s.text)) : Buffer.byteLength(segments.map(s => s.text).join('\n')) };
   }
   scope(sessionId) { return this.repo.meta().contextSessions?.[sessionId] ?? null; }
   async activate(sessionId, turnId, { cancelPrevious, expectedEpoch } = {}) {
@@ -148,7 +344,7 @@ export class ContextBuilder extends DomainService {
     if (role === 'main') {
       value.segments.push(...this.crossSessionSegments(scope.nodeIds, sessionId, turn));
       value.renderedHash = digest(value.segments);
-      value.bytes = Buffer.byteLength(value.segments.map(s => s.text).join('\n'));
+      value.bytes = backgroundTextBytes(value.segments.map(s => s.text));
     }
     return { ...value, key: digest(value) };
   }
@@ -157,14 +353,17 @@ export class ContextBuilder extends DomainService {
     this.assertCurrent(sessionId, snapshot);
     const mounted = this.mounted.get(sessionId);
     if (mounted && (mounted.snapshotKey !== snapshot.key || mounted.messages.some(m => !this.reusableComponent(m.source)))) fail('CONTEXT_STALE', 'Native projection must be refreshed before exposure');
-    const messages = mounted?.messages, visibleVersions = messages ? [...new Map(messages.flatMap(m => m.source.itemVersions ?? []).map(v => [canonicalJson(v), v])).values()] : snapshot.itemVersions;
+    const messages = mounted?.messages, visibleVersions = mounted?.visibleItemVersions ?? snapshot.itemVersions;
+    const components = messages
+      ? messages.map(m => ({ key: m.source.componentKey, version: m.source.componentVersion, textHash: digest(m.content[0].text) }))
+      : snapshot.segments.map(s => ({ key: s.key, version: s.version, textHash: digest(s.text) }));
     const id = digest(['exposure', invocationId]), existing = this.repo.get('tree_exposures', id);
     if (existing) { if (existing.contextKey !== snapshot.key || existing.revoked) fail('EXPOSURE_CHANGED', 'An invocation cannot change exposure'); return existing; }
     this.repo.command('recordTreeExposure', { requestId: id, expected: {}, input: { invocationId, contextKey: snapshot.key } }, actor, () => {
       this.repo.save('tree_exposures', { id, invocationId, role: snapshot.role, nodeIds: snapshot.nodeIds, itemVersions: snapshot.itemVersions, visibleItemVersions: visibleVersions, summaryVersions: snapshot.summaryVersions,
         backgroundNodeIds: [...new Set(snapshot.ancestorPaths.flat())],
-        renderedHash: messages ? digest(messages) : snapshot.renderedHash, contextKey: snapshot.key, treeRevision: snapshot.treeRevision, modelSessionId: sessionId, boundaryIndex, scopeEpoch: snapshot.scopeEpoch,
-        bytes: messages ? Buffer.byteLength(canonicalJson(messages)) : snapshot.bytes }); return { exposureId: id };
+        components, renderedHash: messages ? digest(messages) : snapshot.renderedHash, contextKey: snapshot.key, treeRevision: snapshot.treeRevision, modelSessionId: sessionId, boundaryIndex, scopeEpoch: snapshot.scopeEpoch,
+        bytes: messages ? backgroundTextBytes(messages.map(m => m.content[0].text)) : snapshot.bytes }); return { exposureId: id };
     }); return this.repo.get('tree_exposures', id);
   }
 }
@@ -174,32 +373,18 @@ export function mountTreeContext(ctx, { builder, sessionId, createUserMessage, c
   let session, prepared; const disposers = [];
   const project = snapshot => {
     assertOwnedCompaction(session);
-    const current = new Map(snapshot.segments.map(s => [s.key, s])), retainedMessages = [], latest = new Map();
+    const entries = [];
     for (const seq of [...session.surface.nodes]) {
       const event = session.eventAt(seq); if (event.type !== 'user/message' || event.data.source?.kind !== TREE_CONTEXT_SOURCE) continue;
-      const source = event.data.source, segment = current.get(source.componentKey);
-      // Preserve earlier same-scope versions for a stable prefix, but never
-      // retain an out-of-scope component or withdrawn original evidence.
-      if (segment && (!segment.key.startsWith('cross-session:') || source.componentVersion === segment.version) && builder.reusableComponent(source)) {
-        retainedMessages.push(event.data); latest.set(segment.key, event.data); continue;
-      }
+      entries.push({ seq, message: event.data });
+    }
+    const plan = planTreeContext(snapshot, entries.map(e => e.message), source => builder.reusableComponent(source));
+    const additions = plan.additions.map(message => createUserMessage(message)), messages = [...plan.retained, ...additions];
+    const visibleItemVersions = visibleTreeItems(snapshot, messages), retire = new Set(plan.retire);
+    for (const { seq, message } of entries) if (retire.has(message)) {
       session.append('user/message', createUserMessage({ source: { kind: retired }, content: [{ type: 'text', text: '[previous Arcfold component retired]' }] }), { surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] });
     }
-    const additions = [];
-    for (const segment of snapshot.segments) {
-      const previous = latest.get(segment.key); if (previous?.source.componentVersion === segment.version) continue;
-      let text = segment.text, overview;
-      if (segment.key === 'global-overview') {
-        overview = JSON.parse(segment.text).globalOverview;
-        if (previous?.source.overview) {
-          const old = new Map(previous.source.overview.map(row => [row.id, row])), now = new Set(overview.map(row => row.id));
-          const changes = [...overview.filter(row => !old.has(row.id) || canonicalJson(row) !== canonicalJson(old.get(row.id))), ...[...old.values()].filter(row => !now.has(row.id)).map(row => ({ id: row.id, removed: true }))];
-          text = canonicalJson({ globalOverviewChanges: changes, instruction: '只更新这些节点；同一编号以最后一行为准，removed 表示不再列入进行中概貌。' });
-        }
-      }
-      additions.push(createUserMessage({ source: { kind: TREE_CONTEXT_SOURCE, componentKey: segment.key, componentVersion: segment.version, sourceRefs: segment.sourceRefs, itemVersions: segment.itemVersions, summaryVersions: segment.summaryVersions, ...(segment.turnAssignments ? { turnAssignments: segment.turnAssignments } : {}), ...(overview ? { overview } : {}) }, content: [{ type: 'text', text }] }));
-    }
-    builder.mounted.set(sessionId, { snapshotKey: snapshot.key, messages: [...retainedMessages, ...additions] });
+    builder.mounted.set(sessionId, { snapshotKey: snapshot.key, messages, visibleItemVersions });
     return additions;
   };
   disposers.push(ctx.on('agent/pre-step', async (payload, next) => {

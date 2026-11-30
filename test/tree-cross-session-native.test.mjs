@@ -26,6 +26,8 @@ test('native provider receives the other session’s same-goal answer without si
   await f.turn(first, '活动：请列三步');
   await f.turn(first, '相册：相册私有');
   await f.turn(second, '活动：保持三步');
+  const layers = second.session.deriveMessages().filter(m => m.source?.layer);
+  assert.ok(layers.length >= 2 && layers.every(m => m.source.layer.mode === 'full'));
   const request = JSON.stringify(f.requests.filter(row => row.role === 'main').at(-1).body);
   assert.ok(request.includes('集合、慢行观察、结束收尾'));
   assert.ok(!request.includes('相册私有'));
