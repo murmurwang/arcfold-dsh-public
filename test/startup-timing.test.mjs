@@ -100,6 +100,6 @@ test('a real native-model tree runtime startup records each step', async t => {
   assert.ok(Number.isInteger(entry.hostUptimeMs) && entry.hostUptimeMs >= 0);
   assert.deepEqual(entry.steps.map(step => step.name), ['evidence-lease', 'open-tree', 'model-adapter', 'create-runtime', 'model-records',
     'recover-read-sessions', 'recover-model-owner', 'recover-cancel-prepared', 'recover-settle-turns',
-    'recover-learning-pressure', 'recover-replay-committed', 'recover-kick', 'start-workers']);
+    'recover-replay-committed', 'recover-kick', 'start-workers']);
   assert.ok(entry.steps.every(step => Number.isInteger(step.ms) && step.ms >= 0));
 });
