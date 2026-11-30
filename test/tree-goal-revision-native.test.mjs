@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { integratedFixture } from './fixtures/tree-integration/native.mjs';
 import { checkpointResult, emptyVerification } from './fixtures/tree-learning/helpers.mjs';
+import { inductionResult } from './fixtures/tree-model/contracts.mjs';
 
 // Since 092 goals are adjusted before the answer by attribution, and main has
 // no goal tool. These run the real native loop with a synthetic model.
@@ -19,8 +20,7 @@ async function conversation(t, attribution) {
     if (row.role === 'attribution') return { actions: attribution(turnNo, ids, repo, row), statusChanges: [] };
     if (row.role === 'learning') return checkpointResult();
     if (row.role === 'verification') return emptyVerification();
-    if (row.role === 'consolidation') return { summary: { ...checkpointResult().summary, outputs: [], decisions: [] },
-      broaden: [], retrospect: { understandings: [], methods: [] } };
+    if (row.role === 'consolidation') return inductionResult();
     if (row.role === 'main') mains.push({ turnNo, body: row.body });
     return '合成答复。';
   });

@@ -23,7 +23,7 @@ export function setup(t) {
   } };
   const config = () => ({ provider: 'offline', model: 'fixture', reasoningEffort: 'off', maxTokens: 2048, preset: 'fixture', cwd: f.dir, modelVersion: 'synthetic', priceVersion: 'synthetic', budgetScope: 'offline-no-http', stage: 'offline' });
   const attribution = new AttributionService({ repository: f.repo, sources, contextBuilder: builder, jobs, modelOwner: owner, modelConfig: config, cancelJob: () => {} });
-  const consolidation = new ConsolidationService({ repository: f.repo, experience, contextBuilder: builder, jobs });
+  const consolidation = new ConsolidationService({ repository: f.repo });
   function append(sessionId, type, data) { const events = logs.get(sessionId) ?? []; const event = { seq: events.length, type, data, time: Date.parse('2026-11-12T10:00:00Z') + events.length }; events.push(event); logs.set(sessionId, events); return event; }
   function begin(sessionId = 'native-main', nativeTurn = 1, text = '合成用户委托') {
     const message = { id: `${sessionId}-user-${nativeTurn}`, role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text }] };

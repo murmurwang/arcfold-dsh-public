@@ -3,6 +3,7 @@ import { HOOK_RULES } from './items.mjs';
 import { learningCorrections, quotedSource, validateObservations } from './observations.mjs';
 import { CHECKPOINT_LEARNING, CHECKPOINT_LEARNING_VERSION, checkpointLearningPrompt } from './checkpoint-prompt.mjs';
 import { REFLECTION_PROTOCOL, REFLECTION_VERSION, signalReflectionPrompt } from './reflection-prompt.mjs';
+import { INDUCTION_PROTOCOL, INDUCTION_VERSION, inductionPrompt } from './induction-prompt.mjs';
 
 export const PROMPT_VERSION = 'arcfold.tree.prompts/3.1.4';
 const str = (max = 2000, min = 0) => ({ type: 'string', minLength: min, pattern: '^[^\\u0000]*$', ...(max === null ? {} : { maxLength: max }) });
@@ -33,6 +34,7 @@ const checkpointSchema = obj({
 // Reject individual invalid entries while applying a reflection. A valid
 // neighboring fix can still be committed and retains its own source receipt.
 const reflectionSchema = obj({ attributions: arr({}, 400), fixes: arr({}, 100), notes: arr({}, 100) });
+const inductionSchema = obj({ merges: arr({}, 100), inductions: arr({}, 100), fidelity: arr({}, 1000) });
 const hook = union(...Object.entries(HOOK_RULES).map(([moment, rule]) => obj({ moment: literal(moment), conditions: arr(obj({ field: en(rule.fields), op: en(['equals', 'contains', 'not_contains', 'starts_with', 'ends_with']), value: union(str(512), { type: 'boolean' }) }), 16), action: en(rule.actions), message: str(80) })));
 const scriptRequest = obj({ purpose: str(2000, 1), evidence, files: arr(id('file'), 20) });
 const expectation = obj({ category: en(CATEGORIES), change: en(['gone', 'less', 'more']), text: str(40, 1) });
@@ -191,11 +193,12 @@ function validateCheckpoint(value, envelope, human) {
 }
 export function validateOutput(role, output, envelope) {
   const reflection = role === 'verification' && envelope?.outputProtocol === REFLECTION_PROTOCOL;
-  const schema = reflection ? reflectionSchema : role === 'learning' ? learningSchema(output, envelope) : OUTPUT_SCHEMAS[role]; if (!schema) fail('OUTPUT_ROLE', 'This role has no structured auxiliary output');
+  const induction = role === 'consolidation' && envelope?.outputProtocol === INDUCTION_PROTOCOL;
+  const schema = induction ? inductionSchema : reflection ? reflectionSchema : role === 'learning' ? learningSchema(output, envelope) : OUTPUT_SCHEMAS[role]; if (!schema) fail('OUTPUT_ROLE', 'This role has no structured auxiliary output');
   const value = jsonClone(output), errors = []; check(schema, value, '$', errors);
   if (errors.length) { const e = new Error('Model output failed its closed schema'); e.code = 'INVALID_OUTPUT'; e.errors = errors; throw e; }
   if (!envelope || envelope.role !== role || !Array.isArray(envelope.sources) || !Array.isArray(envelope.knownItems) || !envelope.allowedIds) fail('INPUT_CONTRACT', 'Frozen reference envelope required');
-  if (reflection) return value;
+  if (reflection || induction) return value;
   references(schema, value, envelope);
   const source = id => envelope.sources.find(s => s.id === id), human = ids => ids.some(id => source(id)?.role === 'user' && source(id)?.origin === 'user');
   const item = (id, version) => { const i = envelope.knownItems.find(i => i.id === id); if (!i || i.version !== version) fail('OUTPUT_VERSION', 'Output refers to an old or unknown version'); return i; };
@@ -534,6 +537,10 @@ writer_probe 是只读试验，不证明真实写入正确；如实列 verified/
 };
 export function compilePrompt(role, outputProtocol) {
   if (!ROLES.includes(role)) fail('OUTPUT_ROLE', 'Unknown role');
+  if (role === 'consolidation' && outputProtocol === INDUCTION_PROTOCOL) {
+    const text = inductionPrompt;
+    return freeze({ version: INDUCTION_VERSION, role, schemaVersion: CONTRACT, schemaHash: digest(inductionSchema), text, hash: digest(text) });
+  }
   if (role === 'verification' && outputProtocol === REFLECTION_PROTOCOL) {
     const text = signalReflectionPrompt;
     return freeze({ version: REFLECTION_VERSION, role, schemaVersion: CONTRACT, schemaHash: digest(reflectionSchema), text, hash: digest(text) });
@@ -596,6 +603,7 @@ changes 每项为 {"targetId":"已有理解编号","targetVersion":1,"mark":"cha
 }
 
 export function outputBindings(envelope) {
+  if (envelope.role === 'consolidation' && envelope.outputProtocol === INDUCTION_PROTOCOL) return {};
   if (envelope.role === 'verification' && envelope.outputProtocol === REFLECTION_PROTOCOL) return {};
   if (envelope.role === 'learning' && envelope.outputProtocol === CHECKPOINT_LEARNING) return {};
   const current = new Set(envelope.currentTurn?.sourceIds ?? []);
@@ -603,7 +611,7 @@ export function outputBindings(envelope) {
   if (envelope.role === 'consolidation') {
     // Retrospective items of a completed node are kept on its parent (the node
     // itself when it is the root); a goal that was only left keeps them itself.
-    // ConsolidationReflection uses the same rule.
+    // These fields also decode frozen pre-induction consolidation records.
     const node = envelope.scope.nodeIds[0], path = envelope.scope.ancestorPaths.find(p => p.at(-1) === node) ?? [node];
     const target = consolidationReason(envelope) === 'node_complete' && path.length > 1 ? path.at(-2) : node;
     const reason = consolidationReason(envelope);

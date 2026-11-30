@@ -6,6 +6,7 @@ import { modelView } from './model-view.mjs';
 import { MOVE_INVALIDATIONS } from './tree.mjs';
 import { CHECKPOINT_LEARNING } from './checkpoint-prompt.mjs';
 import { REFLECTION_PROTOCOL } from './reflection-prompt.mjs';
+import { INDUCTION_PROTOCOL } from './induction-prompt.mjs';
 
 export const ROLE_LIMITS = Object.freeze({ main: 8192, attribution: 2048, learning: 8192, consolidation: 8192, verification: 8192, script_writer: 8192 });
 export const WRITER_TOOLS = Object.freeze(['writer_read', 'writer_list', 'writer_search', 'writer_put', 'writer_probe', 'writer_finish']);
@@ -60,7 +61,7 @@ export function movedLearning(job) {
 const priority = { attribution: 0, script_writer: 1, learning: 2, consolidation: 3, verification: 4, main: 0 };
 const triggers = {
   main: ['user_turn'], attribution: ['human_input'], learning: ['learning_checkpoint', 'settled_main_turn', 'assignment_correction'],
-  consolidation: ['threshold', 'leave_timeout', 'node_complete'], verification: ['signal_reflection', 'assignment_correction', 'window'],
+  consolidation: ['threshold', 'induction', 'leave_timeout', 'node_complete'], verification: ['signal_reflection', 'assignment_correction', 'window'],
   script_writer: ['explicit_script_request', 'learned_script_request'],
 };
 export function freezeModelConfig(role, value) {
@@ -102,6 +103,13 @@ export class TreeJobs {
       if (!node || node.deleted || canonicalJson(node.reflectedThroughSignal ?? null) !== canonicalJson(job.input.reflection.base) ||
           this.repo.meta().treeRevision !== job.input.scope.treeRevision) fail('JOB_STALE', 'Reflection order or scope changed');
     }
+    if (job.role === 'consolidation' && job.input.outputProtocol === INDUCTION_PROTOCOL) {
+      const { pathNodeId, turnId, pathKey } = job.input.induction, node = this.repo.get('tree_nodes', pathNodeId);
+      if (!node || node.deleted || node.learnedThroughTurnId !== turnId ||
+          job.input.scope.treeRevision !== this.repo.meta().treeRevision ||
+          digest(this.repo.ancestors(pathNodeId).map(row => row.id)) !== pathKey)
+        fail('JOB_STALE', 'Induction scope or learned turn changed');
+    }
     const checked = this.assertSources(job.input.sources);
     if (checked?.then) fail('ASYNC_GUARD', 'Source recheck must be synchronous'); if (checked === false) fail('JOB_STALE', 'A frozen source changed or was withdrawn');
     if (digest(job.input) !== job.inputHash || digest(job.modelConfig) !== job.modelConfigHash || digest(job.prompt.text) !== job.promptHash) fail('JOB_CORRUPT', 'Frozen model input was altered');
@@ -127,6 +135,11 @@ export class TreeJobs {
     if (role === 'verification' && trigger.kind === 'signal_reflection' &&
         (trigger.producerRole !== 'program' || input.outputProtocol !== REFLECTION_PROTOCOL || nodeIds.length !== 1 || !input.signals?.length))
       fail('JOB_TRIGGER', 'Signal reflection requires one host-owned goal and its frozen signals');
+    if (role === 'consolidation' && trigger.kind === 'induction') {
+      if (trigger.producerRole !== 'program' || input.outputProtocol !== INDUCTION_PROTOCOL || nodeIds.length !== 1 ||
+          trigger.pathNodeId !== input.induction?.pathNodeId || trigger.reason !== input.induction?.reason) fail('JOB_TRIGGER', 'Induction requires one host-owned goal and a learned path');
+      oneOf(trigger.reason, ['node_leave', 'node_complete', 'budget'], 'induction reason');
+    }
     if (role === 'learning' && nodeIds.length !== 1) fail('JOB_SCOPE', 'Each learning job belongs to one node');
     const id = digest(['model_job', role, key]), prompt = compilePrompt(role, input.outputProtocol), modelConfig = freezeModelConfig(role, config);
     const envelope = { ...jsonClone(input), inputVersion: CONTRACT, role, jobId: id, trigger: jsonClone(trigger) };
@@ -138,7 +151,7 @@ export class TreeJobs {
     let priorCheckpoints = [], refreeze = false;
     if (existing) {
       if (existing.specificationHash === specificationHash) return existing;
-      if (![CHECKPOINT_LEARNING, REFLECTION_PROTOCOL].includes(input.outputProtocol)) fail('JOB_IDENTITY_CONFLICT', 'A job key cannot be reused with different frozen input or configuration');
+      if (![CHECKPOINT_LEARNING, REFLECTION_PROTOCOL, INDUCTION_PROTOCOL].includes(input.outputProtocol)) fail('JOB_IDENTITY_CONFLICT', 'A job key cannot be reused with different frozen input or configuration');
       if (existing.status !== 'stale' || existing.submittedAt || existing.invocationIds.length ||
           this.repo.list('tree_invocations', call => call.jobId === id).length) return existing;
       refreeze = true;

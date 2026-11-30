@@ -1,3 +1,5 @@
+export const inductionResult = (overrides = {}) => ({ merges: [], inductions: [], fidelity: [], ...overrides });
+
 import { digest } from '../../../src/tree/contracts.mjs';
 export const short = { situation: '开始写入前', action: '核对已有内容', basis: '曾被覆盖', notApplicable: '全新文件' };
 export const long = { name: '同步清单', description: '把已核实的清单写入文档', whenToUse: '重复同步时', steps: '读取并检查，再生成内容', pitfalls: '保留用户手改部分', verify: '比较预期差异' };

@@ -254,30 +254,13 @@ test('history pagination returns every Unicode byte once and rejects cursor reus
   const peer = f.create('Peer'); f.asModel('main', [b]); assert.throws(() => f.experience.history(peer), { code: 'OUT_OF_SCOPE' });
 });
 
-function summaryJob(f, plan, key = 'summary') {
-  const frozen = f.consolidation.freeze(plan);
-  return f.jobs.enqueue({ role: 'consolidation', key, nodeIds: [plan.nodeId], input: frozen.input, revisionSet: frozen.revisions, config: f.config(),
-    trigger: { kind: plan.reason === 'node_leave' ? 'leave_timeout' : plan.reason, producerRole: 'program', ordinal: f.repo.meta().lastEventOrdinal } });
-}
-
-test('failed/stale consolidation never replaces a stable summary; one turn can belong to two nodes without recursive experience', async t => {
+test('one settled turn belongs to its two goals without recursively counting for their parents or children', async t => {
   const f = setup(t), a = f.create('A'), b = f.create('B'), child = f.create('A child', a), input = f.begin(), turn = await f.attributed(input);
   f.asUser(); f.tree.correctAssignment(f.cmd({ turnId: turn.id, nodeIds: [a, b], sourceRefs: [] }, f.expected('tree_turns', turn.id))); f.finish(input); f.settle(turn.id);
-  assert.equal(f.experience.turns(a).length, 1); assert.equal(f.experience.turns(b).length, 1); assert.equal(f.experience.turns(child).length, 0); assert.equal(f.experience.turns(f.repo.rootId()).length, 0);
-  const plan = f.consolidation.plan(a, 'node_leave'), job = summaryJob(f, plan); f.jobs.prepare(job.id); f.jobs.submit(job.id);
-  f.jobs.receive(job.id, { message: { role: 'assistant', content: [{ type: 'text', text: 'invalid-json' }] }, nativeLogRef: 'invalid-synthetic', eventsHash: digest('invalid') });
-  assert.equal(f.jobs.validate(job.id).status, 'invalid_output'); assert.equal(f.builder.summary(f.builder.node(a)), null);
-  const retry = summaryJob(f, f.consolidation.plan(a, 'node_leave'), 'valid-summary'); complete(f, retry.id, minimal.consolidation, (result, ctx) => f.consolidation.applyResult(result, ctx));
-  const original = f.builder.node(a).currentSummaryId;
-  f.asUser(); f.tree.correctAssignment(f.cmd({ turnId: turn.id, nodeIds: [b], sourceRefs: [] }, f.expected('tree_turns', turn.id)));
-  assert.throws(() => f.consolidation.applyResult(minimal.consolidation, { job: f.jobs.get(retry.id), requestId: 'stale-summary' }), { code: 'JOB_STALE' });
-  assert.equal(f.builder.node(a).currentSummaryId, original); assert.equal(f.repo.list('tree_summaries').length, 1);
-  assert.equal(f.builder.summary(f.builder.node(a)), null, 'corrected sources must hide their old node summary');
-  const nextInput = f.begin('new-source'), nextTurn = await f.attributed(nextInput); f.asUser();
-  f.tree.correctAssignment(f.cmd({ turnId: nextTurn.id, nodeIds: [a], sourceRefs: [] }, f.expected('tree_turns', nextTurn.id))); f.finish(nextInput); f.settle(nextTurn.id);
-  const newPlan = f.consolidation.plan(a, 'node_leave'); assert.equal(newPlan.previousVersion, 1);
-  const newJob = summaryJob(f, newPlan, 'after-correction'); complete(f, newJob.id, minimal.consolidation, (result, ctx) => f.consolidation.applyResult(result, ctx));
-  assert.equal(f.builder.summary(f.builder.node(a)).version, 2); assert.ok(f.repo.get('tree_summaries', original));
+  assert.equal(f.experience.turns(a).length, 1);
+  assert.equal(f.experience.turns(b).length, 1);
+  assert.equal(f.experience.turns(child).length, 0);
+  assert.equal(f.experience.turns(f.repo.rootId()).length, 0);
 });
 
 test('overlapping leave/enter transitions keep the newer correction authoritative', async t => {
