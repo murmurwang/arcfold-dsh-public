@@ -137,7 +137,6 @@ export async function bootstrapFixture(t, script, { nativeHost = false, realExpe
   const runtime = ctx.arcfoldTreeRuntime;
   // Existing offline fixtures replay old frozen replies. New real calls use
   // the production default and the dedicated compact-protocol fixture.
-  if (!realExperiment) runtime.learning.outputProtocol = 'legacy-v3';
   if (realExperiment?.repairEvidence) {
     // Experiment provenance only: do not change input, permissions, result or
     // job identity. Every native request must justify use of the repair reserve.

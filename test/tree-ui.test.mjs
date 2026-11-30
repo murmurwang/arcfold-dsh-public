@@ -146,10 +146,11 @@ test('U04 correcting to a new child atomically invalidates old learning and sche
   const f = uiFixture(t), a = f.create('我讨论原事'), parent = f.create('我讨论新事'), turn = await f.turn(a);
   f.asModel('learning', [a]); const itemService = new ItemService({ repository: f.repo, resolveSource: f.resolveSource, context: () => f.context });
   const id = itemService.commitProposal(f.cmd({ nodeId: a, understandings: [{ content: '只属于这轮', source: 'assistant_inferred', sourceRefs: turn.userSourceRefs }], methods: [], supplements: [] })).result.understandings.itemIds[0];
+  const old = f.learning.enqueue(turn.id, a);
   const result = await f.call('turn.correct', { requestId: 'new-child', turnId: turn.id, nodeIds: [], expectedAssignmentRevision: turn.assignmentRevision, create: { parentId: parent, name: '我处理新事的子事项', expectedTreeRevision: f.repo.meta().treeRevision } });
   assert.equal(result.state, 'success'); const target = result.value.result.nodeIds[0]; assert.equal(f.repo.get('tree_nodes', target).parentId, parent);
   assert.equal(f.repo.get('tree_items', id).lifecycle, 'invalid'); const jobs = (await f.call('turn.details', { turnId: turn.id })).jobs;
-  assert.equal(jobs.filter(j => j.role === 'learning' && result.value.result.jobs.includes(j.id)).length, 1); assert.equal(jobs.find(j => j.role === 'learning' && !result.value.result.jobs.includes(j.id)).status, 'stale');
+  assert.equal(jobs.filter(j => j.role === 'learning' && result.value.result.jobs.includes(j.id)).length, 1); assert.equal(jobs.find(j => j.id === old.id).status, 'stale');
   assert.equal(f.repo.list('tree_repairs').at(-1).countsAsError, null);
   assert.equal((await f.call('receipts.read', { requestId: 'new-child' })).state, 'success');
 });

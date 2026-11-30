@@ -32,8 +32,9 @@ export class TreeUIService {
   }
   scoped(id, scope) { if (!scope.nodeIds.includes(id)) fail('BROWSE_SCOPE', 'This node is outside the current browser scope', 403); const node = this.repo.get('tree_nodes', id); if (!node || node.deleted) fail('NODE_NOT_FOUND', 'Node not found'); return node; }
   turnJobs(turn) {
-    const rows = this.repo.list('tree_jobs', j => j.input?.turnId === turn.id || j.trigger?.turnId === turn.id);
-    const assignment = j => j.input?.currentTurn?.assignmentRevision ?? j.input?.assignmentRevision;
+    const checkpointTurn = job => job.input?.turns?.find(row => row.turnId === turn.id);
+    const rows = this.repo.list('tree_jobs', j => j.input?.turnId === turn.id || j.trigger?.turnId === turn.id || checkpointTurn(j));
+    const assignment = j => checkpointTurn(j)?.assignmentRevision ?? j.input?.currentTurn?.assignmentRevision ?? j.input?.assignmentRevision;
     const learning = rows.filter(j => j.role === 'learning').sort((a, b) => b.enqueuedOrder - a.enqueuedOrder || b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
     const owner = j => learning.find(other => other.nodeIds[0] === j.nodeIds[0] && assignment(other) === assignment(j));
     // Scheduling intents are not a second worker. Old intents remain queued

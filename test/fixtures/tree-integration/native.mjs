@@ -25,7 +25,6 @@ export async function integratedFixture(t, script, options = {}) {
   runtime = new TreeRuntime({ repository: f.repo, host: f.ctx, createUserMessage, defineTool, modelConfig: config, jobs: f.jobs, owner: f.owner,
     artifacts, tokenCounter, resourcesFor: () => resources, createWriterOptions: () => ({ workspaceIO: io, runtimeRoot, protectedRoots: [privateRoot], allowUnconfinedFixture: true,
       runner: { enforcement: 'fixture-control-only', run: async () => ({ code: 0, stdout: 'fixture probe', stderr: '', truncated: false }) } }) });
-  runtime.learning.outputProtocol = options.learningProtocol ?? 'legacy-v3';
   for (const [object, name] of [[f.owner, 'assertProjection'], [f.ledger, 'markDispatched']]) {
     const original = object[name].bind(object);
     object[name] = (...args) => { try { return original(...args); } catch (error) { runtime.diagnostic('native_admission', error, { gate: name }); throw error; } };

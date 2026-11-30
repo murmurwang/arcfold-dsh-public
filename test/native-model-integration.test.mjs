@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { bootstrapFixture } from './fixtures/tree-integration/bootstrap.mjs';
-import { emptyLearning } from './fixtures/tree-learning/helpers.mjs';
+import { checkpointResult, emptyVerification } from './fixtures/tree-learning/helpers.mjs';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { TreeRepository } from '../src/tree/repository.mjs';
 import { TreeJobs } from '../src/tree/jobs.mjs';
@@ -10,9 +10,14 @@ import { envelope } from './fixtures/tree-model/contracts.mjs';
 
 const first = { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'off' };
 const second = { provider: 'synthetic-other', model: 'synthetic-other-model' };
-const reply = ({ role, input }) => role === 'attribution'
-  ? { actions: [{ action: 'continue', nodeId: input.scope.nodeIds[0] }], statusChanges: [] }
-  : role === 'learning' ? emptyLearning() : '合成回复';
+function reply({ role, input }) {
+  if (role === 'attribution') return { actions: [{ action: 'continue', nodeId: input.scope.nodeIds[0] }], statusChanges: [] };
+  if (role === 'learning') return checkpointResult();
+  if (role === 'verification') return emptyVerification();
+  if (role === 'consolidation') return { summary: { ...checkpointResult().summary, outputs: [], decisions: [] },
+    broaden: [], retrospect: { understandings: [], methods: [] } };
+  return '合成回复';
+}
 
 test('native DeepSeek and pi-ai routes complete attribution, main and learning with their originating selection', async t => {
   let agent, changed = false;
@@ -21,8 +26,12 @@ test('native DeepSeek and pi-ai routes complete attribution, main and learning w
     return reply(row);
   }, { nativeModels: true });
   agent = await f.main('native-model-switch');
-  assert.equal((await f.turn(agent, '第一轮。')).status, 'settled');
-  assert.equal((await f.turn(agent, '第二轮。')).status, 'settled');
+  for (const speech of ['第一轮。', '第二轮。']) {
+    const turn = await f.turn(agent, speech);
+    assert.equal(turn.status, 'settled');
+    assert.ok(f.runtime.learning.requestCompaction(turn.nodeIds[0]));
+    await f.runtime.idle();
+  }
   assert.deepEqual(f.requests.map(r => [r.role, r.body.model]), [
     ['attribution', first.model], ['main', first.model], ['learning', first.model],
     ['attribution', second.model], ['main', second.model], ['learning', second.model],
@@ -44,10 +53,14 @@ test('native DeepSeek and pi-ai routes complete attribution, main and learning w
 });
 
 test('concurrent native conversations retain their own provider and reasoning settings', async t => {
-  const f = await bootstrapFixture(t, reply, { nativeModels: true });
+  const f = await bootstrapFixture(t, row => row.role === 'attribution'
+    ? { actions: [{ action: 'create', name: row.input.sources.find(source => source.role === 'user').text }], statusChanges: [] }
+    : reply(row), { nativeModels: true });
   const a = await f.main('native-first'), b = await f.main('native-second');
   b.model.select(second);
   const turns = await Promise.all([f.turn(a, '第一会话。'), f.turn(b, '第二会话。')]);
+  for (const turn of turns) f.runtime.learning.requestCompaction(turn.nodeIds[0]);
+  await f.runtime.idle();
   for (const [i, turn] of turns.entries()) {
     assert.equal(turn.status, 'settled');
     const expected = i ? second : first;

@@ -13,15 +13,16 @@ import { registerTreeRequestAuthority, ownEvidenceDirectory } from '../native-re
 import { ScriptArtifacts, MethodScriptBroker } from './scripts.mjs';
 import { SnapshotService, ConfinedWorkspaceIO } from './snapshots.mjs';
 import { canonicalPath, processPolicy, beneath } from './host-process.mjs';
-import { TreeJobs, retiredJob, deferredLearning, interruptedLearning, movedLearning, preDispatchLearning, LEARNING_PROVIDER_ERROR, LEARNING_BACKLOG_SKIPPED, NATIVE_PRE_DISPATCH } from './jobs.mjs';
+import { TreeJobs, retiredJob } from './jobs.mjs';
 import { TreeModelOwner } from './model-owner.mjs';
-import { projectJobMessage } from './model-view.mjs';
 import { NativeSources, ExperienceService } from './experience.mjs';
 import { backgroundTextBytes, ContextBuilder, mountTreeContext } from './context.mjs';
 import { AttributionService } from './attribution.mjs';
 import { TreeService } from './tree.mjs';
 import { ConsolidationService } from './consolidation.mjs';
-import { LearningService, WriterRouter, itemInput } from './learning.mjs';
+import { WriterRouter, itemInput } from './learning.mjs';
+import { CheckpointLearningService, LEARNING_CHECKPOINT_TURNS } from './checkpoint-learning.mjs';
+import { CHECKPOINT_LEARNING } from './checkpoint-prompt.mjs';
 import { VerificationService, ConsolidationReflection } from './verification.mjs';
 import { EpisodeSignals, evidenceResolver } from './signals.mjs';
 import { ClusterService } from './clusters.mjs';
@@ -120,10 +121,9 @@ export class TreeRuntime {
     }
     this.owner.verifyMainInput = (job, request) => this.verifyMainInput(job, request);
     this.owner.applyResult = (result, context) => this.applyResult(result, context);
-    this.owner.beforeSubmit = (job, agent) => this.beforeSubmit(job, agent);
     // Attribution is already enclosed in the main admission interval. Other
     // roles may overlap on the wire, but commit only between main admissions.
-    this.owner.beforeResult = job => job.role === 'attribution' ? undefined : this.admissions.acquire(this.shutdown.signal);
+    this.owner.beforeResult = job => job.role === 'attribution' || job.trigger.nativeCompaction ? undefined : this.admissions.acquire(this.shutdown.signal);
     this.consolidation = new ConsolidationService({ repository, experience: this.experience, contextBuilder: this.builder, jobs: this.jobs });
     // Bind background work to the originating durable job rather than to a
     // mutable global selection shared by several conversations.
@@ -150,7 +150,7 @@ export class TreeRuntime {
     this.signals = new EpisodeSignals({ repository, resolveSource: this.resolveSource, experience: this.experience, readScope: this.readScope });
     this.clusters = new ClusterService({ repository, signals: this.signals });
     const common = { repository, jobs: this.jobs, modelConfig: this.backgroundModelConfig, experience: this.experience, contextBuilder: this.builder, writerRouter: this.writers };
-    this.learning = new LearningService({ ...common, consolidation: this.consolidation, signals: this.signals, annotations });
+    this.learning = new CheckpointLearningService({ ...common, signals: this.signals });
     this.verification = new VerificationService({ ...common, clusters: this.clusters });
     this.reflection = new ConsolidationReflection({ repository, consolidation: this.consolidation, resolveSource: this.resolveSource, writerRouter: this.writers });
     this.reports = new LocalReports({ repository, resolveSource: this.resolveSource });
@@ -197,13 +197,13 @@ export class TreeRuntime {
           finally { await reader?.close(); } }
       }
     });
-    const backlog = this.repo.list('tree_jobs', j => !j.role && j.kind === 'learning' && j.status === 'queued');
-    const blocked = this.repo.list('tree_jobs', j => j.role === 'learning' && (j.status === 'unknown' || j.error?.code === LEARNING_PROVIDER_ERROR && backlog.some(i => i.nodeIds[0] === j.nodeIds[0] && i.input.turnId === j.trigger.turnId)));
-    const recovered = await timing.step('recover-model-owner', () => this.owner.recover());
-    this.limitRecoveredLearning(blocked.filter(j => this.jobs.get(j.id).error?.code === LEARNING_PROVIDER_ERROR), backlog);
-    for (const job of this.repo.list('tree_jobs', j => j.role === 'learning' && j.error?.code === LEARNING_PROVIDER_ERROR)) this.providerErrorDiagnostic(job);
-    for (const r of recovered) if (r.interrupted) this.diagnostic('learning_interrupted', r.interrupted, { jobId: r.id, nodeId: r.nodeId });
+    const recovered = await timing.step('recover-model-owner', () => this.owner.recover(job =>
+      job.role !== 'learning' || job.input.outputProtocol === CHECKPOINT_LEARNING || ['submitted', 'unknown'].includes(job.status)));
     timing.step('recover-cancel-prepared', () => {
+      for (const job of this.repo.list('tree_jobs', j => j.role === 'learning' &&
+          j.input.outputProtocol !== CHECKPOINT_LEARNING && ['queued', 'prepared', 'result_received', 'validated'].includes(j.status))) {
+        this.jobs.transition(job.id, 'stale', { error: { code: 'LEARNING_PROTOCOL_RETIRED', message: 'Original learning evidence retained after the switch to checkpoints' } });
+      }
       for (const job of this.repo.list('tree_jobs', j => j.role === 'main' && j.status === 'prepared')) {
         // Native human sessions are never automatically resumed by this worker.
         // A prepared main has not crossed submit and cannot own a paid request.
@@ -217,7 +217,6 @@ export class TreeRuntime {
         try { this.settleTurn(turn.id, { recovery: true }); } catch (error) { this.diagnostic('experience_recovery', error, { turnId: turn.id }); }
       }
     });
-    timing.step('recover-learning-pressure', () => { for (const job of this.repo.list('tree_jobs', j => j.role === 'learning' && j.status === 'failed')) this.handlePressure(job); });
     const replayStarted = performance.now();
     timing.step('recover-replay-committed', () => this.withReadScope(() => { for (const job of this.repo.list('tree_jobs', j => j.role && j.status === 'committed' && !retiredJob(j))) this.afterCommit(job); }));
     this.diagnostic('recovery_timing', { code: 'RECOVERY_TIMING', message: 'Committed job recovery completed' }, { durationMs: Math.round(performance.now() - replayStarted) });
@@ -234,6 +233,8 @@ export class TreeRuntime {
       const before = this.repo.list('tree_nodes'), receipt = this.attribution.applyResult(result, context);
       this.metrics.observeTree(receipt, before, { logicalTurnId: receipt.result.turnId }); return receipt;
     }
+    if (job.role === 'learning' && job.input.outputProtocol !== CHECKPOINT_LEARNING)
+      fail('JOB_STALE', 'Legacy learning output is retained for review after upgrading');
     const services = { learning: this.learning, consolidation: this.reflection, verification: this.verification, script_writer: this.writers };
     return services[job.role].applyResult(result, context);
   }
@@ -597,63 +598,28 @@ export class TreeRuntime {
     return this.jobs.enqueue({ role: 'consolidation', key, nodeIds: [plan.nodeId], input: frozen.input, revisionSet: frozen.revisions, config: this.backgroundModelConfig('consolidation', { turnId: plan.throughTurnIds.at(-1), nodeIds: [plan.nodeId] }), trigger: { kind: plan.reason === 'node_leave' ? 'leave_timeout' : plan.reason, modelSourceTurnId: plan.throughTurnIds.at(-1) } });
   }
   afterCommit(job) {
-    if (job.status !== 'committed') return;
+    if (job?.status !== 'committed') return;
     if (job.trigger.nativeCompaction) return;
     if (job.role === 'script_writer') this.writers.activateReady(job.input.binding.methodId, job.input.binding.draftVersion);
     if (job.role === 'consolidation') {
-      this.consolidation.finishEpoch(job.id);
       const summary = this.repo.list('tree_summaries', s => s.jobId === job.id)[0];
       if (summary && summary.reason !== 'threshold') this.triggers.scan(summary.nodeId, { summaryId: summary.id, parentJobId: job.id });
     }
-    if (job.role === 'learning') for (const nodeId of job.nodeIds) this.triggers.scan(nodeId, { parentJobId: job.id });
-  }
-  async beforeSubmit(job, agent) {
-    if (job.role !== 'learning' || !this.tokenCounter) return;
-    const options = { provider: job.modelConfig.provider, model: job.modelConfig.model, reasoningEffort: job.modelConfig.reasoningEffort, maxTokens: job.modelConfig.maxTokens,
-      messages: [{ role: 'system', content: [{ type: 'text', text: job.prompt.text }] },
-        ...agent.session.deriveMessages().filter(m => m.role !== 'system'), projectJobMessage(job.nativeMessage)],
-      tools: [], toolHistory: { tools: [], updates: [] }, signal: this.shutdown.signal };
-    const reading = await this.tokenCounter.prepare(options), fullRequest = this.tokenCounter.request(options);
-    const model = await this.host.llm.resolveModelInfo(job.modelConfig.provider, job.modelConfig.model, this.shutdown.signal);
-    const pressure = this.consolidation.pressure({ fullRequest, measure: () => reading, contextWindow: model.context?.contextWindow,
-      maxOutputTokens: job.modelConfig.maxTokens, estimated: this.nativeModels });
-    if (pressure.needsSummary) {
-      this.diagnostic('learning_pressure', { code: 'LEARNING_PRESSURE', message: 'Learning append stopped before submission' }, { jobId: job.id, measurement: pressure });
-      fail('LEARNING_PRESSURE', `${reading.kind} input ${pressure.tokens} exceeds ${pressure.limit}; original input retained and no request submitted`);
-    }
-  }
-  handlePressure(job) {
-    if (!deferredLearning(job)) return false;
-    const nodeId = job.nodeIds[0], session = this.repo.list('tree_learning_sessions', s => s.nodeId === nodeId)[0];
-    if (session?.contextEpoch !== job.contextEpoch) return true;
-    this.repo.command('handleLearningPressure', { requestId: digest(['learning-pressure', job.id]), expected: {}, input: { jobId: job.id, contextEpoch: job.contextEpoch } }, program, () => {
-      const plan = this.consolidation.plan(nodeId, 'threshold');
-      const hasNewSummaryMaterial = plan && plan.sourceWatermark !== session.sourceWatermark;
-      // The refused input stays in the current native session, so the turn
-      // must move to a new one. With nothing older to summarize, rotate to a
-      // fresh session over the same verified summary instead of pausing.
-      if (job.providerRejected && !hasNewSummaryMaterial && session.summaryId && !job.trigger.retriesProviderRejection) {
-        this.jobs.rotateEpoch(nodeId); return { rotatedEpoch: session.contextEpoch + 1 };
-      }
-      if (job.providerRejected && job.trigger.retriesProviderRejection && !hasNewSummaryMaterial) {
-        const message = '新学习会话的请求仍超出模型上下文，原文和待处理任务已保留。';
-        this.jobs.pauseLearning(nodeId, message);
-        this.diagnostic('learning_capacity', { code: 'LEARNING_CAPACITY', message }, { jobId: job.id, nodeId });
-        return { capacityBlocked: true };
-      }
-      this.jobs.pauseLearning(nodeId, this.nativeModels ? '预计输入长度接近上限，等待整理；原文保留。' : '精确输入计数达到上限，等待整理；原文保留。');
-      if (hasNewSummaryMaterial) return { summaryJobId: this.enqueueSummary(plan).id };
-      this.diagnostic('learning_capacity', { code: 'LEARNING_CAPACITY', message: 'No older material can be summarized while retaining the last three learning turns' }, { jobId: job.id, nodeId });
-      return { capacityBlocked: true };
-    });
-    return true;
+    if (job.role === 'learning' && job.input.outputProtocol === CHECKPOINT_LEARNING) for (const nodeId of job.nodeIds) this.triggers.scan(nodeId, { parentJobId: job.id });
   }
   async summarizeNative(input, agent, signal) {
     signal?.throwIfAborted();
     if (this.mainAgents.get(agent.session.id) !== agent) fail('COMPACTION_OWNER', 'Only an attached main may compact its native history');
-    await this.freezeSession(agent.session); await this.idle(); signal?.throwIfAborted();
+    await this.freezeSession(agent.session); await this.settlements.get(agent.session.id); signal?.throwIfAborted();
     const start = agent.session.snapshotEvents().findLast(e => e.type === 'compaction/start');
     if (!start) fail('COMPACTION_OWNER', 'Native compaction transaction required');
+    const goals = new Set(this.repo.list('tree_turns', turn => turn.sessionId === agent.session.id && turn.status === 'settled').flatMap(turn => turn.nodeIds));
+    for (const nodeId of goals) {
+      const node = this.repo.get('tree_nodes', nodeId);
+      if (!node || node.deleted) continue;
+      try { this.learning.requestCompaction(nodeId); }
+      catch (error) { this.diagnostic('learning_checkpoint', error, { nodeId, reason: 'compaction' }); }
+    }
     const messages = input.messages.filter(m => m.role !== 'system' && (['assistant', 'tool'].includes(m.role) || m.source?.kind === 'user' || m.source?.kind === 'compact-checkpoint'));
     const messageIds = new Set(messages.map(m => m.id)), toolIds = new Set(messages.flatMap(m => (m.content ?? []).filter(b => b.type === 'tool-call').map(b => b.id)));
     const sources = this.logs.get(agent.session.id).filter(e => messageIds.has(e.type === 'user/message' ? e.data.id : e.data.message?.id) || e.type === 'tool/call' && toolIds.has(e.data.callId))
@@ -671,7 +637,7 @@ export class TreeRuntime {
     signal?.addEventListener('abort', cancel, { once: true });
     let completed;
     try { signal?.throwIfAborted(); completed = await this.owner.run(job.id); signal?.throwIfAborted(); }
-    finally { signal?.removeEventListener('abort', cancel); }
+    finally { signal?.removeEventListener('abort', cancel); this.kick(); }
     if (completed.status !== 'committed') fail('COMPACTION_UNAVAILABLE', `Owned summary ${completed.status}; original history retained`);
     const content = [{ type: 'text', text: canonicalJson(completed.resultRef.summary) }];
     return { summary: content, rawOutput: completed.rawMessage.content, provider: completed.modelConfig.provider, model: completed.modelConfig.model, maxTokens: completed.modelConfig.maxTokens };
@@ -698,15 +664,6 @@ export class TreeRuntime {
   async scanOne() { return this.withReadScope(() => this.scanCurrent()); }
   scanCurrent() {
     if (this.closed) return false;
-    for (const job of this.repo.list('tree_jobs', j => j.role === 'consolidation' && j.status === 'committed' && j.input.summaryPlan?.reason === 'threshold')) {
-      const session = this.repo.list('tree_learning_sessions', s => s.nodeId === job.nodeIds[0])[0];
-      if (session?.contextEpoch !== job.input.summaryPlan.contextEpoch) continue;
-      try { this.afterCommit(job); } catch (error) { if (!busy.has(error.code)) this.diagnostic('epoch_completion', error, { jobId: job.id }); }
-    }
-    for (const intent of this.repo.list('tree_jobs', j => !j.role && j.kind === 'learning' && j.status === 'queued')) {
-      try { this.closeLearningIntent(intent, this.learning.enqueue(intent.input.turnId, intent.nodeIds[0])); }
-      catch (error) { if (!busy.has(error.code)) this.diagnostic('learning_queue', error, { intentId: intent.id }); }
-    }
     for (const intent of this.repo.list('tree_jobs', j => !j.role && j.kind === 'verification' && j.status === 'queued')) {
       try { this.verification.enqueueCorrection(intent); }
       catch (error) {
@@ -721,14 +678,14 @@ export class TreeRuntime {
     // with its id and skipped, and an unexpected planning error is reported
     // too, so the queued jobs below are always started.
     try { this.planScan(); } catch (error) { if (!this.closed) this.diagnostic('scan_planning', error); }
-    const ready = [...this.repo.list('tree_jobs', j => j.status === 'prepared' && j.role), ...this.jobs.queued()];
+    const ready = [...this.repo.list('tree_jobs', j => j.status === 'prepared' && j.role), ...this.jobs.queued()]
+      .filter(job => (job.role !== 'learning' || job.input.outputProtocol === CHECKPOINT_LEARNING) && !job.trigger?.nativeCompaction);
     let started = false;
     for (const job of ready.filter(j => !['main', 'attribution'].includes(j.role))) {
       if (this.workers.size >= 2 || this.workers.has(job.id)) continue;
       if (job.role === 'script_writer' && [...this.workers.keys()].some(id => this.jobs.get(id).role === 'script_writer')) continue;
       try { this.jobs.prepare(job.id); }
       catch (error) { if (!busy.has(error.code)) { this.jobs.transition(job.id, 'stale', { error: { code: error.code, message: error.message } }); this.diagnostic('job_preparation', error, { jobId: job.id }); } continue; }
-      if (!this.admitRecoveredLearning(job)) continue;
       const promise = this.runWorker(job.id).catch(error => { if (!this.closed && !busy.has(error.code)) this.diagnostic('job_worker', error, { jobId: job.id }); })
         .finally(() => { this.workers.delete(job.id); if (!this.closed) this.kick(); });
       this.workers.set(job.id, promise);
@@ -737,73 +694,35 @@ export class TreeRuntime {
     return started;
   }
   planScan() {
-    const skip = reason => (nodeId, error) => { if (!busy.has(error.code)) this.diagnostic('summary_plan', error, { nodeId, reason }); };
-    const enqueue = (plan, reason) => { try { this.enqueueSummary(plan); } catch (error) { skip(reason)(plan.nodeId, error); } };
-    for (const plan of this.consolidation.departed(skip('node_leave'))) enqueue(plan, 'node_leave');
-    for (const plan of this.consolidation.due(undefined, skip('leave_timeout'))) enqueue(plan, 'leave_timeout');
-    for (const node of this.repo.list('tree_nodes', n => !n.deleted && n.status === 'completed' && n.statusOrigin !== 'cascade')) {
-      if (this.repo.list('tree_jobs', j => ['learning', 'consolidation'].includes(j.role) && j.nodeIds.includes(node.id) && !done.has(j.status)).length) continue;
-      let plan; try { plan = this.consolidation.plan(node.id, 'node_complete'); } catch (error) { skip('node_complete')(node.id, error); continue; }
-      if (plan) enqueue(plan, 'node_complete');
+    this.learning.planCorrections((error, detail) => { if (!busy.has(error.code)) this.diagnostic('learning_checkpoint', error, detail); });
+    const departed = new Set(this.consolidation.departedGoals()), due = new Set(this.consolidation.dueGoals());
+    for (const node of this.repo.list('tree_nodes', row => !row.deleted && row.lastOwnTurnAt)) {
+      let reason = node.pendingLearningReason, diagnosticKind = 'learning_checkpoint';
+      try {
+        const pending = this.learning.pendingTurns(node.id);
+        const completed = node.status === 'completed' && node.statusOrigin !== 'cascade';
+        const departure = departed.has(node.id) ? 'node_leave' : due.has(node.id) ? 'leave_timeout' : null;
+        reason ||= completed ? 'node_complete' : departure ?? (pending.length >= LEARNING_CHECKPOINT_TURNS ? 'turn_count' : null);
+        if (pending.length && reason) {
+          this.learning.enqueue(node.id, reason, pending);
+        } else if (!pending.length && (completed || departure)) {
+          diagnosticKind = 'summary_plan';
+          reason = completed ? 'node_complete' : departure;
+          const plan = this.consolidation.plan(node.id, reason);
+          if (plan) this.enqueueSummary(plan);
+        }
+      } catch (error) { if (!busy.has(error.code)) this.diagnostic(diagnosticKind, error, { nodeId: node.id, reason }); }
     }
-  }
-  providerErrorDiagnostic(job) {
-    this.diagnostic('learning_provider_error', job.error, { jobId: job.id, nodeId: job.nodeIds[0], nativeCode: job.error.nativeCode, retried: job.trigger.retriesProviderError === true });
-  }
-  // Snapshot only the queue freed by a durable unknown failure. New human
-  // turns are outside this batch. Skipped intents stay closed across restarts.
-  limitRecoveredLearning(resolved, intents) {
-    const nodes = new Set(resolved.map(j => j.nodeIds[0]));
-    this.recoveredLearning = { keys: new Set(), jobs: new Set(), perNode: new Map(), total: 0 };
-    const rows = new Map();
-    for (const j of [...resolved, ...intents.filter(i => nodes.has(i.nodeIds[0]))]) {
-      const nodeId = j.nodeIds[0], turnId = j.trigger?.turnId ?? j.input.turnId, turn = this.repo.get('tree_turns', turnId);
-      if (!turn) continue;
-      rows.set(digest([nodeId, turnId]), { nodeId, turn, intents: intents.filter(i => i.nodeIds[0] === nodeId && i.input.turnId === turnId) });
-    }
-    const perNode = new Map(); let total = 0;
-    for (const [key, row] of [...rows].sort((a, b) => a[1].turn.startedAt.localeCompare(b[1].turn.startedAt) || a[1].turn.sessionId.localeCompare(b[1].turn.sessionId) || a[1].turn.nativeTurn - b[1].turn.nativeTurn || a[0].localeCompare(b[0]))) {
-      if ((perNode.get(row.nodeId) ?? 0) >= 15 || total >= 20) this.skipRecoveredLearning(row.nodeId, row.turn.id, row.intents);
-      else { this.recoveredLearning.keys.add(key); perNode.set(row.nodeId, (perNode.get(row.nodeId) ?? 0) + 1); total++; }
-    }
-  }
-  skipRecoveredLearning(nodeId, turnId, intents = this.repo.list('tree_jobs', j => !j.role && j.kind === 'learning' && j.nodeIds[0] === nodeId && j.input.turnId === turnId && j.status === 'queued')) {
-    const error = { code: LEARNING_BACKLOG_SKIPPED, message: '历史积压超过每目标 15 次、全部目标 20 次的本次启动补学上限；不再自动补跑。' };
-    this.repo.transaction(() => {
-      for (const intent of intents) {
-        const current = this.repo.get('tree_jobs', intent.id);
-        if (current.status === 'queued') this.repo.save('tree_jobs', { ...current, status: 'failed', error }, current.revision);
-      }
-      for (const job of this.repo.list('tree_jobs', j => j.role === 'learning' && j.nodeIds[0] === nodeId && j.trigger.turnId === turnId && ['queued', 'prepared'].includes(j.status) && !j.invocationIds.length)) this.jobs.transition(job.id, 'failed', { error });
-    });
-    this.diagnostic('learning_backlog_skipped', error, { nodeId, turnId, intentIds: intents.map(i => i.id) });
-  }
-  admitRecoveredLearning(job) {
-    const batch = this.recoveredLearning;
-    if (!batch || job.role !== 'learning') return true;
-    const nodeId = job.nodeIds[0];
-    if (!batch.keys.has(digest([nodeId, job.trigger.turnId])) || batch.jobs.has(job.id)) return true;
-    if ((batch.perNode.get(nodeId) ?? 0) >= 15 || batch.total >= 20) { this.skipRecoveredLearning(nodeId, job.trigger.turnId); return false; }
-    batch.jobs.add(job.id); batch.total++; batch.perNode.set(nodeId, (batch.perNode.get(nodeId) ?? 0) + 1); return true;
-  }
-  // A turn whose learning ended for good, with nothing left to retry, stops
-  // being asked for again on every scan.
-  closeLearningIntent(intent, job) {
-    if (!job || !['failed', 'invalid_output', 'stale', 'cancelled'].includes(job.status)) return;
-    if (deferredLearning(job) || interruptedLearning(job) || preDispatchLearning(job) || movedLearning(job) || this.learning.providerRetryAvailable(job)) return;
-    const status = job.status === 'stale' || job.status === 'cancelled' ? job.status : 'failed';
-    this.repo.command('closeLearningIntent', { requestId: digest(['close-learning-intent', intent.id, job.id]), expected: { ['tree_jobs:' + intent.id]: intent.revision }, input: { intentId: intent.id, jobId: job.id, status } },
-      program, () => { this.repo.save('tree_jobs', { ...intent, status, ownedJobId: job.id }, intent.revision); return { intentId: intent.id }; });
   }
   async runWorker(id) {
     const slot = await this.requestSlots.acquire(this.shutdown.signal);
     try {
       const result = await this.owner.run(id), release = await this.admissions.acquire(this.shutdown.signal);
-      if (result?.role === 'learning' && result.status === 'failed' && result.error?.code === NATIVE_PRE_DISPATCH)
-        this.diagnostic('learning_pre_dispatch', result.error, { jobId: result.id, nodeId: result.nodeIds[0], nativeLogRef: result.nativeLogRef ?? null, retried: result.trigger?.retriesPreDispatch === true });
-      if (result?.error?.code === LEARNING_PROVIDER_ERROR) this.providerErrorDiagnostic(result);
-      try { if (!this.handlePressure(result)) this.afterCommit(result); }
-      finally { release(); }
+      try {
+        if (result?.role === 'learning' && result.error)
+          this.diagnostic('learning_checkpoint', result.error, { jobId: result.id, nodeId: result.nodeIds[0] });
+        this.afterCommit(result);
+      } finally { release(); }
     } finally { slot(); }
   }
   kick() {

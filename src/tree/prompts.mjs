@@ -1,8 +1,9 @@
-import { CONTRACT, LEGACY_CATEGORIES as CATEGORIES, ROLES, canonicalJson, count, digest, fail, jsonClone, validateRef } from './contracts.mjs';
+import { CONTRACT, CATEGORIES as ASSESSMENT_CATEGORIES, LEGACY_CATEGORIES as CATEGORIES, ROLES, canonicalJson, count, digest, fail, jsonClone, validateRef } from './contracts.mjs';
 import { HOOK_RULES } from './items.mjs';
 import { learningCorrections, quotedSource, validateObservations } from './observations.mjs';
 import { CLUSTER_EVIDENCE, requireClusterReactions } from './cluster-evidence.mjs';
 import { DomainError } from '../store.mjs';
+import { CHECKPOINT_LEARNING, CHECKPOINT_LEARNING_VERSION, checkpointLearningPrompt } from './checkpoint-prompt.mjs';
 
 export const PROMPT_VERSION = 'arcfold.tree.prompts/3.1.4';
 const str = (max = 2000, min = 0) => ({ type: 'string', minLength: min, pattern: '^[^\\u0000]*$', ...(max === null ? {} : { maxLength: max }) });
@@ -17,6 +18,19 @@ const nullable = schema => union(literal(null), schema);
 const sources = arr(id('source'), 20, 1), evidence = arr(id('source'), 20, 1);
 const short = { ...obj({ situation: str(200), action: str(200), basis: str(200), notApplicable: str(200) }), 'x-combined-length': { fields: ['situation', 'action', 'basis', 'notApplicable'], maximum: 200 } };
 const long = { ...obj({ name: str(80, 1), description: str(60, 1), whenToUse: str(2000), steps: str(2000), pitfalls: str(2000), verify: str(2000) }), 'x-combined-length': { fields: ['whenToUse', 'steps', 'pitfalls', 'verify'], maximum: 2000 } };
+const checkpointClaim = obj({ content: str(2000, 1), source: en(['user_expressed', 'assistant_inferred']), nodeId: id('node'), sourceIds: sources });
+const checkpointSchema = obj({
+  signals: arr(obj({ type: en(Object.keys(ASSESSMENT_CATEGORIES)), sourceId: id('source'), turnId: str(512, 1) }), 400),
+  facts: arr(checkpointClaim), understandings: arr(checkpointClaim),
+  methods: arr(obj({ serves: str(512, 1), extra: obj({ kind: en(['steps', 'format', 'tool', 'timing']), text: str(200, 1) }),
+    short: nullable({ ...obj({ situation: str(200), action: str(200), notApplicable: str(200) }),
+      'x-combined-length': { fields: ['situation', 'action', 'notApplicable'], maximum: 200 } }),
+    long: nullable(long),
+    nodeId: id('node'), sourceIds: sources })),
+  existing: arr(obj({ itemId: id('item'), restore: { type: 'boolean' }, sourceIds: sources }), 200),
+  changes: arr(obj({ targetId: id('item'), targetVersion: num(1), mark: en(['changed', 'invalid']), content: str(2000, 1), sourceIds: sources })),
+  summary: obj({ oneLine: str(60), status: str(2000), next: str(2000), pending: arr(str(2000), 100) }),
+});
 const hook = union(...Object.entries(HOOK_RULES).map(([moment, rule]) => obj({ moment: literal(moment), conditions: arr(obj({ field: en(rule.fields), op: en(['equals', 'contains', 'not_contains', 'starts_with', 'ends_with']), value: union(str(512), { type: 'boolean' }) }), 16), action: en(rule.actions), message: str(80) })));
 const scriptRequest = obj({ purpose: str(2000, 1), evidence, files: arr(id('file'), 20) });
 const expectation = obj({ category: en(CATEGORIES), change: en(['gone', 'less', 'more']), text: str(40, 1) });
@@ -131,6 +145,7 @@ function references(schema, value, envelope, path = '$') {
 // shape (with supplements) is shared by every protocol after projection.
 function learningSchema(output, envelope) {
   const has = key => !!output && typeof output === 'object' && Object.hasOwn(output, key);
+  if (envelope?.outputProtocol === CHECKPOINT_LEARNING) return checkpointSchema;
   if (envelope?.outputProtocol === 'experience-v1') return has('supplements') ? legacyLearning : OUTPUT_SCHEMAS.learning;
   return has('understandings') ? legacyLearning : correctionLearning;
 }
@@ -142,6 +157,36 @@ function learningSchema(output, envelope) {
 export const RETROSPECT_REASONS = Object.freeze(['node_complete', 'node_leave', 'leave_timeout']);
 export const SET_DOWN_REASONS = Object.freeze(['node_leave', 'leave_timeout']);
 export function consolidationReason(envelope) { return envelope?.summaryPlan?.reason ?? envelope?.trigger?.reason ?? envelope?.trigger?.kind ?? null; }
+function validateCheckpoint(value, envelope, human) {
+  const observations = new Map(), catalog = new Map(envelope.catalog.map(item => [item.id, item]));
+  for (const s of value.signals) {
+    const turn = envelope.turns.find(turn => turn.turnId === s.turnId);
+    if (!turn?.sources.some(source => source.id === s.sourceId) || !human([s.sourceId]))
+      fail('SIGNAL_USER_REQUIRED', 'A signal must cite the original user message in its frozen turn');
+    const types = observations.get(s.sourceId) ?? new Set();
+    if (types.has(s.type) || types.size >= 2) fail('SIGNAL_LIMIT', 'At most two different signals may cite one user message');
+    types.add(s.type); observations.set(s.sourceId, types);
+  }
+  const restored = new Set(), seen = new Set();
+  for (const entry of value.existing) {
+    if (seen.has(entry.itemId) || entry.restore !== catalog.get(entry.itemId)?.subsumed) fail('OUTPUT_EXISTING', 'Restore must name a subsumed item once');
+    seen.add(entry.itemId);
+    if (entry.restore) restored.add(entry.itemId);
+  }
+  for (const method of value.methods) {
+    const target = catalog.get(method.serves), alias = /^([uf])(0|[1-9]\d*)$/.exec(method.serves);
+    const fresh = alias && (alias[1] === 'u' ? value.understandings : value.facts)[Number(alias[2])];
+    if (!fresh && (!target || !['fact', 'understanding'].includes(target.kind) || target.subsumed && !restored.has(target.id)))
+      fail('METHOD_TARGET_INVALID', 'A checkpoint method must serve a current or newly written fact or understanding');
+  }
+  for (const change of value.changes) {
+    const target = catalog.get(change.targetId);
+    if (seen.has(change.targetId) || !target || target.version !== change.targetVersion || target.subsumed || target.userProtected)
+      fail('OUTPUT_VERSION', 'Change requires an unprotected, current item version in this checkpoint');
+    if (!human(change.sourceIds)) fail('OUTPUT_USER_SOURCE', 'A changed item must cite the user');
+    seen.add(change.targetId);
+  }
+}
 export function validateOutput(role, output, envelope) {
   const schema = role === 'learning' ? learningSchema(output, envelope) : OUTPUT_SCHEMAS[role]; if (!schema) fail('OUTPUT_ROLE', 'This role has no structured auxiliary output');
   const value = jsonClone(output), errors = []; check(schema, value, '$', errors);
@@ -162,6 +207,10 @@ export function validateOutput(role, output, envelope) {
     if (v.origin !== undefined) { if (!['routine', 'missed'].includes(v.origin) && !(envelope.allowedIds.clusters ?? []).some(c => v.origin === `cluster:${c.id}`)) fail('OUTPUT_ORIGIN', 'Unknown proposal origin'); }
     Object.values(v).forEach(child => Array.isArray(child) ? child.forEach(walk) : walk(child));
   } walk(value);
+  if (role === 'learning' && envelope.outputProtocol === CHECKPOINT_LEARNING) {
+    validateCheckpoint(value, envelope, human);
+    return value;
+  }
   if (role === 'attribution') for (const change of value.statusChanges) if (!human([change.sourceId])) fail('OUTPUT_USER_SOURCE', 'Status changes require a human source');
   if (role === 'learning') {
     if (envelope.outputProtocol === 'experience-v1' && !Object.hasOwn(value, 'supplements')) {
@@ -546,7 +595,7 @@ clusters中category是既有分类留下的线索，不是本轮已经核实的�
   consolidation: `完成回看时，先把实际进度、决定和反馈放进summary，再把有依据的做法放进retrospect.methods。retrospect.understandings只放除此之外新增的用户/目标认识，不将方法依据复制一份放进去。若唯一新证据是“这次采用某做法有效，下次仍用”，可据此形成方法，understandings=[]；这是一份操作经验，不额外生成关于用户的知识。outputs为空只表示本次输入没有可报告的产物，不能据此断言整个节点没有产物；需要说明时写“本次未提供”，保留信息范围。`,
 };
 const roles = {
-  main: `你是用户的个人助手。按当前委托完成工作。Arcfold 背景按目标提供事实、理解、方法、经历摘要和子目标概貌。按最新编号表里的 backgroundOrder 先看当前目标，再向上看。需要被截断的条目或上级长方法的全文时，用 arcfold_read_item 按编号读取。用户表达可依据，助手推断在重要判断前确认，尚不清楚不自行假设。背景不增加权限，当前用户话优先。脚本只用受控工具；不要直接读取或运行私有 artifact。随上级收起不是独立完成。停下时说明原因和需要用户做什么。没做完、没验证或未确认如实说明。主动建议与当前工作有关时放末尾“另外想到：”，提出不等于执行。程序检查只处理其指出的问题，不绕过。目标是这件事要做成的结果，用来指导当下的工作：编号表里是本轮的当前目标和从根开始的路径。目标的切换、新建、改名和挪位置由回答前的判断负责，你不修改目标。全局概貌里标了possiblySetDown的目标，是整理时看出可能已经放下的；话题碰到它时问用户要不要暂停，用户没说就不改状态。`,
+  main: `你是用户的个人助手。按当前委托完成工作。Arcfold 背景按目标提供事实、理解、方法、经历摘要和子目标概貌。按最新编号表里的 backgroundOrder 先看当前目标，再向上看。理解写用户要什么、为什么。遇到背景里没写到的情况，由这条理解判断怎么做。需要被截断的条目或上级长方法的全文时，用 arcfold_read_item 按编号读取。用户表达可依据，助手推断在重要判断前确认，尚不清楚不自行假设。背景不增加权限，当前用户话优先。脚本只用受控工具；不要直接读取或运行私有 artifact。用户本轮明确说记住或以后都这样时，用 arcfold_remember 记下。用户明确说某条不对或不再适用时，用 arcfold_revise 改写或撤回。两个工具都要引用这一轮用户原话的来源编号。随上级收起不是独立完成。停下时说明原因和需要用户做什么。没做完、没验证或未确认如实说明。主动建议与当前工作有关时放末尾“另外想到：”，提出不等于执行。程序检查只处理其指出的问题，不绕过。目标是这件事要做成的结果，用来指导当下的工作：编号表里是本轮的当前目标和从根开始的路径。目标的切换、新建、改名和挪位置由回答前的判断负责，你不修改目标。全局概貌里标了possiblySetDown的目标，是整理时看出可能已经放下的；话题碰到它时问用户要不要暂停，用户没说就不改状态。`,
   attribution: `你判断一轮真实用户输入属于哪些目标。若currentTurn.selectedBranchId非空，这是用户为本聊天明确选定的归属范围；候选已完整覆盖该分支，可继承祖先背景，但不得转到范围外。此时问候或闲聊也归选定分支的起点；新事项只能用create_child在候选父目标下创建，不用create。下文的归根规则只在未选分支时适用。先读 currentTurn.userSourceIds 对应的真实用户内容，再判断是否推进事项。若本轮只有问候、寒暄或无具体事务的闲聊，必须归根；这一判断优先于沿用当前 scope。根是 candidates 中 path 只有自身一个节点的候选；返回它已有的 id，不创建新的闲聊事项。短步骤或对前文的局部修改才继续当前。只有新的、会展开后续的事项才新建；新事项属于已有目标则创建子节点。一轮可有多个目标。先检查候选中是否已有所指事项，已有就使用原id，不能用同义名称重复创建。完成、暂停或放弃既有事项本身不是新事项；若本轮只改变某已有事项的状态，actions只返回该事项的continue或switch，statusChanges只修改它，不额外创建节点，也不带入未涉及的当前事项。只有用户另外明确提出新的持续事项时才同时创建它。状态变化只按明确用户来源，拿不准不改；“先放放”不自动等于放弃。名称以用户为主语，说具体的对象和要做成什么，通常40字以内。候选编号逐字使用，不能漏掉本轮明确涉及的目标。输出前逐项核对actions：每一项都必须对应本轮真实用户内容，删除无关或重复的项。目标结构也由你在回答前调整：调整完才给主助手放背景，主助手自己不改目标，所以会影响本轮背景的调整必须在这一轮做。依据是本轮真实用户内容和sources里上一轮的回答；上一轮回答里才说清的新结构，这一轮就调整。actions按顺序执行。move：某个候选目标其实属于另一个进行中的候选目标，例如用户把它说成另一件事的一部分，或candidates的path显示它挂错了上级；nodeId填要挪的目标，parentId填新上级，挪的是原目标，经历、条目和下级跟着走。rename：同一个结果有了更准确的说法时改写nodeId的名字；同一结果下换做法或步骤（先讨论再写、先盘点再改稿）不改名。add_parent：讨论里出现了nodeId之上更上层的目标，就在它和它原来的上级之间加一层名为name的目标，本轮挂到新上层。move和rename只调整树，不决定本轮归哪里，actions里仍须有continue、switch、create、create_child或add_parent指明本轮目标。结构调整的依据须是用户说出的结果或用户认可的内容，只是助手对下一步的理解不算，拿不准就不调整。不挪根、不改根的名字，不挪到自己或自己的下级下面，新上级须是进行中的目标；选定分支时，不对分支起点用move或add_parent。每个结构动作的reason用一句话写依据，用户会在目标面板上看到。`,
   consolidation: `整理本节点自己的经历，不混入子节点进度。保留产出、已定决定、已约定下一步、尚未确认项；区分用户决定与助手建议。被推翻决定保留先后关系。离开或完成非根节点时，逐条判断本节点的有效理解和方法：有独立依据、离开具体任务仍成立的，提到需要它的最近祖先；其余在kept写明理由。受用户保护或来源不明的条目留在本节点。完成或离开时回看有效做法，无依据可留空。threshold 触发只生成宿主给定覆盖范围的摘要，broaden、kept 与 retrospect 必须为空；最近3轮由宿主保留，不自行扩大覆盖。`,
   verification: `根据实际暴露版本、后续反馈与适用机会检验理解/方法。分清生成、存放、进入上下文、实际使用哪个环节出错，再选操作；用户保护项只能附证据。祖先条目只提交本节点证据，不把局部例外推广到兄弟。方法未遇到情境是 unclear，不能把沉默算达标。读同类簇时可判断 none，类别相同不代表原因相同；强正面要与 ignored/unknown/rejected 对照。看有没有更好的做法，有依据才提出。检验标准不能被学习补充文字改动。`,
@@ -554,8 +603,12 @@ const roles = {
 调用协议固定为 entry --input <宿主生成的临时JSON参数文件>，只读试跑时宿主另外加 --dry-run。--input后的路径位于工作区外的临时执行目录，不是待处理的业务文件：先从process.argv找到--input后的路径，再JSON.parse(readFileSync(该路径,'utf8'))取得业务参数对象。例如writer_probe.args={"input":"tasks.json","output":"tasks.md"}时，该对象就是临时JSON文件内容；脚本随后从对象的input/output字段取得业务路径，按process.cwd()工作区解析。不要要求临时参数文件位于工作区，不要把它当tasks.json，也不要改成--output/--write等宿主不会传入的命令行参数。没有--dry-run时才允许执行已获授权的写入；试跑时仅打印拟进行的操作。argSchema描述业务参数对象，与writer_probe.args及使用说明一致。
 writer_probe 是只读试验，不证明真实写入正确；如实列 verified/notVerified/problems。默认无网络，不能从请求里出现联网命令推导权限；实际能力由可信 manifest 和操作系统限制。用 writer_finish 提交文件清单和使用说明，再返回与已完成产物完全一致的最终JSON，不自行执行生成脚本。最多12个模型步骤，整个任务120秒。`,
 };
-export function compilePrompt(role) {
+export function compilePrompt(role, outputProtocol) {
   if (!ROLES.includes(role)) fail('OUTPUT_ROLE', 'Unknown role');
+  if (role === 'learning' && outputProtocol === CHECKPOINT_LEARNING) {
+    const prompt = checkpointLearningPrompt;
+    return freeze({ version: CHECKPOINT_LEARNING_VERSION, role, schemaVersion: CONTRACT, schemaHash: digest(checkpointSchema), text: prompt, hash: digest(prompt) });
+  }
   if (role === 'learning') {
     const version = 'arcfold.tree.learning/6.3.0';
     const text = `${version}
@@ -575,7 +628,7 @@ categories 判断本轮用户原话的反馈类别，仅从 ${CATEGORIES.join('�
 changes 每项为 {"targetId":"已有理解编号","targetVersion":1,"mark":"changed","scope":"local","content":"新的理解","quote":{"sourceId":"本轮用户来源编号","text":"逐字原话"}}。developments 每项为 {"targetId":"已有理解编号","targetVersion":1,"content":"推进后的理解","source":"assistant_inferred","basis":"本轮推动变化的内容","sourceIds":["本轮来源编号"]}。method 为 {"kind":"collaboration","short":{"situation":"何时适用","action":"怎么做","basis":"依据","notApplicable":"何时不适用"},"long":null,"expectedEffect":{"category":"类别","change":"gone、less或more","text":"预期反馈变化"},"sourceIds":["本轮用户来源编号"]}。没有可学的内容就输出空数组和 null。`;
     return freeze({ version, role, schemaVersion: CONTRACT, schemaHash: digest(OUTPUT_SCHEMAS.learning), text, hash: digest(text) });
   }
-  const schema = OUTPUT_SCHEMAS[role] ?? null, version = role === 'attribution' ? 'arcfold.tree.attribution/3.1.6' : role === 'verification' ? 'arcfold.tree.verification/3.1.16' : role === 'consolidation' ? 'arcfold.tree.consolidation/3.1.12' : role === 'script_writer' ? 'arcfold.tree.script_writer/3.1.7' : role === 'main' ? 'arcfold.tree.main/3.1.7' : PROMPT_VERSION;
+  const schema = OUTPUT_SCHEMAS[role] ?? null, version = role === 'attribution' ? 'arcfold.tree.attribution/3.1.6' : role === 'verification' ? 'arcfold.tree.verification/3.1.16' : role === 'consolidation' ? 'arcfold.tree.consolidation/3.1.12' : role === 'script_writer' ? 'arcfold.tree.script_writer/3.1.7' : role === 'main' ? 'arcfold.tree.main/4.0.0' : PROMPT_VERSION;
   const binding = schema ? '\n编号必须按类型核对：evidence、sourceIds、sourceId只能用sources中原件的id；不能用turnId、windowId、exposureId、条目id、repairId或自编标签替代来源。targetId等条目引用只用knownItems的id和对应version；节点引用只用allowedIds.nodeIds。不能因为编号出现在输入某处，就把它放入任意引用字段。没有对应证据就不生成该项。' : '';
   const roleChecks = role === 'consolidation' ? '\n先读trigger.reason选择本次允许的输出：threshold时只填写summary，broaden=[]，kept=[]，retrospect={"understandings":[],"methods":[]}；node_leave、leave_timeout或node_complete时填写摘要，对outputBindings.scopeReviewItemIds逐条选择broaden或kept，并回看有原话依据的新理解或方法；threshold和node_complete时setDown为null。进度、产出和本轮动作只放summary，不把它们重复存成理解。summary.next只写用户已约定的下一步；助手提议和待确认项放pending。不能从“保留草稿”推断用户决定暂停推进。' : role === 'verification' ? '\n先检查本次是否有sourceRecheck。有时用户把一条原话改归其他目标，原条目由多条原话形成，仍需按留下的证据复核；此时不是下面的常规效果检验。sources只含仍属于本目标的依据，knownItems中旧内容是待核主张，不能自己证明自己，也不能补回已移走的原文。只处理指定条目，operations或probes合计恰好一项，其余所有数组为空（proposals保留两个空数组）。证据仍完整支持原内容时support；只支持更窄的理解/纯文字方法时rewrite，替代文字只用剩余依据；已明确不再成立时withdraw；不足以判断时probe，说明缺什么。保护条目一律probe。补充做法需要改字，或带脚本方法需要改写时用probe，不能借复核增加/改动执行组件。operation.stage固定none；support会创建仅绑定所引剩余依据的新版本，不代表方法效果met；rewrite的sourceIds与evidence必须相同。不要留下空结果，也不要把归属调整自动算为模型生成错误。没有sourceRecheck时才做下面的常规检验。' : '';
   const protocolChecks = role === 'verification' ? '\n每个新方法的expectedEffect须给出category、change、text，说明预期哪类反馈怎样变化；类别只能用固定枚举，不能以用户明确要求为由省略。只有输入trigger.directRequirement.category已由程序提供时，才可用null让宿主补齐。没有足够依据给预期效果时，不生成该方法。' + (role === 'verification' ? '\nproposals中origin表示本次提议来自哪种检查：常规检查填routine，漏做检查填missed，具体问题簇填cluster:<该簇id>；它不是节点归属，不得填nodeId。簇id只能来自输入allowedIds.clusters。输入把事件按反馈类别放在一起，只是待检查的候选，不表示此前有人已断言它们同因；不能把收到这个簇写成一次已经发生的错误或漏做。missed只列原文、实际结果或工具记录能证明已漏做的动作，没有这种证据就为空。' : '') : '';
@@ -613,6 +666,7 @@ function requiresMethodRepair(envelope, item) {
   return item.kind === 'method' && !item.userProtected && (envelope.reviewNodeIds ?? envelope.scope.nodeIds).includes(item.nodeId);
 }
 export function outputBindings(envelope) {
+  if (envelope.role === 'learning' && envelope.outputProtocol === CHECKPOINT_LEARNING) return {};
   const current = new Set(envelope.currentTurn?.sourceIds ?? []);
   const typed = role => envelope.sources.filter(s => current.has(s.id) && s.role === role && s.origin === (role === 'user' ? 'user' : 'model')).map(s => s.id);
   if (envelope.role === 'consolidation') {

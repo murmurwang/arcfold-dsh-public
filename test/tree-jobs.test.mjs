@@ -32,11 +32,11 @@ test('G4/R12: all six roles use real native Agent -> patched adapter -> owned tr
   assert.throws(() => nativeRequestIdentity(f.business, f.ctx.sessions, { sessionId: 'unrelated', purpose: 'extra' }));
 });
 
-test('R05: two learning jobs reuse one durable node session; their persisted message identities do not change', async t => {
+test('R05: two native learning jobs have independent sessions and only their own frozen inputs', async t => {
   const f = await nativeFixture(t); const a = await f.owner.run(f.enqueue('learning').id), b = await f.owner.run(f.enqueue('learning').id);
-  assert.equal(a.status, 'committed', JSON.stringify(a.error)); assert.equal(b.status, 'committed', JSON.stringify(b.error)); assert.equal(a.nativeSessionId, b.nativeSessionId); assert.notEqual(a.nativeMessage.id, b.nativeMessage.id);
-  const sessions = f.repo.list('tree_learning_sessions'); assert.equal(sessions.length, 1); assert.equal(sessions[0].appendSeq, 2); assert.equal(sessions[0].history.length, 2);
-  assert.equal(f.requests.length, 2); assert.equal(f.requests[1].body.messages.filter(m => m.content?.some(b => b.type === 'text' && b.text.includes(a.id))).length, 1);
+  assert.equal(a.status, 'committed', JSON.stringify(a.error)); assert.equal(b.status, 'committed', JSON.stringify(b.error)); assert.notEqual(a.nativeSessionId, b.nativeSessionId); assert.notEqual(a.nativeMessage.id, b.nativeMessage.id);
+  assert.deepEqual(f.repo.list('tree_learning_sessions'), []);
+  assert.equal(f.requests.length, 2); assert.equal(f.requests[1].body.messages.filter(m => m.content?.some(b => b.type === 'text' && b.text.includes(a.id))).length, 0);
 });
 
 test('R11: writer continuation uses the real native tool loop, only broker tool names and a distinct ledger entry per step', async t => {
@@ -47,7 +47,7 @@ test('R11: writer continuation uses the real native tool loop, only broker tool 
 
 test('R04/C11: invalid final JSON is preserved without retry or domain commit', async t => {
   const f = await nativeFixture(t, () => '{"understandings":['); const result = await f.owner.run(f.enqueue('learning').id);
-  assert.equal(result.status, 'invalid_output', JSON.stringify(result.error)); assert.equal(result.rawMessage.content[0].text, '{"understandings":['); assert.ok(result.rawHash); assert.equal(f.repo.list('tree_learning_sessions')[0].appendSeq, 0);
+  assert.equal(result.status, 'invalid_output', JSON.stringify(result.error)); assert.equal(result.rawMessage.content[0].text, '{"understandings":['); assert.ok(result.rawHash); assert.deepEqual(f.repo.list('tree_learning_sessions'), []);
   await f.owner.run(result.id); await f.owner.recover(); assert.equal(f.requests.length, 1); assert.equal(f.ledger.list()[0].status, 'settled');
 });
 
@@ -83,7 +83,7 @@ for (const boundary of ['receive', 'validate', 'commit']) test(`R04: reopen SQLi
   const repo = new TreeRepository({ treeFilename: f.repo.filename, userId: 'fixture-user' }); t.after(() => repo.close());
   const jobs = new TreeJobs({ repository: repo, assertSources: f.jobs.assertSources });
   const recovered = new TreeModelOwner({ jobs, host: f.ctx, ledgerLookup: id => f.ledger.get(id), applyResult: () => { commits++; return { fixtureReceipt: true }; } });
-  const results = await recovered.recover(); assert.equal(results[0].status, 'committed'); assert.equal(commits, 1); assert.equal(repo.list('tree_learning_sessions')[0].appendSeq, 1);
+  const results = await recovered.recover(); assert.equal(results[0].status, 'committed'); assert.equal(commits, 1); assert.deepEqual(repo.list('tree_learning_sessions'), []);
   await recovered.recover(); assert.equal((await recovered.run(first.id)).status, 'committed'); assert.equal(f.requests.length, 1); assert.equal(commits, 1);
 });
 
@@ -135,19 +135,6 @@ test('R11: writer wall-clock deadline cancels the actual host while one model re
   const f = await nativeFixture(t, async () => { resolveEntered(); await gate; return minimal.script_writer; }, { timers: { setTimeout(fn, ms) { assert.equal(ms, 120000); timeout = fn; return 'synthetic-clock'; }, clearTimeout(id) { assert.equal(id, 'synthetic-clock'); } } });
   const running = f.owner.run(f.enqueue('script_writer').id); await entered; timeout(); release();
   const result = await running; assert.equal(result.status, 'unknown'); assert.equal(f.requests.length, 1); assert.equal(f.ledger.list()[0].status, 'unknown');
-});
-
-test('R05: successful summary advances epoch with exact coverage and latest three receipts; failed summary keeps queued learning paused', async t => {
-  const f = await nativeFixture(t); const completed = [];
-  for (let n = 0; n < 4; n++) completed.push(await f.owner.run(f.enqueue('learning').id));
-  const nodeId = f.repo.rootId(), prior = f.repo.list('tree_learning_sessions')[0], recentJobIds = completed.slice(-3).map(j => j.id);
-  f.jobs.pauseLearning(nodeId, 'Summary has not yet succeeded'); const waiting = f.enqueue('learning'); assert.throws(() => f.jobs.prepare(waiting.id), { code: 'LEARNING_PAUSED' });
-  let summary; f.repo.transaction(() => { summary = f.repo.save('tree_summaries', { id: 'verified-summary', nodeId, version: 1, oneLine: '合成摘要', body: {}, throughTurnIds: [], sourceRefs: completed[0].input.sources.map(s => s.ref), previousVersion: null, sourceWatermark: prior.sourceWatermark, coveredJobIds: [completed[0].id] }); });
-  assert.throws(() => f.jobs.replaceEpoch(nodeId, { summaryId: summary.id, sourceWatermark: prior.sourceWatermark, recentJobIds: [], summaryHash: digest(summary) }), { code: 'EPOCH_COVERAGE' });
-  assert.equal(f.repo.list('tree_learning_sessions')[0].sessionId, prior.sessionId);
-  const next = f.jobs.replaceEpoch(nodeId, { summaryId: summary.id, sourceWatermark: prior.sourceWatermark, recentJobIds, summaryHash: digest(summary) });
-  assert.equal(next.contextEpoch, 2); assert.notEqual(next.sessionId, prior.sessionId); assert.deepEqual(next.history, prior.history); assert.deepEqual(next.recentJobIds, recentJobIds); assert.equal(next.paused, false);
-  assert.equal(f.jobs.get(waiting.id).status, 'queued'); assert.ok(next.history.every(h => h.sourceRefs.length && h.nativeLogRef));
 });
 
 test('full-request input bounds and missing long-context counter reject before the provider body executes', async t => {

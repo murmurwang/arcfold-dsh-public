@@ -13,7 +13,7 @@ function scanner(t) {
   const f = learningFixture(t), diagnostics = [], enqueued = [], started = [];
   const runtime = Object.assign(Object.create(TreeRuntime.prototype), {
     closed: false, repo: f.repo, consolidation: f.consolidation, workers: new Map(),
-    learning: { enqueue() {} }, verification: { enqueueCorrection() {} },
+    learning: { planCorrections() {}, enqueue() {}, pendingTurns: () => [] }, verification: { enqueueCorrection() {} },
     jobs: { queued: () => [], prepare() {}, transition() {} },
     diagnostic: (kind, error, extra = {}) => diagnostics.push({ kind, code: error.code, ...extra }),
     enqueueSummary: plan => { enqueued.push([plan.nodeId, plan.reason]); return plan; },
@@ -32,10 +32,9 @@ test('a goal whose source is missing is reported and skipped; the other idle goa
   stale(broken); stale(healthy); revoke(broken);
   runtime.planScan();
   assert.deepEqual(enqueued, [[healthy, 'leave_timeout']]);
-  // The broken goal was also left (a later turn went to the healthy one), so
-  // both the leave and the idle-timeout path report it; neither stops the scan.
-  assert.deepEqual(diagnostics.map(d => [d.kind, d.code, d.nodeId, d.reason]), [['summary_plan', 'SUMMARY_SOURCE_REVOKED', broken, 'node_leave'], ['summary_plan', 'SUMMARY_SOURCE_REVOKED', broken, 'leave_timeout']]);
-  assert.equal(f.repo.get('tree_nodes', broken).currentSummaryId, undefined, 'no summary is written from a partial source');
+  // A departed goal takes priority over its idle timeout.
+  assert.deepEqual(diagnostics.map(d => [d.kind, d.code, d.nodeId, d.reason]), [['summary_plan', 'SUMMARY_SOURCE_REVOKED', broken, 'node_leave']]);
+  assert.equal(f.repo.get('tree_summaries', f.repo.get('tree_nodes', broken).currentSummaryId).reason, 'node_leave', 'the existing checkpoint summary remains');
 });
 
 test('a completed goal that cannot be planned does not stop the others either', async t => {
@@ -53,7 +52,7 @@ test('a completed goal that cannot be planned does not stop the others either', 
 test('queued jobs are started even when planning fails unexpectedly', async t => {
   const { runtime, diagnostics, started } = scanner(t);
   runtime.planScan = () => { throw Object.assign(new Error('unexpected planning failure'), { code: 'SYNTHETIC' }); };
-  runtime.jobs.queued = () => [{ id: 'queued-learning', role: 'learning' }];
+  runtime.jobs.queued = () => [{ id: 'queued-learning', role: 'learning', input: { outputProtocol: 'checkpoint-v1' }, trigger: {} }];
   const progress = await runtime.scanOne();
   await Promise.all(runtime.workers.values());
   assert.equal(progress, true);

@@ -164,7 +164,7 @@ test('native auxiliary requests carry the model view; a message bound earlier is
 });
 
 for (const nativeModels of [false, true]) {
-  test((nativeModels ? 'Native' : 'Metered') + ' learning omits supplements on resume and keeps the durable original', async t => {
+  test((nativeModels ? 'Native' : 'Metered') + ' learning keeps the archived message and sends no old material in a new job', async t => {
     const f = await nativeFixture(t, undefined, { nativeModels });
     const node = f.repo.rootId(), marker = '合成旧补充指令哨兵';
     const input = envelope('learning', [node]);
@@ -203,27 +203,25 @@ for (const nativeModels of [false, true]) {
     } finally { await old.dispose(); }
     const later = await f.owner.run(f.enqueue('learning').id);
     for (const completed of [earlier, later]) assert.equal(completed.status, 'committed', JSON.stringify(completed.error));
-    assert.equal(earlier.nativeSessionId, later.nativeSessionId);
+    assert.notEqual(earlier.nativeSessionId, later.nativeSessionId);
     assert.equal(f.requests.length, 2);
-    for (const row of f.requests) {
-      const blocks = row.body.messages.flatMap(m => m.content ?? []).filter(b => b.type === 'text' && b.text.includes(earlier.id));
-      assert.equal(blocks.length, 1);
-      const { knownItems, constraints, epochSeed, sources } = JSON.parse(blocks[0].text);
-      assert.notEqual(knownItems.length, 0);
-      assert.ok(knownItems.every(item => item.kind !== 'supplement'));
-      assert.deepEqual(JSON.parse(constraints[0].text), { understandings: ['保留旧背景中的理解'] });
-      assert.deepEqual(JSON.parse(epochSeed.recent[0].input.constraints[0].text), JSON.parse(constraints[0].text));
-      assert.deepEqual(epochSeed.recent[0].output, {});
-      assert.deepEqual(sources, input.sources);
-      assert.ok(!blocks[0].text.includes(marker));
-    }
+    const blocks = f.requests[0].body.messages.flatMap(m => m.content ?? []).filter(b => b.type === 'text' && b.text.includes(earlier.id));
+    assert.equal(blocks.length, 1);
+    const { knownItems, constraints, epochSeed, sources } = JSON.parse(blocks[0].text);
+    assert.notEqual(knownItems.length, 0);
+    assert.ok(knownItems.every(item => item.kind !== 'supplement'));
+    assert.deepEqual(JSON.parse(constraints[0].text), { understandings: ['保留旧背景中的理解'] });
+    assert.deepEqual(JSON.parse(epochSeed.recent[0].input.constraints[0].text), JSON.parse(constraints[0].text));
+    assert.deepEqual(epochSeed.recent[0].output, {});
+    assert.deepEqual(sources, input.sources);
+    assert.ok(!blocks[0].text.includes(marker));
+    const secondRequest = JSON.stringify(f.requests[1].body.messages);
+    assert.ok(!secondRequest.includes(earlier.id) && !secondRequest.includes(marker));
+
     assert.deepEqual(f.jobs.get(earlier.id).nativeMessage, message);
     assert.equal(canonicalJson(f.jobs.get(earlier.id).input), originalInput);
     const durable = await f.owner.readEvents(earlier.nativeSessionId);
     const archivedEvent = durable.find(event => event.type === 'user/message' && event.data.content[0]?.text === originalInput);
     assert.deepEqual(archivedEvent.data, message);
-    const projected = durable.filter(event => event.type === 'user/message' && event.sourceEventSeqs?.includes(archivedEvent.seq));
-    assert.equal(projected.length, 1);
-    assert.ok(!projected[0].data.content[0].text.includes(marker));
   });
 }

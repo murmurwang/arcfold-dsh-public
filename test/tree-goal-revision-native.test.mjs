@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { integratedFixture } from './fixtures/tree-integration/native.mjs';
-import { emptyLearning, emptyVerification } from './fixtures/tree-learning/helpers.mjs';
+import { checkpointResult, emptyVerification } from './fixtures/tree-learning/helpers.mjs';
 
 // Since 092 goals are adjusted before the answer by attribution, and main has
 // no goal tool. These run the real native loop with a synthetic model.
@@ -17,8 +17,10 @@ async function conversation(t, attribution) {
   const ids = {}, mains = [];
   const f = await integratedFixture(t, (row, { repo }) => {
     if (row.role === 'attribution') return { actions: attribution(turnNo, ids, repo, row), statusChanges: [] };
-    if (row.role === 'learning') return emptyLearning();
+    if (row.role === 'learning') return checkpointResult();
     if (row.role === 'verification') return emptyVerification();
+    if (row.role === 'consolidation') return { summary: { ...checkpointResult().summary, outputs: [], decisions: [] },
+      broaden: [], retrospect: { understandings: [], methods: [] } };
     if (row.role === 'main') mains.push({ turnNo, body: row.body });
     return '合成答复。';
   });
@@ -65,9 +67,13 @@ test('attribution renames a goal and adds a parent before the answer; the turn a
   assert.equal(f.repo.get('tree_nodes', ids.plan).name, '从两条主线推导计划');
   const table = currentNodes(mains.find(m => m.turnNo === 2).body);
   assert.deepEqual(table.map(n => n.id), [parent]); assert.equal(table[0].name, OPEN_DAY);
-  const learning = f.repo.list('tree_jobs', job => job.kind === 'learning' && (job.input.turnId === second.id || job.trigger?.turnId === second.id));
-  assert.ok(learning.length > 0, 'the turn scheduled learning');
-  assert.ok(learning.every(job => job.nodeIds.includes(parent)), "this turn's learning lands on the new parent");
+  const queued = f.runtime.learning.requestCompaction(parent);
+  assert.deepEqual(queued.input.turns.map(row => row.turnId), [second.id]);
+  await f.runtime.idle();
+  const learned = f.jobs.get(queued.id);
+  assert.equal(learned.status, 'committed');
+  assert.deepEqual(learned.nodeIds, [parent]);
+  assert.equal(f.repo.get('tree_nodes', parent).learnedThroughTurnId, second.id);
 });
 
 test('a move that cannot apply falls back to the previous goal; the tree is unchanged and main still answers', async t => {

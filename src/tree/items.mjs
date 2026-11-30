@@ -43,15 +43,15 @@ export class ItemService extends DomainService {
     if (item.kind === 'supplement') fail('READ_ONLY_ITEM', 'Historical supplements are read-only');
     return item;
   }
-  #newItem(kind, nodeId, content, refs, sourceKind, { lifecycle = 'active' } = {}) {
-    const id = randomUUID(); this.repo.save('tree_items', { id, kind, nodeId, activeVersion: lifecycle === 'active' ? 1 : null, draftVersion: lifecycle === 'draft' ? 1 : null, lifecycle, validation: 'unverified', userProtected: this.context().actor.kind === 'user', originNodeId: nodeId, originChain: [nodeId] });
+  #newItem(kind, nodeId, content, refs, sourceKind, { lifecycle = 'active', userProtected = this.context().actor.kind === 'user' } = {}) {
+    const id = randomUUID(); this.repo.save('tree_items', { id, kind, nodeId, activeVersion: lifecycle === 'active' ? 1 : null, draftVersion: lifecycle === 'draft' ? 1 : null, lifecycle, validation: 'unverified', userProtected, originNodeId: nodeId, originChain: [nodeId] });
     this.repo.save('tree_item_versions', { id: versionId(id, 1), itemId: id, version: 1, content, sourceKind, sourceRefs: refs, reason: 'proposal' }); return id;
   }
   #textItem(kind, proposal, nodeId) {
     shape(proposal, ['content', 'source', 'sourceRefs']); text(proposal.content, 'content', 2000); oneOf(proposal.source, ['user_expressed', 'assistant_inferred', 'unknown'], 'source');
     const refs = this.refs(proposal.sourceRefs, { user: proposal.source === 'user_expressed' }); return this.#newItem(kind, nodeId, proposal.content, refs, proposal.source);
   }
-  #method(proposal, nodeId, { legacy, previous = null }) {
+  #method(proposal, nodeId, { legacy, previous = null, sourceKind = 'assistant_inferred', userProtected = this.context().actor.kind === 'user' }) {
     if (legacy) shape(proposal, [...METHOD_FIELDS, 'expectedEffect']);
     else {
       shape(proposal, METHOD_FIELDS, ['expectedEffect', 'servesItemId', 'extra']);
@@ -67,11 +67,11 @@ export class ItemService extends DomainService {
       shape(request, ['purpose', 'evidence', 'files']); text(request.purpose, 'script purpose', 2000); array(request.evidence, 'evidence', 20).forEach(s => text(s, 'evidence id', 512)); array(request.files, 'files', 20).forEach(s => text(s, 'file reference', 512));
     }
     validateExpectation(proposal.expectedEffect, legacy);
-    const refs = this.refs(proposal.sourceRefs), lifecycle = proposal.scriptRequests.length ? 'draft' : 'active';
-    const id = previous?.id ?? this.#newItem('method', nodeId, proposal, refs, 'assistant_inferred', { lifecycle }), version = previous ? previous.activeVersion + 1 : 1;
+    const refs = this.refs(proposal.sourceRefs, { user: sourceKind === 'user_expressed' }), lifecycle = proposal.scriptRequests.length ? 'draft' : 'active';
+    const id = previous?.id ?? this.#newItem('method', nodeId, proposal, refs, sourceKind, { lifecycle, userProtected }), version = previous ? previous.activeVersion + 1 : 1;
     if (previous) {
       this.#withdraw(previous, 'bundle_replaced');
-      this.repo.save('tree_item_versions', { id: versionId(id, version), itemId: id, version, content: proposal, sourceKind: 'assistant_inferred', sourceRefs: refs, reason: 'bundle_replaced', supersedes: previous.activeVersion });
+      this.repo.save('tree_item_versions', { id: versionId(id, version), itemId: id, version, content: proposal, sourceKind, sourceRefs: refs, reason: 'bundle_replaced', supersedes: previous.activeVersion });
       this.replace('tree_items', this.item(id), { lifecycle, activeVersion: lifecycle === 'active' ? version : null, draftVersion: lifecycle === 'draft' ? version : null, validation: 'unverified' });
     }
     const hooks = proposal.hooks.map((h, index) => {
@@ -82,6 +82,88 @@ export class ItemService extends DomainService {
   }
   commitProposal(command) {
     return this.#commitProposal(command, false);
+  }
+  #currentUserRefs(refs) {
+    const supplied = this.refs(refs, { user: true }), allowed = new Set((this.context().currentUserRefs ?? []).map(canonicalJson));
+    if (this.context().actor.role !== 'main' || supplied.some(ref => !allowed.has(canonicalJson(ref))))
+      fail('MEMORY_USER_SOURCE', 'A memory command requires the current main turn’s original user messages');
+    return supplied;
+  }
+  remember(command) {
+    return this.repo.command('rememberUserItem', command, this.actor(['main']), () => {
+      const input = command.input;
+      shape(input, ['nodeId', 'kind', 'content', 'sourceRefs']);
+      this.node(input.nodeId); this.scoped(input.nodeId);
+      const sourceRefs = this.#currentUserRefs(input.sourceRefs);
+      oneOf(input.kind, ['fact', 'understanding', 'method'], 'item kind');
+      let itemId;
+      if (input.kind === 'method') {
+        const target = this.#writableItem(input.content.servesItemId);
+        this.scoped(target.nodeId);
+        if (target.lifecycle !== 'active' || target.stale) fail('METHOD_TARGET_INVALID', 'The fact or understanding this method serves is unavailable');
+        itemId = this.#method({ ...input.content, sourceRefs }, input.nodeId, { legacy: false, sourceKind: 'user_expressed', userProtected: true });
+      } else {
+        text(input.content, 'content', 2000);
+        itemId = this.#newItem(input.kind, input.nodeId, input.content, sourceRefs, 'user_expressed', { userProtected: true });
+      }
+      const item = this.item(itemId);
+      this.replace('tree_items', item, { producerRole: 'user', producerJobId: null });
+      return { itemId, version: item.activeVersion };
+    });
+  }
+  reviseFromUserTurn(command) {
+    return this.repo.command('reviseUserItem', command, this.actor(['main']), () => {
+      const input = command.input;
+      shape(input, ['itemId', 'version', 'action', 'sourceRefs'], ['replacement']);
+      const item = this.#writableItem(input.itemId);
+      this.scoped(item.nodeId);
+      this.repo.requireExpected(command, 'tree_items', item.id);
+      if (item.lifecycle !== 'active' || item.stale || item.activeVersion !== input.version) fail('VERSION_CONFLICT', 'Target version is no longer current');
+      const sourceRefs = this.#currentUserRefs(input.sourceRefs);
+      oneOf(input.action, ['rewrite', 'withdraw'], 'memory action');
+      if (input.action === 'withdraw') {
+        this.#withdraw(item, 'user_turn_withdrawal');
+        return { itemId: item.id, version: input.version, lifecycle: 'withdrawn' };
+      }
+      const old = this.version(item.id, item.activeVersion), version = old.version + 1;
+      let content = input.replacement;
+      if (item.kind === 'method') {
+        shape(content, ['short', 'long']);
+        if (!content.short && !content.long) fail('TEXT_REQUIRED', 'A method needs text');
+        if (content.short) { content = { ...content, short: { basis: '', ...content.short } }; validateShort(content.short); }
+        if (content.long) validateLong(content.long);
+        content = { ...old.content, ...content, sourceRefs };
+        this.#copyBundle(item, old.version, version, { short: content.short, long: content.long,
+          evaluation: { status: 'unverified', windowId: null, evidenceIds: [] } });
+      } else text(content, 'replacement', 2000);
+      this.repo.save('tree_item_versions', { id: versionId(item.id, version), itemId: item.id, version, content, sourceKind: 'user_expressed',
+        sourceRefs, supersedes: old.version, reason: 'user_turn_rewrite' });
+      this.replace('tree_items', item, { activeVersion: version, userProtected: true, producerRole: 'user', producerJobId: null, validation: 'unverified' });
+      for (const exposure of this.repo.list('tree_exposures', row => !row.revoked && row.itemVersions.some(ref => ref.itemId === item.id)))
+        this.replace('tree_exposures', exposure, { revoked: true, invalidationReason: 'user_turn_rewrite' });
+      return { itemId: item.id, version, lifecycle: 'active' };
+    });
+  }
+  markLearningChange(command) {
+    return this.repo.command('markLearnedItemChange', command, this.actor(['learning']), () => {
+      const input = command.input;
+      shape(input, ['itemId', 'version', 'mark', 'content', 'sourceRefs']);
+      const item = this.#writableItem(input.itemId);
+      this.scoped(item.nodeId); this.repo.requireExpected(command, 'tree_items', item.id);
+      if (item.lifecycle !== 'active' || item.stale || item.activeVersion !== input.version) fail('VERSION_CONFLICT', 'Target version is no longer current');
+      if (item.userProtected) fail('USER_PROTECTED', 'Learning cannot replace protected content');
+      const refs = this.refs(input.sourceRefs, { user: true });
+      const mark = oneOf(input.mark, ['invalid', 'changed'], 'change status');
+      text(input.content, 'updated content', 2000);
+      const replacementId = item.kind === 'method' ? null : this.#newItem(item.kind, item.nodeId, input.content, refs, 'user_expressed');
+      if (replacementId) {
+        const replacement = this.item(replacementId);
+        this.replace('tree_items', replacement, { producerRole: 'learning', producerJobId: this.context().actor.id });
+      }
+      const noted = this.replace('tree_items', item, { replacedBy: replacementId, correctionText: input.content, correctionSourceRefs: refs });
+      this.#withdraw(noted, 'learning_' + mark, mark);
+      return { itemId: item.id, lifecycle: mark, replacementId };
+    });
   }
   // Use the original command type for roles with the earlier prompt contract,
   // including replay of their already-recorded receipts.
