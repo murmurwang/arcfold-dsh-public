@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { integratedFixture } from './fixtures/tree-integration/native.mjs';
-import { emptyLearning, emptyVerification } from './fixtures/tree-learning/helpers.mjs';
+import { checkpointResult, emptyVerification } from './fixtures/tree-learning/helpers.mjs';
 import { bootstrapFixture } from './fixtures/tree-integration/bootstrap.mjs';
 import { ItemService } from '../src/tree/items.mjs';
 import { historicalSupplement, method } from './fixtures/tree-domain/helpers.mjs';
@@ -21,7 +21,7 @@ const summary = () => ({ summary: { oneLine: '合成事项已整理', status: '�
 
 const answer = ({ role, input }) => {
   if (role === 'attribution') return { actions: [{ action: 'continue', nodeId: input.scope.nodeIds[0] }], statusChanges: [] };
-  if (role === 'learning') return emptyLearning();
+  if (role === 'learning') return checkpointResult();
   if (role === 'verification') return emptyVerification();
   return '合成答复。';
 };
@@ -110,7 +110,6 @@ test('B7 corrected mixed-source item reaches a bounded recheck owner', async t =
   const owners = f.repo.list('tree_jobs', j => j.role === 'verification' && j.nodeIds.includes(retained.nodeIds[0]));
   t.diagnostic(JSON.stringify({ stale: f.repo.get('tree_items', itemId).stale, intents: intents.map(j => ({ id: j.id, status: j.status })), owners: owners.map(j => ({ id: j.id, status: j.status })) }));
   assert.equal(intents.length, 1);
-  assert.equal(f.repo.list('tree_jobs', j => j.role === 'learning' && j.trigger.turnId === removed.id && j.nodeIds.includes(other.nodeIds[0])).length, 1);
   assert.equal(owners.length, 1, 'A mixed-source correction must reach a real verification owner, not remain a queued scheduling intent');
   assert.equal(owners[0].status, 'committed', JSON.stringify(owners[0].error));
   const item = f.repo.get('tree_items', itemId), currentVersion = f.repo.get('tree_item_versions', digest(['item_version', itemId, item.activeVersion]));
@@ -132,7 +131,7 @@ test('new tree real-chat route uses owned website accounting without creating a 
   const f = await bootstrapFixture(t, answer, { webOnly: true }), agent = await f.main('website-accounting');
   const turn = await f.turn(agent, '合成真实对话入口检查');
   assert.equal(turn.status, 'settled');
-  assert.deepEqual(f.requests.map(r => r.role), ['attribution', 'main', 'learning']);
+  assert.deepEqual(f.requests.map(r => r.role), ['attribution', 'main']);
   assert.ok(f.repo.list('tree_jobs').filter(j => j.role).every(j => j.status === 'committed'));
   const summary = f.ctx.arcfoldDeepSeekTransport.summary();
   assert.equal(summary.scope, 'web-unlimited');
@@ -151,30 +150,10 @@ test('website main job records the actual selected model version when a native b
   assert.equal(flash.reasoningEffort, 'max'); assert.equal(flash.budgetScope, 'web-unlimited');
   const turn = await f.turn(agent, '用Pro处理这条合成原话，后台继续使用Flash。');
   assert.equal(turn.status, 'settled');
-  assert.deepEqual(f.requests.map(r => [r.role, r.body.model]), [['attribution', 'deepseek-flash'], ['main', 'deepseek-v4-pro'], ['learning', 'deepseek-flash']]);
+  assert.deepEqual(f.requests.map(r => [r.role, r.body.model]), [['attribution', 'deepseek-flash'], ['main', 'deepseek-v4-pro']]);
   assert.ok(f.repo.list('tree_jobs', j => j.role).every(j => j.status === 'committed'));
   for (const request of f.requests) assert.ok([...f.runtime.tokenCounter.cache.values()].some(reading => reading.wireHash === digest(request.body)), 'Each actual Pro/Flash wire request was counted with its matching frozen encoder');
   assert.equal(f.repo.list('tree_jobs', j => j.role === 'main')[0].modelConfig.reasoningEffort, 'max');
-});
-
-test('a rejected learning response stays rejected while the next real user turn continues the same native worker with its failure receipt', async t => {
-  let learningCalls = 0;
-  const f = await integratedFixture(t, row => row.role === 'learning' ? ++learningCalls === 1 ? '{"understandings":[' : emptyLearning() : answer(row));
-  const agent = await f.main('learning-after-rejection');
-  const firstTurn = await f.turn(agent, '第一轮合成原话。');
-  const first = f.repo.list('tree_jobs', j => j.role === 'learning')[0];
-  assert.equal(first.status, 'invalid_output'); assert.ok(first.rawHash);
-  const firstView = f.runtime.ui.turnJobs(firstTurn).filter(j => j.current && j.role === 'learning');
-  assert.deepEqual(firstView.map(j => [j.id, j.status]), [[first.id, 'invalid_output']]);
-  await f.turn(agent, '第二轮是新的原话，不重发上一轮。');
-  const second = f.repo.list('tree_jobs', j => j.role === 'learning' && j.id !== first.id)[0];
-  assert.equal(second.status, 'committed', JSON.stringify(second.error)); assert.equal(second.nativeSessionId, first.nativeSessionId);
-  assert.deepEqual(second.input.previousReceipt.rejectedOutputs.map(r => [r.jobId, r.state, r.adopted]), [[first.id, 'invalid_output', false]]);
-  assert.equal(f.repo.list('tree_learning_sessions')[0].history.length, 1);
-  assert.equal(f.repo.list('tree_items').length, 0); assert.equal(learningCalls, 2);
-  await f.runtime.owner.recover(); await f.runtime.owner.run(first.id);
-  assert.equal(learningCalls, 2); assert.deepEqual(f.repo.get('tree_jobs', first.id), first);
-  assert.deepEqual(f.runtime.ui.turnJobs(firstTurn).filter(j => j.current && j.role === 'learning'), firstView);
 });
 
 test('G6 native overflow keeps the original without dispatch, then an authenticated branch choice resumes it exactly once', async t => {
@@ -195,16 +174,16 @@ test('G6 native overflow keeps the original without dispatch, then an authentica
   const receipts = await Promise.all([f.runtime.ui.dispatch('session.selectBranch', selected, context), f.runtime.ui.dispatch('session.selectBranch', selected, context)]);
   assert.ok(receipts.some(r => r.state === 'success'));
   await agent.whenIdle(); await f.runtime.idle();
-  assert.deepEqual(f.requests.map(r => r.role), ['attribution', 'main', 'learning']);
+  assert.deepEqual(f.requests.map(r => r.role), ['attribution', 'main']);
   const turn = f.repo.list('tree_turns', t => t.sessionId === agent.session.id)[0]; assert.equal(turn.status, 'settled'); assert.deepEqual(turn.nodeIds, ['overflow-0']);
   assert.equal(turn.userSourceRefs[0].messageId, message.id);
   assert.equal(agent.session.snapshotEvents().filter(e => e.type === 'user/message' && e.data.id === message.id).length, 1);
   const attribution = f.repo.list('tree_jobs', j => j.role === 'attribution')[0]; assert.deepEqual(attribution.input.allowedIds.nodeIds, ['overflow-0']);
   const projection = f.runtime.builder.capture(agent.session.id).segments.find(s => s.key === 'global-overview'); assert.deepEqual(JSON.parse(projection.text).globalOverview.map(n => n.id), ['overflow-0']);
   assert.equal(f.runtime.attribution.capacity(agent.session.id).pending.length, 0); assert.equal(f.runtime.attribution.capacity(other.session.id).blocked, true);
-  await f.runtime.ui.dispatch('session.selectBranch', selected, context); assert.equal(f.requests.length, 3);
+  await f.runtime.ui.dispatch('session.selectBranch', selected, context); assert.equal(f.requests.length, 2);
   await assert.rejects(f.runtime.ui.dispatch('session.selectBranch', { ...selected, requestId: 'try-again', expectedTreeRevision: f.repo.meta().treeRevision, expectedSelectionRevision: 1 }, context), { code: 'CONTINUATION_UNAVAILABLE' });
-  assert.equal(f.requests.length, 3);
+  assert.equal(f.requests.length, 2);
 });
 
 for (const interrupted of [false, true]) test(`G6 cold restart preserves ${interrupted ? 'an uncertain continuation intent without replay' : 'an unsubmitted original for explicit continuation'}`, async t => {
@@ -229,103 +208,10 @@ for (const interrupted of [false, true]) test(`G6 cold restart preserves ${inter
   } else {
     assert.equal((await second.runtime.ui.dispatch('session.selectBranch', payload, context)).state, 'success');
     await resumed.whenIdle(); await second.runtime.idle();
-    assert.deepEqual(second.requests.map(r => r.role), ['attribution', 'main', 'learning']);
+    assert.deepEqual(second.requests.map(r => r.role), ['attribution', 'main']);
     assert.equal(second.repo.list('tree_turns')[0].status, 'settled');
     assert.equal(second.runtime.attribution.capacity(resumed.session.id).pending.length, 0);
   }
-});
-
-test('B7 native learning records corrections and categories without extracting extra observations', async t => {
-  let phase = 1;
-  const blank = () => ({ proposals: [], firstResults: [], proposalResponses: [], resultFeedback: [], confirmedDecisions: [] });
-  const f = await integratedFixture(t, row => {
-    if (row.role === 'main') return phase === 1 ? '建议增加一张清单。结果甲：摘要草稿。结果乙：详细表格。' : '已记录本轮反馈。';
-    if (row.role !== 'learning') return answer(row);
-    const user = row.input.sources.find(s => s.role === 'user' && s.origin === 'user' && row.input.currentTurn.sourceIds.includes(s.id));
-    const assistant = row.input.sources.find(s => s.role === 'assistant' && row.input.currentTurn.sourceIds.includes(s.id));
-    if (phase === 1) return { ...emptyLearning(), correctionClaim: { kind: 'understanding', quote: { sourceId: user.id, text: '我纠正之前的要求：先给整体说明和详细表格。' } }, understandings: [{ content: '用户不要细节（合成错误推断）', source: 'assistant_inferred', sourceIds: [user.id] }],
-      observations: { ...blank(), proposals: [{ sourceId: assistant.id, text: '建议增加一张清单。' }], firstResults: ['结果甲：摘要草稿。', '结果乙：详细表格。'].map(text => ({ sourceId: assistant.id, text })) } };
-    if (phase === 2) {
-      const old = row.input.knownItems.find(i => i.kind === 'understanding');
-      return { ...emptyLearning(), understandings: [{ content: '纠正此前误读：用户要先整体后细节', source: 'user_expressed', sourceIds: [user.id] }],
-        revisions: [{ targetId: old.id, targetVersion: old.version, mark: 'invalid', replacedByIndex: 0, sourceIds: [user.id], correctionEvidence: { scope: 'local', quotes: [{ sourceId: user.id, text: '我没说不要细节，是先整体后细节。' }] } }],
-        categories: [{ category: 'redo', note: '乙需要重做', sourceId: user.id, subjectIds: [] }, { category: 'proceeded', note: '甲继续推进', sourceId: user.id, subjectIds: [] }, { category: 'adopted_proposal', note: '明确接受清单建议', sourceId: user.id, subjectIds: [] }] };
-    }
-    return { ...emptyLearning(), observations: blank() };
-  });
-  const agent = await f.main('semantic-bindings');
-  await f.turn(agent, '我纠正之前的要求：先给整体说明和详细表格。');
-  const old = f.repo.list('tree_items', i => i.kind === 'understanding')[0], original = f.repo.get('tree_item_versions', digest(['item_version', old.id, 1]));
-  assert.equal(f.runtime.metrics.freeze().observations.unresolvedProposals, 0);
-  assert.equal(f.runtime.metrics.freeze().observations.rates.firstPass.value, null);
-  phase = 2; const corrected = await f.turn(agent, '我没说不要细节，是先整体后细节。采用你建议的清单。甲可以继续下一步。乙需要重做。');
-  assert.equal(f.repo.get('tree_items', old.id).lifecycle, 'invalid');
-  assert.deepEqual(f.repo.get('tree_item_versions', original.id), original);
-  const replacement = f.repo.get('tree_items', f.repo.get('tree_items', old.id).replacedBy), version = f.repo.get('tree_item_versions', digest(['item_version', replacement.id, 1]));
-  assert.equal(version.sourceKind, 'user_expressed'); assert.deepEqual(version.sourceRefs, corrected.userSourceRefs);
-  const metrics = f.runtime.metrics.freeze().observations;
-  assert.equal(metrics.rates.adoption.value, null); assert.equal(metrics.rates.adoption.denominator, 0);
-  assert.equal(metrics.rates.firstPass.value, null); assert.equal(metrics.rates.firstPass.denominator, 0);
-  assert.equal(f.repo.meta().progressEvidence[corrected.id].confirmedOutputs.length, 0);
-  assert.equal(f.repo.meta().progressEvidence[corrected.id].confirmedDecisions.length, 0);
-  assert.deepEqual(f.repo.list('tree_signals').map(signal => signal.category).sort(), ['adopted_proposal', 'proceeded', 'redo']);
-  phase = 3; const later = await f.turn(agent, '收到。');
-  assert.equal(f.repo.meta().progressEvidence[later.id].confirmedOutputs.length, 0);
-  assert.equal(f.runtime.metrics.freeze().observations.rates.firstPass.denominator, 0);
-  assert.deepEqual(f.requests.map(r => r.role), ['attribution', 'main', 'learning', 'attribution', 'main', 'learning', 'attribution', 'main', 'learning']);
-  assert.equal(f.repo.list('tree_jobs', j => j.role === 'learning' && j.status === 'committed').length, 3);
-});
-
-for (const boundary of ['prepared', 'submitted', 'result_received', 'committed']) test(`B7 E04 fresh native host reopens ${boundary} learning with exactly-once effects`, async t => {
-  const classify = row => row.role === 'learning' ? { ...emptyLearning(), categories: [{ category: 'approved', note: '合成固定反馈', sourceId: row.input.currentTurn.sourceIds.find(id => row.input.sources.some(s => s.id === id && s.role === 'user' && s.origin === 'user')), subjectIds: [] }] } : answer(row);
-  const first = await integratedFixture(t, classify, { evidenceName: 'before-restart.json' });
-  // Stop the scheduler before its next append, not the host's main loop.
-  first.runtime.scanOne = async () => false;
-  const agent = await first.main('restart-main'), turn = await first.turn(agent, '合成重启验证：这一点很好。');
-  const job = first.runtime.learning.enqueue(turn.id, turn.nodeIds[0]);
-  first.jobs.prepare(job.id);
-  if (boundary === 'submitted') first.jobs.submit(job.id);
-  else if (boundary === 'result_received') {
-    const validate = first.jobs.validate.bind(first.jobs);
-    first.jobs.validate = id => { if (id === job.id) throw new Error('Synthetic crash before validation'); return validate(id); };
-    await first.owner.run(job.id);
-  } else if (boundary === 'committed') await first.owner.run(job.id);
-  assert.equal(first.jobs.get(job.id).status, boundary);
-  const beforeRequests = first.requests.length;
-  await first.shutdown();
-  const restarted = await integratedFixture(t, classify, { root: first.root, evidenceName: 'after-restart.json' });
-  await restarted.transport.recover({ exclusive: true });
-  await restarted.runtime.recover(); await restarted.runtime.idle();
-  const state = restarted.jobs.get(job.id);
-  // A job submitted without a released request is resolved as not sent and
-  // its turn is learned once by a fresh job.
-  assert.equal(state.status, boundary === 'submitted' ? 'failed' : 'committed');
-  if (boundary === 'submitted') {
-    assert.equal(state.error.code, 'LEARNING_INTERRUPTED'); assert.equal(state.notSent, true);
-    const retried = restarted.repo.list('tree_jobs', j => j.role === 'learning' && j.trigger.turnId === turn.id && j.id !== job.id);
-    assert.deepEqual(retried.map(j => j.status), ['committed']);
-  }
-  assert.equal(restarted.requests.filter(r => r.role === 'learning').length, ['prepared', 'submitted'].includes(boundary) ? 1 : 0);
-  const signals = restarted.repo.list('tree_signals').length, sequence = restarted.repo.list('tree_learning_sessions')[0].appendSeq;
-  assert.equal(signals, 1); assert.equal(sequence, 1);
-  await restarted.runtime.recover(); await restarted.runtime.idle();
-  assert.equal(restarted.repo.list('tree_signals').length, signals);
-  assert.equal(restarted.repo.list('tree_learning_sessions')[0].appendSeq, sequence);
-  const allRequests = [...first.requests, ...restarted.requests];
-  assert.equal(allRequests.filter(r => r.role === 'main').length, 1);
-  assert.equal(allRequests.filter(r => r.role === 'learning').length, 1);
-  const attributionCalls = allRequests.filter(r => r.role === 'attribution').length;
-  assert.ok(attributionCalls <= 1);
-  // Under full-suite CPU load the 12s attribution guard may cancel before
-  // dispatch. That valid fallback must not obscure the recovery assertion.
-  if (attributionCalls === 0) {
-    const attribution = restarted.repo.list('tree_jobs', j => j.role === 'attribution')[0];
-    assert.equal(attribution.status, 'cancelled');
-    assert.equal(attribution.cancellationReason, 'ATTRIBUTION_DEADLINE');
-    assert.equal(attribution.invocationIds.length, 0);
-  }
-  assert.equal(restarted.requests.length + beforeRequests, 2 + attributionCalls);
-  assert.equal(restarted.repo.list('tree_turns').length, 1);
 });
 
 test('B7 E03 native cancellation releases admission and retains uncertain cost without learning or replay', async t => {
@@ -347,9 +233,9 @@ test('B7 E03 native cancellation releases admission and retains uncertain cost w
   const reservation = uncertain[0].reservedMicroCny; assert.ok(reservation > 0);
   const later = await f.turn(agent, '这是取消之后新的合成委托。');
   assert.equal(later.status, 'settled');
-  assert.deepEqual(f.requests.map(r => r.role), ['attribution', 'main', 'attribution', 'main', 'learning']);
+  assert.deepEqual(f.requests.map(r => r.role), ['attribution', 'main', 'attribution', 'main']);
   assert.equal(f.ledger.get(uncertain[0].requestId).reservedMicroCny, reservation);
-  assert.equal(f.repo.list('tree_jobs', j => j.role === 'learning' && j.status === 'committed').length, 1);
+  assert.equal(f.repo.list('tree_jobs', j => j.role === 'learning').length, 0);
   assert.equal(f.runtime.mainAdmissions.size, 0);
 });
 
@@ -367,7 +253,7 @@ test('B7 E04 restart cancels a known-unsent main intent and keeps original user 
   assert.equal(second.requests.length, 0); assert.deepEqual(second.repo.get('tree_turns', turn.id).userSourceRefs, refs);
   assert.ok(refs.every(ref => second.runtime.resolveSource(ref)?.origin === 'user'));
   const fresh = await second.main('new-after-unsent'); assert.equal((await second.turn(fresh, '这是重启后的新委托。')).status, 'settled');
-  assert.deepEqual(second.requests.map(r => r.role), ['attribution', 'main', 'learning']);
+  assert.deepEqual(second.requests.map(r => r.role), ['attribution', 'main']);
 });
 
 test('B7 E03 cancellation while waiting for admission removes the waiter and sends no attribution', async t => {
@@ -393,7 +279,7 @@ test('B7 actual business/agent entry points select the separate tree, owned prov
   const f = await bootstrapFixture(t, answer), agent = await f.main('bootstrap-main');
   const turn = await f.turn(agent, '只使用合成资料验证新入口。');
   assert.equal(turn.status, 'settled', JSON.stringify({ jobs: f.repo.list('tree_jobs'), events: agent.session.snapshotEvents() }));
-  assert.deepEqual(f.requests.map(r => r.role), ['attribution', 'main', 'learning']);
+  assert.deepEqual(f.requests.map(r => r.role), ['attribution', 'main']);
   for (const service of ['arcfoldBridge', 'arcfoldMethods', 'arcfoldWork', 'arcfoldLearn']) assert.equal(f.ctx.get(service), undefined);
   assert.equal(existsSync(join(f.root, 'legacy.sqlite')), false);
   assert.equal(f.ctx.arcfoldTreeMode.enabled, true);
@@ -437,7 +323,7 @@ test('B7 five native stop checks merge into one steer, then stop at the second c
   addHooks(f, seed, Array.from({ length: 5 }, (_, n) => ({ moment: 'turn_end', conditions: [], action: 'continue', message: `补做合成项${n + 1}` })));
   const before = f.requests.length, turn = await f.turn(agent, '本轮检查没有补做。');
   const requests = f.requests.slice(before);
-  assert.deepEqual(requests.map(r => r.role), ['attribution', 'main', 'main', 'learning']);
+  assert.deepEqual(requests.map(r => r.role), ['attribution', 'main', 'main']);
   assert.equal(turn.status, 'settled');
   const continuations = Object.values(f.repo.meta().hookContinuations).filter(c => f.repo.get('tree_hook_runs', c.runIds[0]).logicalTurnId === turn.logicalTurnId);
   assert.equal(continuations.length, 1); assert.equal(continuations[0].runIds.length, 5);
@@ -452,20 +338,13 @@ test('B7 E01/E05 thirty logical turns, three goals, two native sessions and real
       return { actions: [node ? { action: 'switch', nodeId: node.id } : { action: 'create_child', parentId: native.repo.rootId(), name: '事项' + label }], statusChanges: [] };
     }
     if (row.role === 'learning') {
-      if (row.input.knownItems.some(i => i.kind === 'understanding')) return emptyLearning();
-      const label = native.repo.get('tree_nodes', row.input.scope.nodeIds[0]).name.at(-1);
-      const user = row.input.sources.find(s => s.origin === 'user' && row.input.currentTurn.sourceIds.includes(s.id));
-      return { ...emptyLearning(), correctionClaim: { kind: 'understanding', quote: { sourceId: user.id, text: '我纠正之前的要求' } }, understandings: [{ content: 'SCOPE_PRIVATE_' + label + '：材料已完成（合成错误推断）', source: 'assistant_inferred', sourceIds: [user.id] }] };
+      const nodeId = row.input.scope.nodeId, label = native.repo.get('tree_nodes', nodeId).name.at(-1);
+      if (row.input.catalog.some(item => item.kind === 'understanding' && item.nodeId === nodeId)) return checkpointResult();
+      const user = row.input.turns[0].sources.find(source => source.role === 'user');
+      return checkpointResult({ understandings: [{ nodeId, content: 'SCOPE_PRIVATE_' + label + '：合成目标理解',
+        source: 'assistant_inferred', sourceIds: [user.id] }] });
     }
-    if (row.role === 'verification') {
-      const target = row.input.knownItems.find(i => i.kind === 'understanding' && i.version === 1 && i.nodeId === row.input.scope.nodeIds[0]);
-      if (!target) return emptyVerification();
-      const evidence = row.input.effects.filter(e => e.itemVersions.some(v => v.itemId === target.id && v.version === target.version))
-        .flatMap(e => e.input).filter(s => s.text.includes('仍在进行')).map(s => s.id);
-      return { ...emptyVerification(), operations: [{ op: 'rewrite', targetId: target.id, targetVersion: target.version, stage: 'generate',
-        reason: '合成学习输出错误地将材料判为完成，后续原话仍在进行', evidence,
-        detail: { replacement: { content: target.content.split('：')[0] + '：材料仍在进行', source: 'user_expressed', sourceIds: evidence } } }] };
-    }
+    if (row.role === 'verification') return emptyVerification();
     if (row.role === 'consolidation') return summary();
     return '已收到这条合成信息。';
   });
@@ -481,16 +360,14 @@ test('B7 E01/E05 thirty logical turns, three goals, two native sessions and real
   await f.turn(second, '事项C：第30条合成材料，仍在进行。');
   assert.equal(f.repo.list('tree_turns', r => r.status === 'settled').length, 30, JSON.stringify(f.repo.meta().runtimeDiagnostics));
   assert.equal(f.repo.list('tree_nodes').length, 4);
-  assert.equal(f.repo.list('tree_jobs', j => j.role === 'learning' && j.status === 'committed').length, 30);
+  const checkpoints = f.repo.list('tree_jobs', j => j.role === 'learning' && j.status === 'committed');
+  assert.ok(checkpoints.length > 0 && checkpoints.length < 30);
   assert.equal(f.requests.filter(r => r.role === 'attribution').length, 30);
   assert.equal(f.requests.filter(r => r.role === 'main').length, 30);
-  const repairs = f.repo.list('tree_repairs');
-  assert.equal(repairs.length, 3);
-  assert.ok(repairs.filter(r => r.countsAsError && r.producerRole === 'learning').length >= 2);
   assert.equal(f.repo.list('tree_jobs', j => j.role === 'improvement').length, 0);
   assert.equal(f.repo.get('tree_items', supplementId).lifecycle, 'active');
   const learningAndVerification = f.requests.filter(r => ['learning', 'verification'].includes(r.role));
-  assert.ok(learningAndVerification.some(r => r.role === 'verification'));
+  assert.ok(learningAndVerification.some(r => r.role === 'learning'));
   for (const row of learningAndVerification) {
     const text = JSON.stringify(row.body.messages);
     assert.ok(!text.includes(retiredDirective) && !text.includes(supplementId));
@@ -517,42 +394,33 @@ test('B7 E01/E05 thirty logical turns, three goals, two native sessions and real
   for (const row of f.requests) assert.ok([...f.runtime.tokenCounter.cache.values()].some(reading => reading.wireHash === digest(row.body) && reading.tokens <= 128000), 'Every actual wire body has an exact offline measurement');
 });
 
-for (const succeeds of [true, false]) test(`B7 E06 exact learning pressure ${succeeds ? 'replaces an epoch and retains three turns' : 'retains originals and pauses after a failed summary'}`, async t => {
-  const f = await integratedFixture(t, row => row.role === 'consolidation' ? (succeeds ? summary() : 'broken synthetic JSON') : answer(row));
-  const agent = await f.main('pressure-main');
-  let attempted = 0;
-  for (; attempted < 12; attempted++) {
-    const turn = await f.turn(agent, `合成长资料第${attempted + 1}轮：${'材料保留。'.repeat(700)}`);
-    assert.equal(turn.status, 'settled');
-    if (f.repo.list('tree_jobs', j => j.role === 'consolidation').length) { attempted++; break; }
-  }
-  const summaries = f.repo.list('tree_jobs', j => j.role === 'consolidation'); assert.equal(summaries.length, 1);
-  const job = summaries[0], state = f.repo.list('tree_learning_sessions')[0];
-  const deferred = f.repo.list('tree_jobs', j => j.role === 'learning' && j.error?.code === 'LEARNING_PRESSURE');
-  assert.equal(deferred.length, 1); assert.equal(deferred[0].submittedAt, undefined); assert.deepEqual(deferred[0].invocationIds, []);
-  const readings = Object.values(f.repo.meta().runtimeDiagnostics).filter(d => d.kind === 'learning_pressure');
-  assert.ok(readings[0].measurement.tokens > 128000); assert.equal(readings[0].measurement.limit, 128000);
-  const original = await f.owner.readEvents(deferred[0].nativeSessionId);
-  assert.ok(original.some(e => e.type === 'user/message' && e.data.source?.kind === 'arcfold/tree-job'));
-  assert.equal(original.some(e => e.type === 'user/message' && e.data.source?.jobId === deferred[0].id), false);
-  if (succeeds) {
-    assert.equal(job.status, 'committed'); assert.equal(state.contextEpoch, 2); assert.equal(state.paused, false);
-    assert.equal(state.recentJobIds.length, 3); assert.deepEqual(state.recentJobIds, job.input.summaryPlan.recentJobIds);
-    assert.equal(f.repo.list('tree_jobs', j => j.role === 'learning' && j.status === 'committed').length, attempted);
-    assert.notEqual(state.sessionId, deferred[0].nativeSessionId);
-  } else {
-    assert.equal(job.status, 'invalid_output'); assert.equal(state.contextEpoch, 1); assert.equal(state.paused, true);
-    const count = f.requests.length; await f.runtime.idle(); await f.runtime.idle(); assert.equal(f.requests.length, count);
-    assert.equal(f.repo.list('tree_turns').filter(t => t.status === 'settled').length, attempted);
-  }
-  const requests = f.requests.length;
-  f.runtime.handlePressure(deferred[0]); f.runtime.handlePressure(deferred[0]);
-  assert.equal(f.repo.list('tree_learning_sessions')[0].paused, !succeeds);
-  assert.equal(f.repo.list('tree_jobs', j => j.role === 'consolidation').length, 1);
-  assert.equal(f.requests.length, requests);
+test('native compaction finishes while a learning checkpoint still owns the same goal', async t => {
+  const f = await integratedFixture(t, row => row.role === 'consolidation' ? summary() : answer(row));
+  const agent = await f.main('independent-native-compaction');
+  const first = await f.turn(agent, '压缩前的合成经历。' + '合成原文。'.repeat(128));
+  await f.turn(agent, '另一条原话。' + '模拟文本。'.repeat(64));
+  await active(await f.ctx.plugin(TokenMeter));
+  const Compactor = ownedCompactionClass(BasicCompaction, { appendPluginRecord, summarize: (input, owner, signal) => f.runtime.summarizeNative(input, owner, signal) });
+  await active(await f.ctx.plugin(Compactor, { retainTokens: 128 }));
+  const queued = f.runtime.learning.requestCompaction(first.nodeIds[0]);
+  f.jobs.prepare(queued.id);
+  const run = f.runtime.owner.run.bind(f.runtime.owner);
+  let resume;
+  const gate = new Promise(resolve => { resume = resolve; });
+  f.runtime.owner.run = async id => {
+    if (id === queued.id) await gate;
+    return run(id);
+  };
+  try {
+    assert.ok(await f.ctx.compaction.compactNow(agent, AbortSignal.timeout(10000), 'synthetic-independent-compaction'));
+    assert.equal(f.repo.list('tree_jobs', job => job.trigger?.nativeCompaction)[0].status, 'committed');
+    assert.equal(f.jobs.get(queued.id).status, 'prepared');
+  } finally { resume(); }
+  await f.runtime.idle();
+  assert.equal(f.jobs.get(queued.id).status, 'committed');
 });
 
-test('B7 E06 official full-request tokenizer measures actual 127K/129K and model-cap boundaries', async t => {
+test('B7 E06 official full-request tokenizer measures actual 127K and 129K requests', async t => {
   const f = await integratedFixture(t, answer), counter = f.runtime.tokenCounter;
   const options = n => ({ provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'off', maxTokens: 8192,
     messages: [{ role: 'system', content: [{ type: 'text', text: '固定合成系统要求。' }] }, { role: 'user', content: [{ type: 'text', text: 'a '.repeat(n) }] }],
@@ -560,34 +428,35 @@ test('B7 E06 official full-request tokenizer measures actual 127K/129K and model
   const base = await counter.prepare(options(100));
   for (const target of [127000, 129000]) {
     const input = options(target - base.tokens + 100), reading = await counter.prepare(input); assert.equal(reading.tokens, target);
-    const fullRequest = counter.request(input), pressure = f.runtime.consolidation.pressure({ fullRequest, measure: () => reading, contextWindow: 1000000, maxOutputTokens: 8192 });
-    assert.equal(pressure.needsSummary, target > 128000);
-    const capped = f.runtime.consolidation.pressure({ fullRequest, measure: () => reading, contextWindow: 200000, maxOutputTokens: 8192 });
-    assert.equal(capped.limit, 126272); assert.equal(capped.needsSummary, true);
   }
   assert.equal(f.requests.length, 0); assert.equal(f.ledger.list().length, 0);
 });
 
-test('B7 native user input runs attribution, one owned main, durable experience and persistent learning without an extra main turn', async t => {
+test('B7 native user input settles immediately and two turns learn together at a checkpoint', async t => {
   const f = await integratedFixture(t, ({ role, input }) => {
     if (role === 'attribution') return { actions: [{ action: 'continue', nodeId: input.scope.nodeIds[0] }], statusChanges: [] };
-    if (role === 'learning') return emptyLearning();
+    if (role === 'learning') return checkpointResult();
     if (role === 'verification') return emptyVerification();
     return '这是完整装配入口的固定合成回答。';
   });
   const agent = await f.main('integrated-main');
   const turn = await f.turn(agent, '这是第一条合成委托。');
   assert.equal(turn?.status, 'settled', JSON.stringify({ jobs: f.repo.list('tree_jobs').map(j => ({ role: j.role, status: j.status, error: j.error })), events: agent.session.snapshotEvents().filter(e => ['turn/end','assistant/attempt'].includes(e.type)), diagnostics: f.repo.meta().runtimeDiagnostics }));
-  assert.deepEqual(f.requests.map(r => r.role), ['attribution', 'main', 'learning']);
+  assert.deepEqual(f.requests.map(r => r.role), ['attribution', 'main']);
   assert.equal(f.repo.list('tree_exposures').length, 1);
   assert.equal(f.repo.list('tree_jobs', j => j.role === 'main')[0].status, 'committed');
-  assert.equal(f.repo.list('tree_jobs', j => j.role === 'learning')[0].status, 'committed');
+  assert.equal(f.repo.list('tree_jobs', j => j.role === 'learning').length, 0);
   assert.equal(agent.session.snapshotEvents().filter(e => e.type === 'turn/start').length, 1);
   assert.equal(f.repo.list('tree_snapshots', s => s.logicalTurnId === turn.id).length, 1);
   assert.deepEqual(f.requests.find(r => r.role === 'main').body.tools.map(tool => tool.name).sort(), [
-    'arcfold_mark_complete', 'arcfold_read_history', 'arcfold_read_item', 'arcfold_read_method', 'arcfold_request_script', 'arcfold_run_method_script',
+    'arcfold_mark_complete', 'arcfold_read_history', 'arcfold_read_item', 'arcfold_read_method', 'arcfold_remember', 'arcfold_request_script', 'arcfold_revise', 'arcfold_run_method_script',
   ]);
   const again = await f.turn(agent, '继续同一个合成委托。');
-  assert.equal(again.nativeTurn, 2); assert.equal(f.requests.length, 6);
-  assert.equal(new Set(f.repo.list('tree_jobs', j => j.role === 'learning').map(j => j.nativeSessionId)).size, 1);
+  assert.equal(again.nativeTurn, 2); assert.equal(f.requests.length, 4);
+  f.runtime.learning.requestCompaction(turn.nodeIds[0]);
+  await f.runtime.idle();
+  const [learning] = f.repo.list('tree_jobs', j => j.role === 'learning');
+  assert.equal(learning.status, 'committed', JSON.stringify(learning.error));
+  assert.deepEqual(learning.input.turns.map(row => row.turnId), [turn.id, again.id]);
+  assert.deepEqual(f.requests.map(row => row.role), ['attribution', 'main', 'attribution', 'main', 'learning']);
 });

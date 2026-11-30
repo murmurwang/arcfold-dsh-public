@@ -1,5 +1,5 @@
 import { canonicalJson, digest, fail } from './contracts.mjs';
-import { WRITER_TOOLS, TERMINAL_JOBS, CONTEXT_REJECTED, RESULT_LOST, LEARNING_INTERRUPTED, LEARNING_PROVIDER_ERROR, retiredJob, needsClusterEvidenceRecheck } from './jobs.mjs';
+import { WRITER_TOOLS, TERMINAL_JOBS, CONTEXT_REJECTED, retiredJob, needsClusterEvidenceRecheck } from './jobs.mjs';
 import { directoryContext, contextMatches } from '../learning-runner.mjs';
 import { compilePrompt } from './prompts.mjs';
 import { modelView, projectJobMessage } from './model-view.mjs';
@@ -59,34 +59,6 @@ export class TreeModelOwner {
   messageFor(job) {
     if (!job.nativeMessage) fail('MESSAGE_MISSING', 'Native input identity must be persisted before sending'); return job.nativeMessage;
   }
-  previousLearningInput(sourceJob, job) {
-    if (job.role !== 'learning' || sourceJob.role !== 'learning' || canonicalJson(sourceJob.nodeIds) !== canonicalJson(job.nodeIds)) return false;
-    if (sourceJob.status === 'committed') return true;
-    if (!job.input.previousReceipt?.rejectedOutputs?.some(receipt => receipt.jobId === sourceJob.id && receipt.state === sourceJob.status && receipt.adopted === false && receipt.nativeLogRef === sourceJob.nativeLogRef)) return false;
-    // A rejected result is history, never adopted state. Its exact settled
-    // response and the rejection receipt can remain in this node's own worker.
-    if (sourceJob.status === 'invalid_output' && sourceJob.resultHash && sourceJob.nativeLogRef && sourceJob.invocationIds.length)
-      return sourceJob.invocationIds.every(id => { const call = this.jobs.repo.get('tree_invocations', id), receipt = call && this.ledgerLookup(call.ledgerRequestId); return call?.state === 'result_received' && (receipt?.status === 'settled' || nativeModel(sourceJob.modelConfig) && nativeResponseComplete(receipt)); });
-    if (sourceJob.status === 'failed' && sourceJob.error?.code === 'NATIVE_PRE_DISPATCH' && sourceJob.nativeLogRef && !sourceJob.invocationIds.length) return true;
-    // A turn the host disposed without an answer, resolved on recovery from
-    // that exact native log position, stays as unanswered history.
-    return sourceJob.status === 'failed' && [RESULT_LOST, LEARNING_INTERRUPTED, LEARNING_PROVIDER_ERROR].includes(sourceJob.error?.code) && Boolean(sourceJob.nativeLogRef);
-  }
-  #projectLearningHistory(job, session) {
-    for (const seq of [...session.surface.nodes]) {
-      const event = session.eventAt(seq);
-      if (event.type !== 'user/message' || event.data.source?.kind !== 'arcfold/tree-job' ||
-          !event.data.content[0]?.text?.includes('supplement')) continue;
-      const previous = this.jobs.repo.get('tree_jobs', event.data.source.jobId);
-      if (!previous?.nativeMessage || previous.nativeSessionId !== session.id ||
-          !this.previousLearningInput(previous, job) || canonicalJson(event.data) !== canonicalJson(previous.nativeMessage)) continue;
-      const message = projectJobMessage(previous.nativeMessage);
-      if (message === previous.nativeMessage) continue;
-      // Replace the visible message using the host's own history projection.
-      // The original event and model job remain available for recovery.
-      session.append('user/message', message, { surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] });
-    }
-  }
   assertProjection(job, options) {
     if (options.purpose !== undefined || options.system !== undefined) fail('PURPOSE_BYPASS', 'Tree roles use owned native messages, never purpose calls');
     const config = job.modelConfig;
@@ -103,10 +75,10 @@ export class TreeModelOwner {
       for (const message of options.messages.filter(m => m.role !== 'system')) {
         if (message.source?.kind === 'arcfold/tree-job') {
           const sourceJob = this.jobs.repo.get('tree_jobs', message.source.jobId);
-          if (!sourceJob || sourceJob.nativeSessionId !== job.nativeSessionId || sourceJob.id !== job.id && !this.previousLearningInput(sourceJob, job)) fail('FOREIGN_JOB_INPUT', 'This session contains input from an unrelated or unresolved job');
+          if (!sourceJob || sourceJob.nativeSessionId !== job.nativeSessionId || sourceJob.id !== job.id) fail('FOREIGN_JOB_INPUT', 'This session contains input from an unrelated or unresolved job');
           const expected = projectJobMessage(this.messageFor(sourceJob));
           if (canonicalJson(message) !== canonicalJson(expected)) fail('JOB_INPUT_CHANGED', 'Program input differs from the frozen envelope');
-          if (sourceJob.id === job.id) current++;
+          current++;
         } else if (message.source?.kind === 'runtime-context') {
           if (!contextMatches(message, directoryContext(config.cwd))) fail('RUNTIME_CONTEXT_CHANGED', 'Unexpected native context');
         } else if (!['assistant', 'tool', 'developer'].includes(message.role) || message.role === 'developer' && job.role !== 'script_writer' || message.role === 'tool' && job.role !== 'script_writer') fail('FOREIGN_JOB_INPUT', 'Unexpected input in an auxiliary session');
@@ -291,9 +263,8 @@ export class TreeModelOwner {
       // A log that exists but holds no events, as left by a host stop right
       // after creation, is resumed: creating it again would be refused.
       handle = existing ? await this.host.agents.resume({ ...options, resumeSessionId: job.nativeSessionId }) : await this.host.agents.create({ ...options, sessionId: job.nativeSessionId });
-      // A resumed learning session retains its previous native selection. Move
-      // only this owned background session to the job's already-frozen route;
-      // persist that selection before any submission or provider request.
+      // A prepared job may have an already-created native session on restart.
+      // Its selection must still agree with the frozen request.
       if (existing && typeof handle.agent.model?.current === 'function') {
         const current = handle.agent.model.current();
         if (!current || ['provider', 'model', 'reasoningEffort'].some(key => (current[key] ?? null) !== (config[key] ?? null))) {
@@ -302,11 +273,7 @@ export class TreeModelOwner {
         }
       }
       this.handles.set(id, handle);
-      if (existing && job.role === 'learning') this.#projectLearningHistory(job, handle.agent.session);
       if (await this.host.sessions.flush(handle.agent.session) !== true) fail('SESSION_NOT_DURABLE', 'Native session is not durably owned');
-      // A long learning append can be deferred before submission, inbox append,
-      // invocation identity, reservation or any provider request exists.
-      await this.beforeSubmit?.(this.jobs.get(id), handle.agent);
       this.jobs.submit(id);
       if (job.role === 'script_writer') deadline = this.timers.setTimeout(() => handle.agent.cancel({ kind: 'user', message: 'Writer reached its 120 second host limit' }, { keepInbox: false }), 120000);
       handle.agent.followup(projectJobMessage(this.messageFor(this.jobs.get(id)))); await handle.agent.whenIdle();
@@ -328,11 +295,11 @@ export class TreeModelOwner {
       return this.jobs.transition(id, state, { error: { code: e.code ?? 'HOST_ERROR', message: e.message } });
     } finally { if (deadline !== undefined) this.timers.clearTimeout(deadline); if (handle) await handle.dispose(); this.handles.delete(id); }
   }
-  async recover() {
+  async recover(allowed = () => true) {
     const results = [];
     const retired = this.jobs.repo.list('tree_jobs', j => j.role && !TERMINAL_JOBS.includes(j.status) && retiredJob(j));
     for (const job of retired) this.jobs.transition(job.id, 'stale', { error: { code: 'ROLE_RETIRED', message: 'This background job is no longer supported' } });
-    for (const job of this.jobs.repo.list('tree_jobs', j => ['submitted', 'unknown', 'result_received', 'validated'].includes(j.status) && j.role && !retiredJob(j))) {
+    for (const job of this.jobs.repo.list('tree_jobs', j => ['submitted', 'unknown', 'result_received', 'validated'].includes(j.status) && j.role && !retiredJob(j) && allowed(j))) {
       let events;
       try {
         if (!needsClusterEvidenceRecheck(job)) events = await this.readEvents(job.nativeSessionId);

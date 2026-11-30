@@ -222,7 +222,7 @@ test('leaving a goal plans one consolidation for it once its learning has settle
   await learnedTurn(f, a, '先写推荐信'); const last = await f.turn(a, '继续写推荐信');
   assert.deepEqual(f.consolidation.departed(), [], 'still on the same goal');
   await learnedTurn(f, b, '换个事，先改简历');
-  assert.deepEqual(f.consolidation.departed(), [], 'the goal that was left waits for its own learning');
+  assert.deepEqual(f.consolidation.departedGoals(), [a], 'the departure triggers a checkpoint before runtime requests a summary');
   f.complete(f.learning.enqueue(last.id, a), emptyLearning());
   const plans = f.consolidation.departed();
   assert.deepEqual(plans.map(p => [p.nodeId, p.reason]), [[a, 'node_leave']]);
@@ -259,7 +259,7 @@ test('a cross-session departure waits for settlement and all open turns and lear
   settle(b1, b);
   assert.deepEqual(f.consolidation.departed(), [], 'an older open turn on A still blocks its summary');
   settle(a3, a, false);
-  assert.deepEqual(f.consolidation.departed(), [], 'A still has queued learning');
+  assert.deepEqual(f.consolidation.departedGoals(), [a], 'settled departure can now queue its checkpoint');
   f.complete(f.learning.enqueue(a3.id, a), emptyLearning());
   const plans = f.consolidation.departed();
   assert.deepEqual(plans.map(p => [p.nodeId, p.reason, new Set(p.throughTurnIds)]), [[a, 'node_leave', new Set([a1.id, a2.id, a3.id])]]);
@@ -348,7 +348,7 @@ test('consolidation keeps long tool output by reference and carries only what ea
   assert.equal(input.learningHistory.length, 1);
   const [record] = input.learningHistory;
   assert.deepEqual(Object.keys(record).sort(), ['input', 'invalidated', 'jobId', 'output', 'receipt']);
-  assert.deepEqual(Object.keys(record.input).sort(), ['currentTurn', 'sourceIds']);
+  assert.deepEqual(Object.keys(record.input).sort(), ['sourceIds', 'turnIds']);
   assert.equal(record.jobId, learned.id); assert.deepEqual(record.input.currentTurn, learned.input.currentTurn);
   assert.deepEqual(record.input.sourceIds, learned.input.sources.map(s => s.id));
   assert.deepEqual(record.output, learned.validatedResult); assert.deepEqual(record.receipt, learned.resultRef);

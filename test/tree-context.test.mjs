@@ -9,10 +9,8 @@ import { ownedCompactionClass } from '../src/tree/host-context.mjs';
 import { minimal } from './fixtures/tree-model/contracts.mjs';
 import { CONTRACT, canonicalJson } from '../src/tree/contracts.mjs';
 import { join } from 'node:path';
-import { nativeFixture as meteredNative } from './fixtures/tree-model/native.mjs';
 import { backgroundTextBytes, ContextBuilder, planTreeContext, renderLayer, visibleTreeItems } from '../src/tree/context.mjs';
 import { ExperienceService } from '../src/tree/experience.mjs';
-import { ConsolidationService } from '../src/tree/consolidation.mjs';
 import { TreeService } from '../src/tree/tree.mjs';
 
 const understandingRow = (id, content, version = 1) => ({ id, content, version, source: 'user_expressed', validation: 'unverified' });
@@ -90,7 +88,7 @@ test('resuming a legacy layer emits one full layer and keeps other current messa
 
 test('experience settles once with original user/assistant/tool references, excluding injected context and reasoning', async t => {
   const f = setup(t), input = f.begin(), turn = await f.attributed(input); f.finish(input); const first = f.settle(turn.id), again = f.settle(turn.id);
-  assert.deepEqual(first, again); assert.equal(first.result.learningIntents.length, 1);
+  assert.deepEqual(first, again); assert.equal(first.result.learningIntents.length, 0);
   const saved = f.repo.get('tree_turns', turn.id); assert.deepEqual(saved.sourceRefs, turn.sourceRefs); assert.equal(saved.experienceRefs.length, 4);
   const material = f.experience.material(saved), text = JSON.stringify(material.sources); assert.equal(text.includes('PRIVATE_PROGRAM_BACKGROUND'), false); assert.equal(text.includes('PRIVATE_REASONING'), false); assert.ok(text.includes('合成工具结果'));
   assert.deepEqual(material.sources.map(s => s.origin), ['user', 'tool-call', 'tool', 'model']);
@@ -98,7 +96,7 @@ test('experience settles once with original user/assistant/tool references, excl
 test('two sessions share one node; interrupted experience is retained without a successful learning intent', async t => {
   const f = setup(t);
   for (const [sessionId, kind] of [['a', 'completed'], ['b', 'cancelled']]) { const input = f.begin(sessionId), turn = await f.attributed(input); f.finish(input, { reason: { kind } }); f.settle(turn.id); }
-  assert.equal(f.experience.turns(f.repo.rootId()).length, 2); assert.equal(f.repo.list('tree_jobs', j => j.triggerKind === 'settled_main_turn').length, 1);
+  assert.equal(f.experience.turns(f.repo.rootId()).length, 2); assert.equal(f.repo.list('tree_jobs', j => j.triggerKind === 'settled_main_turn').length, 0);
   assert.deepEqual(new Set(f.experience.turns(f.repo.rootId()).map(t => t.status)), new Set(['settled', 'interrupted']));
 });
 test('scope switch persists leave before cancellation and blocks dispatch until enter; superseded cancellation cannot resurrect old scope', async t => {
@@ -190,13 +188,6 @@ test('correcting assignment invalidates a method based only on a settled tool re
   f.asUser(); const target = oldNode === a ? b : a; f.tree.correctAssignment(f.cmd({ turnId: turn.id, nodeIds: [target], sourceRefs: [] }, f.expected('tree_turns', turn.id)));
   assert.equal(f.repo.get('tree_items', id).lifecycle, 'invalid'); assert.ok(f.sources.resolve(toolRef)); assert.equal(f.experience.turns(oldNode).length, 0); assert.equal(f.experience.turns(target).length, 1);
 });
-test('128K policy requires source-bound full-input counting and never substitutes the host character heuristic', t => {
-  const f = setup(t), fullRequest = { system: '固定提示词', messages: [{ content: '原文' }], tools: [] }, options = { fullRequest, contextWindow: 1000000, maxOutputTokens: 8192 };
-  const measure = tokens => () => ({ tokens, kind: 'exact', tokenizerIdentity: 'synthetic-offline-counter-NOT-provider-proof', inputHash: digest(fullRequest) });
-  assert.equal(f.consolidation.pressure({ ...options, measure: measure(127000) }).needsSummary, false); assert.equal(f.consolidation.pressure({ ...options, measure: measure(129000) }).needsSummary, true);
-  assert.throws(() => f.consolidation.pressure({ ...options, measure: () => ({ tokens: 100, kind: 'estimated' }) }), { code: 'EXACT_TOKEN_COUNT_REQUIRED' });
-});
-
 test('real native A/B/A: append same-node updates, preserve common ancestor, remove private scope, compact and resume without losing human/tool originals', async t => {
   const f = await nativeContext(t, 'b3-native-switch', (_o, n) => n === 1 ? calls(['first', 'second']) : answer('Synthetic answer without private rules.'));
   const a = f.create('A'), b = f.create('B'), root = f.repo.rootId();
@@ -263,30 +254,11 @@ test('history pagination returns every Unicode byte once and rejects cursor reus
   const peer = f.create('Peer'); f.asModel('main', [b]); assert.throws(() => f.experience.history(peer), { code: 'OUT_OF_SCOPE' });
 });
 
-function learningInput(f, nodeId, turn) {
-  return { inputVersion: CONTRACT, role: 'learning', scope: { nodeIds: [nodeId], ancestorPaths: [f.repo.ancestors(nodeId).map(n => n.id)], treeRevision: f.repo.meta().treeRevision }, sources: f.experience.material(turn).sources, knownItems: [], allowedIds: { nodeIds: [nodeId], fileIds: [], subjectIds: [] }, changeReceipts: [] };
-}
 function summaryJob(f, plan, key = 'summary') {
   const frozen = f.consolidation.freeze(plan);
-  return f.jobs.enqueue({ role: 'consolidation', key, nodeIds: [plan.nodeId], input: frozen.input, revisionSet: frozen.revisions, config: f.config(), trigger: { kind: plan.reason === 'node_leave' ? 'leave_timeout' : plan.reason, producerRole: 'program', ordinal: f.repo.meta().lastEventOrdinal } });
+  return f.jobs.enqueue({ role: 'consolidation', key, nodeIds: [plan.nodeId], input: frozen.input, revisionSet: frozen.revisions, config: f.config(),
+    trigger: { kind: plan.reason === 'node_leave' ? 'leave_timeout' : plan.reason, producerRole: 'program', ordinal: f.repo.meta().lastEventOrdinal } });
 }
-test('R05 summary covers exactly all but three learning receipts; immutable versions and epoch seed preserve originals across sessions', async t => {
-  const f = setup(t), nodeId = f.repo.rootId(), jobs = [], turns = [];
-  for (let n = 1; n <= 5; n++) {
-    const input = f.begin('session-' + n), turn = await f.attributed(input); f.finish(input); f.settle(turn.id); const settled = f.repo.get('tree_turns', turn.id); turns.push(settled);
-    const job = f.jobs.enqueue({ role: 'learning', key: turn.id, nodeIds: [nodeId], input: learningInput(f, nodeId, settled), revisionSet: {}, config: f.config(), trigger: { kind: 'settled_main_turn', producerRole: 'main', status: 'settled', turnId: turn.id, ordinal: n } });
-    complete(f, job.id, minimal.learning, () => ({ applied: true })); jobs.push(job.id);
-  }
-  const plan = f.consolidation.plan(nodeId, 'threshold'); assert.deepEqual(plan.throughTurnIds, turns.slice(0, 2).map(t => t.id)); assert.deepEqual(plan.recentJobIds, jobs.slice(-3)); assert.deepEqual(plan.learningRecords.map(r => r.jobId), jobs.slice(0, 2));
-  const job = summaryJob(f, plan), output = { ...minimal.consolidation, summary: { ...minimal.consolidation.summary, oneLine: '合成前两轮摘要', outputs: ['合成产物'] } };
-  complete(f, job.id, output, (result, context) => f.consolidation.applyResult(result, context));
-  const epoch = f.consolidation.finishEpoch(job.id); assert.equal(epoch.contextEpoch, 2); assert.deepEqual(f.consolidation.finishEpoch(job.id), epoch);
-  const seed = f.consolidation.learningSeed(nodeId); assert.equal(seed.recent.length, 3); assert.deepEqual(seed.recent.map(j => j.jobId), jobs.slice(-3)); assert.equal(seed.summary.oneLine, '合成前两轮摘要');
-  assert.ok(turns.every(turn => turn.experienceRefs.every(ref => f.sources.resolve(ref))));
-  const nextPlan = f.consolidation.plan(nodeId, 'node_leave'), nextJob = summaryJob(f, nextPlan, 'summary2'); complete(f, nextJob.id, minimal.consolidation, (result, context) => f.consolidation.applyResult(result, context));
-  assert.equal(f.repo.list('tree_summaries').length, 2); assert.equal(f.repo.get('tree_summaries', epoch.summaryId).oneLine, '合成前两轮摘要');
-  assert.equal(f.consolidation.plan(nodeId, 'node_leave'), null);
-});
 
 test('failed/stale consolidation never replaces a stable summary; one turn can belong to two nodes without recursive experience', async t => {
   const f = setup(t), a = f.create('A'), b = f.create('B'), child = f.create('A child', a), input = f.begin(), turn = await f.attributed(input);
@@ -331,31 +303,6 @@ test('global overview appends changed rows only and same-scope withdrawn sources
   const snapshot = f.builder.capture(agent.session.id); f.revoked.add(digest(ref)); assert.throws(() => f.builder.assertCurrent(agent.session.id, snapshot), { code: 'CONTEXT_STALE' });
   await f.host.run(agent, 'After source withdrawal'); assert.ok(!textOf(f.host.requests.at(-1).messages).includes('PRIVATE_WITHDRAWN_RULE'));
   assert.ok(agent.session.snapshotEvents().some(e => e.type === 'user/message' && textOf([e.data]).includes('PRIVATE_WITHDRAWN_RULE')));
-});
-
-test('R05 real model owner starts a new native learning session with summary, recent three outputs/receipts and current constraints, without resend', async t => {
-  const originals = setup(t), f = await meteredNative(t), nodeId = f.repo.rootId();
-  const context = { actor: { kind: 'program', id: 'synthetic-main-fixture' }, nodeIds: [nodeId] };
-  const options = { repository: f.repo, sources: originals.sources, resolveSource: ref => originals.sources.resolve(ref), context: () => context };
-  f.sources = originals.sources; f.experience = new ExperienceService(options); f.builder = new ContextBuilder(options);
-  const tree = new TreeService(options), consolidation = new ConsolidationService({ ...options, experience: f.experience, contextBuilder: f.builder, jobs: f.jobs });
-  f.owner.applyResult = (result, ctx) => ctx.job.role === 'consolidation' ? consolidation.applyResult(result, ctx) : { changeReceipt: ctx.job.id };
-  let last, lastTurn;
-  for (let n = 0; n < 5; n++) {
-    const original = originals.begin('seed-source-' + n), refs = originals.sources.claimed(original.sessionId, [original.message]).map(s => s.ref);
-    const receipt = tree.applyAttribution({ requestId: 'attribution-' + n, expected: {}, input: { sessionId: original.sessionId, nativeTurn: 1, userSourceRefs: refs, sourceRefs: refs, actions: [], statusChanges: [], failure: 'synthetic root route' } });
-    originals.finish(original); f.experience.settle(receipt.result.turnId); lastTurn = f.repo.get('tree_turns', receipt.result.turnId);
-    const job = f.enqueue('learning', { input: learningInput(f, nodeId, lastTurn), trigger: { turnId: lastTurn.id } }); last = await f.owner.run(job.id); assert.equal(last.status, 'committed', JSON.stringify(last.error));
-  }
-  const plan = consolidation.plan(nodeId, 'threshold'), frozen = consolidation.freeze(plan);
-  const job = f.enqueue('consolidation', { input: frozen.input, revisionSet: frozen.revisions, trigger: { kind: 'threshold' } });
-  assert.equal((await f.owner.run(job.id)).status, 'committed'); const epoch = consolidation.finishEpoch(job.id), seed = consolidation.learningSeed(nodeId);
-  const next = f.enqueue('learning', { input: { ...learningInput(f, nodeId, lastTurn), epochSeed: seed }, trigger: { turnId: lastTurn.id } }), final = await f.owner.run(next.id);
-  assert.equal(final.status, 'committed', JSON.stringify(final.error)); assert.notEqual(final.nativeSessionId, last.nativeSessionId); assert.equal(final.nativeSessionId, epoch.sessionId);
-  const actual = f.requests.at(-1); assert.equal(actual.input.epochSeed.recent.length, 3); assert.ok(actual.input.epochSeed.recent.every(r => r.output && r.receipt && r.nativeLogRef)); assert.ok(actual.input.epochSeed.constraints.length);
-  assert.ok(!actual.body.messages.some(m => m.content?.some(b => b.type === 'text' && b.text === last.nativeMessage.content[0].text)), 'old full session is not copied into the new native log');
-  assert.equal(f.requests.length, 7); const count = f.requests.length; await f.owner.recover(); assert.equal(f.requests.length, count); assert.equal(consolidation.learningSeed(nodeId), null);
-  assert.equal(f.ledger.list().length, 7); assert.ok(f.ledger.list().every(row => row.status === 'settled')); // All receipts are synthetic loopback, never real spend.
 });
 
 test('the turn table stays in place while the goals stay the same, and is retired when they change', async t => {

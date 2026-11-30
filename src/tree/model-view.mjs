@@ -1,4 +1,5 @@
 import { canonicalJson, recordedItemReads } from './contracts.mjs';
+import { CHECKPOINT_LEARNING } from './checkpoint-prompt.mjs';
 
 // The frozen job input is also the envelope that validates model output. It
 // carries refs, hashes and bookkeeping that only the program reads. The model
@@ -47,7 +48,14 @@ function walk(value, modelProjection = true) {
 }
 
 /** Deterministic model-facing view of a frozen auxiliary job input. */
-export function modelView(input) { return walk(input); }
+export function modelView(input) {
+  if (input.role === 'learning' && input.outputProtocol === CHECKPOINT_LEARNING) {
+    return walk({ ...pick(input, ['role', 'jobId', 'outputProtocol', 'catalog', 'summary', 'episode', 'signalTypes']),
+      turns: input.turns.map(turn => pick(turn, ['turnId', 'sources', 'visibleItemIds'])),
+      trigger: { reason: input.trigger.reason }, scope: pick(input.scope, ['nodeId', 'path']) });
+  }
+  return walk(input);
+}
 
 // A native job message may predate the projection above. The saved source
 // remains authoritative for recovery, while the request uses the reduced view.

@@ -107,15 +107,11 @@ export class ExperienceService extends DomainService {
     const refs = [...turn.userSourceRefs, ...captured.sources.filter(s => s.role !== 'user' || !turn.userSourceRefs.some(r => r.messageId === s.ref.messageId)).map(s => s.ref)], status = captured.endReason.kind === 'completed' ? 'settled' : captured.endReason.kind === 'error' ? 'failed' : 'interrupted';
     return this.repo.command('settleExperience', { requestId, expected: { [`tree_turns:${turnId}`]: turn.revision }, input: { turnId, nativeHash: captured.nativeHash, endSeq: captured.endSeq, sourceRefs: refs } }, actor, () => {
       this.replace('tree_turns', turn, { status, settledAt: this.repo.now(), experienceRefs: refs, experienceHash: captured.nativeHash, nativeEndSeq: captured.endSeq, nativeEndReason: captured.endReason, settlementReceiptId: receiptId });
-      const jobs = [];
       for (const nodeId of turn.nodeIds) {
-        const node = this.node(nodeId); this.replace('tree_nodes', node, { lastOwnTurnAt: this.repo.now(), lastOwnTurnId: turnId });
-        if (status !== 'settled') continue;
-        const id = digest(['settled-learning', turnId, nodeId, turn.assignmentRevision]);
-        const input = { turnId, assignmentRevision: turn.assignmentRevision, sourceRefs: refs };
-        this.repo.save('tree_jobs', { id, kind: 'learning', scopeKey: nodeId, nodeIds: [nodeId], input, inputHash: digest(input), inputRevisionSet: { [`tree_turns:${turnId}`]: turn.revision + 1 }, status: 'queued', triggerKind: 'settled_main_turn' }); jobs.push(id);
+        const node = this.node(nodeId);
+        this.replace('tree_nodes', node, { lastOwnTurnAt: this.repo.now(), lastOwnTurnId: turnId });
       }
-      return { turnId, status, nodeIds: turn.nodeIds, sourceRefs: refs, learningIntents: jobs };
+      return { turnId, status, nodeIds: turn.nodeIds, sourceRefs: refs, learningIntents: [] };
     });
   }
   turns(nodeId, { includeInterrupted = true } = {}) {

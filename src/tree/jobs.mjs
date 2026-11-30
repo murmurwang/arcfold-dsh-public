@@ -5,6 +5,7 @@ import { recordKey } from './repository.mjs';
 import { modelView } from './model-view.mjs';
 import { MOVE_INVALIDATIONS } from './tree.mjs';
 import { CLUSTER_EVIDENCE } from './cluster-evidence.mjs';
+import { CHECKPOINT_LEARNING } from './checkpoint-prompt.mjs';
 
 export const ROLE_LIMITS = Object.freeze({ main: 8192, attribution: 2048, learning: 8192, consolidation: 8192, verification: 8192, script_writer: 8192 });
 export const WRITER_TOOLS = Object.freeze(['writer_read', 'writer_list', 'writer_search', 'writer_put', 'writer_probe', 'writer_finish']);
@@ -56,7 +57,7 @@ export function movedLearning(job) {
 }
 const priority = { attribution: 0, script_writer: 1, learning: 2, consolidation: 3, verification: 4, main: 0 };
 const triggers = {
-  main: ['user_turn'], attribution: ['human_input'], learning: ['settled_main_turn', 'assignment_correction'],
+  main: ['user_turn'], attribution: ['human_input'], learning: ['learning_checkpoint', 'settled_main_turn', 'assignment_correction'],
   consolidation: ['threshold', 'leave_timeout', 'node_complete'], verification: ['window', 'cluster', 'stagnation', 'assignment_correction'],
   script_writer: ['explicit_script_request', 'learned_script_request'],
 };
@@ -97,42 +98,54 @@ export class TreeJobs {
     if (!trigger || !triggers[role].includes(trigger.kind)) fail('JOB_TRIGGER', 'Role requires an explicit host trigger');
     if (['main', 'attribution', 'learning'].includes(role) && !['main', 'user', 'program'].includes(trigger.producerRole)) fail('RECURSIVE_JOB', 'Auxiliary events cannot recursively schedule user learning');
     if (['main', 'attribution'].includes(role) && trigger.origin !== 'user') fail('PROGRAM_NOT_USER', 'Only real human input starts a logical user turn');
-    if (role === 'learning' && (trigger.kind === 'settled_main_turn' ? trigger.producerRole !== 'main' || trigger.status !== 'settled' : trigger.actorKind !== 'user')) fail('RECURSIVE_JOB', 'Learning requires settled main experience or a trusted user correction');
+    if (role === 'learning' && trigger.kind === 'learning_checkpoint') {
+      if (trigger.producerRole !== 'program' || input.outputProtocol !== CHECKPOINT_LEARNING || !input.turns?.length)
+        fail('JOB_TRIGGER', 'A learning checkpoint needs its frozen host batch');
+      oneOf(trigger.reason, ['node_leave', 'leave_timeout', 'node_complete', 'compaction', 'turn_count'], 'checkpoint reason');
+    } else if (role === 'learning' && (trigger.kind === 'settled_main_turn' ? trigger.producerRole !== 'main' || trigger.status !== 'settled' : trigger.actorKind !== 'user')) fail('RECURSIVE_JOB', 'Learning requires settled main experience or a trusted user correction');
     if (role === 'learning' && nodeIds.length !== 1) fail('JOB_SCOPE', 'Each learning job belongs to one node');
-    const id = digest(['model_job', role, key]), prompt = compilePrompt(role), modelConfig = freezeModelConfig(role, config);
+    const id = digest(['model_job', role, key]), prompt = compilePrompt(role, input.outputProtocol), modelConfig = freezeModelConfig(role, config);
     const envelope = { ...jsonClone(input), inputVersion: CONTRACT, role, jobId: id, trigger: jsonClone(trigger) };
     if (canonicalJson(envelope.scope?.nodeIds) !== canonicalJson(nodeIds) || !Array.isArray(envelope.sources) || !Array.isArray(envelope.knownItems) || !envelope.allowedIds) fail('INPUT_CONTRACT', 'A complete frozen scope and reference envelope is required');
     if (['learning', 'consolidation', 'verification'].includes(role)) envelope.outputBindings = outputBindings(envelope);
     for (const nodeId of nodeIds) { const node = this.repo.get('tree_nodes', nodeId); if (!node || node.deleted) fail('JOB_SCOPE', 'Unknown scope node'); }
     const inputHash = digest(envelope), inputRevisionSet = jsonClone(revisionSet), specification = { role, key, nodeIds, inputHash, inputRevisionSet, modelConfig, promptHash: prompt.hash };
-    // Retry under another caller request id must still find this same job.
-    const existing = this.repo.get('tree_jobs', id);
-    if (existing) { if (existing.specificationHash !== digest(specification)) fail('JOB_IDENTITY_CONFLICT', 'A job key cannot be reused with different frozen input or configuration'); return existing; }
-    this.#command('enqueueModelJob', digest(['enqueue', id]), specification, inputRevisionSet, () => {
-      const job = { id, kind: role, role, scopeKey: nodeIds.join(','), nodeIds, input: envelope, inputHash, inputRevisionSet, modelConfig, modelConfigHash: digest(modelConfig), prompt, promptHash: prompt.hash, specificationHash: digest(specification), status: 'queued', trigger, nativeSessionId: null, invocationIds: [], enqueuedOrder: trigger.ordinal ?? this.repo.meta().lastEventOrdinal };
-      this.assertCurrent(job); this.repo.save('tree_jobs', job); return { jobId: id };
+    const specificationHash = digest(specification), existing = this.repo.get('tree_jobs', id);
+    let priorCheckpoints = [], refreeze = false;
+    if (existing) {
+      if (existing.specificationHash === specificationHash) return existing;
+      if (input.outputProtocol !== CHECKPOINT_LEARNING) fail('JOB_IDENTITY_CONFLICT', 'A job key cannot be reused with different frozen input or configuration');
+      if (existing.status !== 'stale' || existing.submittedAt || existing.invocationIds.length ||
+          this.repo.list('tree_invocations', call => call.jobId === id).length) return existing;
+      refreeze = true;
+      priorCheckpoints = [...(existing.priorCheckpoints ?? []), {
+        inputHash: existing.inputHash, specificationHash: existing.specificationHash, nativeSessionId: existing.nativeSessionId, error: existing.error,
+      }];
+    }
+    const expected = refreeze ? { ...inputRevisionSet, [recordKey('tree_jobs', id)]: existing.revision } : inputRevisionSet;
+    const requestId = refreeze ? digest(['refreeze', id, existing.revision]) : digest(['enqueue', id]);
+    this.#command('enqueueModelJob', requestId, specification, expected, () => {
+      const job = { id, kind: role, role, scopeKey: nodeIds.join(','), nodeIds, input: envelope, inputHash, inputRevisionSet, modelConfig, modelConfigHash: digest(modelConfig), prompt, promptHash: prompt.hash, specificationHash, status: 'queued', trigger, nativeSessionId: null, invocationIds: [], enqueuedOrder: trigger.ordinal ?? this.repo.meta().lastEventOrdinal,
+        ...(refreeze ? { priorCheckpoints } : {}) };
+      this.assertCurrent(job); this.repo.save('tree_jobs', job, existing?.revision); return { jobId: id };
     }); return this.get(id);
   }
   prepare(id, workerId = 'local-worker') {
     const current = this.get(id); if (current.status !== 'queued') return current;
-    this.#command('prepareModelJob', digest(['prepare', id]), { jobId: id, workerId }, { [recordKey('tree_jobs', id)]: current.revision }, () => {
+    this.#command('prepareModelJob', digest(['prepare', id, current.specificationHash]), { jobId: id, workerId }, { [recordKey('tree_jobs', id)]: current.revision }, () => {
       const job = this.get(id); this.assertCurrent(job);
-      const active = this.repo.list('tree_jobs', j => ['prepared', 'submitted', 'result_received', 'validated'].includes(j.status));
-      if (!['main', 'attribution'].includes(job.role) && active.filter(j => !['main', 'attribution'].includes(j.role)).length >= 2) fail('WORKER_BUSY', 'Two background model jobs are already active');
+      const checkpointCompaction = job.trigger.nativeCompaction === true;
+      const active = this.repo.list('tree_jobs', j => !j.trigger?.nativeCompaction && ['prepared', 'submitted', 'result_received', 'validated'].includes(j.status));
+      if (!checkpointCompaction && !['main', 'attribution'].includes(job.role) && active.filter(j => !['main', 'attribution'].includes(j.role)).length >= 2) fail('WORKER_BUSY', 'Two background model jobs are already active');
       if (job.role === 'script_writer' && active.some(j => j.role === 'script_writer')) fail('WRITER_BUSY', 'Only one writer may run');
-      if (['learning', 'consolidation'].includes(job.role)) {
-        if (this.repo.list('tree_jobs', j => j.role === 'learning' && j.status === 'unknown' && j.nodeIds.some(n => job.nodeIds.includes(n))).length) fail('LEARNING_UNKNOWN', 'Resolve the uncertain prior learning request before reusing its session');
+      if (!checkpointCompaction && ['learning', 'consolidation'].includes(job.role)) {
+        if (this.repo.list('tree_jobs', j => j.role === 'learning' && j.status === 'unknown' && j.nodeIds.some(n => job.nodeIds.includes(n))).length) fail('LEARNING_UNKNOWN', 'Resolve the uncertain prior learning request before starting another checkpoint');
         if (active.some(j => ['learning', 'consolidation'].includes(j.role) && j.nodeIds.some(n => job.nodeIds.includes(n)))) fail('NODE_BUSY', 'This node already has an active learning/consolidation writer');
-        if (this.repo.list('tree_jobs', j => j.id !== id && j.status === 'queued' && ['learning', 'consolidation'].includes(j.role) && j.nodeIds.some(n => job.nodeIds.includes(n)) && j.enqueuedOrder < job.enqueuedOrder).length) fail('NODE_ORDER', 'Earlier node experience must be processed first');
+        if (this.repo.list('tree_jobs', j => j.id !== id && !j.trigger?.nativeCompaction && j.status === 'queued' && ['learning', 'consolidation'].includes(j.role) && j.nodeIds.some(n => job.nodeIds.includes(n)) && j.enqueuedOrder < job.enqueuedOrder).length) fail('NODE_ORDER', 'Earlier node experience must be processed first');
       }
-      let nativeSessionId = `session-${randomUUID()}`, contextEpoch = 1;
+      let nativeSessionId = `session-${randomUUID()}`;
+      const contextEpoch = 1;
       if (job.role === 'main') { text(job.trigger.nativeSessionId, 'main native session', 512); integer(job.trigger.nativeTurn, 'main native turn', 1); nativeSessionId = job.trigger.nativeSessionId; }
-      if (job.role === 'learning') {
-        const sessionId = digest(['learning_session', job.nodeIds[0]]); let session = this.repo.get('tree_learning_sessions', sessionId);
-        if (!session) session = this.repo.save('tree_learning_sessions', { id: sessionId, nodeId: job.nodeIds[0], sessionId: nativeSessionId, contextEpoch: 1, appendSeq: 0, sourceWatermark: null, appliedChangeOrdinal: 0, estimateTokens: 0, history: [] });
-        if (session.paused) fail('LEARNING_PAUSED', 'Learning awaits successful context consolidation');
-        nativeSessionId = session.sessionId; contextEpoch = session.contextEpoch;
-      }
       this.#replace(job, { status: 'prepared', nativeSessionId, contextEpoch, leaseOwner: workerId, preparedAt: this.repo.now() }); return { jobId: id, nativeSessionId, contextEpoch };
     }); return this.get(id);
   }
@@ -184,27 +197,6 @@ export class TreeJobs {
       return { jobId: id, status: 'failed' };
     }); return this.get(id);
   }
-  // Start a fresh native session for the current epoch content. Used when the
-  // provider refused the session's first append and nothing older can be
-  // summarized; replaceEpoch still verifies the exact summary and coverage.
-  rotateEpoch(nodeId) {
-    const session = this.repo.get('tree_learning_sessions', digest(['learning_session', nodeId])); if (!session) fail('SESSION_REQUIRED', 'Learning session missing');
-    if (!session.summaryId) fail('EPOCH_COVERAGE', 'A first epoch without a verified summary cannot rotate');
-    return this.replaceEpoch(nodeId, { summaryId: session.summaryId, summaryHash: session.summaryHash, sourceWatermark: session.sourceWatermark, recentJobIds: session.recentJobIds });
-  }
-  // A new native session for a node whose current one cannot take the next
-  // append. With a summary that covers the session this is the ordinary
-  // rotation. Otherwise the new session starts from the latest three learning
-  // jobs alone; earlier ones stay represented by the items they produced.
-  restartEpoch(nodeId) {
-    const session = this.repo.get('tree_learning_sessions', digest(['learning_session', nodeId])); if (!session) fail('SESSION_REQUIRED', 'Learning session missing');
-    if (session.summaryId) { try { return this.rotateEpoch(nodeId); } catch (error) { if (error.code !== 'EPOCH_COVERAGE') throw error; } }
-    if (this.repo.list('tree_jobs', j => j.nodeIds?.includes(nodeId) && ['prepared', 'submitted', 'result_received', 'validated'].includes(j.status)).length) fail('NODE_BUSY', 'Cannot replace an active learning epoch');
-    const id = digest(['epoch-restart', nodeId, session.contextEpoch + 1]), recentJobIds = session.history.slice(-3).map(h => h.jobId);
-    this.#command('restartLearningEpoch', id, { nodeId, contextEpoch: session.contextEpoch }, { [recordKey('tree_learning_sessions', session.id)]: session.revision }, () => {
-      this.repo.save('tree_learning_sessions', { ...session, sessionId: `session-${randomUUID()}`, previousSessions: [...(session.previousSessions ?? []), { sessionId: session.sessionId, contextEpoch: session.contextEpoch }], contextEpoch: session.contextEpoch + 1, appendSeq: 0, summaryId: null, summaryHash: null, recentJobIds, paused: false, estimateTokens: 0 }, session.revision); return { nodeId, epoch: session.contextEpoch + 1 };
-    }); return this.repo.get('tree_learning_sessions', session.id);
-  }
   recordError(id, error) {
     const job = this.get(id), details = { code: error.code ?? 'HOST_ERROR', message: error.message };
     this.#command('recordModelJobError', digest(['job-error', id, job.revision]), { jobId: id, error: details }, { [recordKey('tree_jobs', id)]: job.revision }, () => {
@@ -215,7 +207,7 @@ export class TreeJobs {
     const job = this.get(id);
     if (job.nativeMessage) { if (canonicalJson(job.nativeMessage) !== canonicalJson(message)) fail('MESSAGE_CONFLICT', 'The native input identity is immutable'); return job; }
     if (job.status !== 'prepared' || message.role !== 'user' || !message.id || message.source?.kind !== 'arcfold/tree-job' || message.source.jobId !== job.id || message.source.inputHash !== job.inputHash || canonicalJson(message.content) !== canonicalJson([{ type: 'text', text: canonicalJson(modelView(job.input)) }])) fail('MESSAGE_CONFLICT', 'Exact host-created input message required before submission');
-    this.#command('bindModelMessage', digest(['native-message', id]), { jobId: id, message }, { [recordKey('tree_jobs', id)]: job.revision }, () => { this.#replace(job, { nativeMessage: jsonClone(message) }); return { jobId: id, messageId: message.id }; }); return this.get(id);
+    this.#command('bindModelMessage', digest(['native-message', id, job.specificationHash]), { jobId: id, message }, { [recordKey('tree_jobs', id)]: job.revision }, () => { this.#replace(job, { nativeMessage: jsonClone(message) }); return { jobId: id, messageId: message.id }; }); return this.get(id);
   }
   admitInvocation(id, { turn, step, stepStartSeq, requestHash, allowedTools }) {
     const job = this.get(id); if (job.status !== 'submitted') fail('JOB_NOT_SUBMITTED', 'Request has no submitted job'); this.assertCurrent(job);
@@ -284,29 +276,9 @@ export class TreeJobs {
         this.assertCurrent(this.get(id));
         const result = applyResult(jsonClone(job.validatedResult), { job, requestId: digest(['apply-model-result', id]) });
         if (result?.then) fail('ASYNC_COMMIT', 'Domain application must be synchronous');
-        if (job.role === 'learning') {
-          const s = this.repo.get('tree_learning_sessions', digest(['learning_session', job.nodeIds[0]]));
-          if (s.sessionId !== job.nativeSessionId || s.contextEpoch !== job.contextEpoch) fail('JOB_STALE', 'Learning epoch changed');
-          this.#command('appendLearningReceipt', digest(['learning-append', id]), { jobId: id }, { [recordKey('tree_learning_sessions', s.id)]: s.revision }, () => {
-            this.repo.save('tree_learning_sessions', { ...s, appendSeq: s.appendSeq + 1, sourceWatermark: job.trigger.watermark ?? job.trigger.ordinal ?? s.sourceWatermark, appliedChangeOrdinal: this.repo.meta().lastEventOrdinal, history: [...s.history, { jobId: id, turnId: job.trigger.turnId ?? null, sourceRefs: job.input.sources.map(s => s.ref), nativeLogRef: job.nativeLogRef, resultHash: job.resultHash, receipt: jsonClone(result), inputHash: job.inputHash }] }, s.revision); return { nodeId: s.nodeId };
-          });
-        }
         return this.transition(id, 'committed', { resultRef: jsonClone(result), committedAt: this.repo.now() });
       });
     } catch (e) { if (e.code === 'JOB_STALE') return this.transition(id, 'stale', { error: { code: e.code, message: e.message } }); throw e; }
   }
-  replaceEpoch(nodeId, { summaryId, sourceWatermark, recentJobIds, summaryHash }) {
-    const session = this.repo.get('tree_learning_sessions', digest(['learning_session', nodeId])); if (!session) fail('SESSION_REQUIRED', 'Learning session missing');
-    const summary = this.repo.get('tree_summaries', summaryId);
-    if (!summary || summary.nodeId !== nodeId || digest(summary) !== summaryHash || canonicalJson(session.history.slice(-3).map(h => h.jobId)) !== canonicalJson(recentJobIds) || sourceWatermark === undefined || summary.sourceWatermark !== sourceWatermark || canonicalJson(summary.coveredJobIds ?? []) !== canonicalJson(session.history.slice(0, -3).map(h => h.jobId))) fail('EPOCH_COVERAGE', 'A verified summary, exact coverage watermark and latest three learning jobs are required');
-    if (this.repo.list('tree_jobs', j => j.nodeIds?.includes(nodeId) && ['prepared', 'submitted', 'result_received', 'validated'].includes(j.status)).length) fail('NODE_BUSY', 'Cannot replace an active learning epoch');
-    const id = digest(['epoch', nodeId, session.contextEpoch + 1]);
-    this.#command('replaceLearningEpoch', id, { nodeId, summaryId, sourceWatermark, recentJobIds, summaryHash }, { [recordKey('tree_learning_sessions', session.id)]: session.revision }, () => {
-      this.repo.save('tree_learning_sessions', { ...session, sessionId: `session-${randomUUID()}`, previousSessions: [...(session.previousSessions ?? []), { sessionId: session.sessionId, contextEpoch: session.contextEpoch }], contextEpoch: session.contextEpoch + 1, appendSeq: 0, summaryId, summaryHash, sourceWatermark, recentJobIds, paused: false, estimateTokens: 0 }, session.revision); return { nodeId, epoch: session.contextEpoch + 1 };
-    }); return this.repo.get('tree_learning_sessions', session.id);
-  }
-  pauseLearning(nodeId, reason) {
-    const s = this.repo.get('tree_learning_sessions', digest(['learning_session', nodeId])); if (!s) fail('SESSION_REQUIRED', 'Learning session missing'); text(reason, 'pause reason');
-    this.#command('pauseLearningEpoch', digest(['pause-learning', s.id, s.revision]), { nodeId, reason }, { [recordKey('tree_learning_sessions', s.id)]: s.revision }, () => { this.repo.save('tree_learning_sessions', { ...s, paused: true, pauseReason: reason }, s.revision); return { nodeId }; });
-  }
+
 }
