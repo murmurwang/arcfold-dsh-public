@@ -10,7 +10,6 @@ export const minimal = {
   learning: { understandings: [], revisions: [], methods: [], supplements: [], categories: [] },
   consolidation: { summary: emptySummary, broaden: [], retrospect: { understandings: [], methods: [] } },
   verification: { operations: [], missed: [], verifications: [], formatFixes: [], clusters: [], proposals: { understandings: [], methods: [] }, probes: [] },
-  improvement: { same: false, diagnosis: '不是同一问题', kind: 'none', supplements: [], parameters: [], report: null },
   script_writer: { files: [], usage: '', stepsText: '', verified: [], notVerified: [], problems: '合成任务尚缺文件，未生成' },
 };
 export const full = {
@@ -18,7 +17,6 @@ export const full = {
   learning: { understandings: [understanding], revisions: [{ targetId: 'i1', targetVersion: 1, mark: 'invalid', replacedByIndex: 0, sourceIds: ['s1'] }], methods: [method], supplements: [{ target: 'learning', text: short, sourceIds: ['s1'] }], categories: [{ category: 'misread', note: '把合成资料当真实资料', sourceId: 's1', subjectIds: ['answer'] }] },
   consolidation: { summary: { oneLine: '合成清单已核对，待用户确认', status: '进行中', outputs: ['清单草案'], decisions: [{ what: '只处理合成资料', by: 'user', when: '本轮', sourceIds: ['s1'] }], next: '等用户确认', pending: ['尚未确认结果'] }, broaden: [{ kind: 'understanding', id: 'i1', version: 1, toNodeId: 'root', reason: '独立节点都有依据', sourceIds: ['s1'] }], retrospect: { understandings: [understanding], methods: [method] } },
   verification: { operations: [{ op: 'support', targetId: 'i1', targetVersion: 1, stage: 'none', detail: {}, reason: '独立来源支持', evidence: ['s1'] }], missed: [{ what: '未保留一次明确纠正', evidence: ['s1'] }], verifications: [{ methodId: 'm1', methodVersion: 1, result: 'met', observed: '适用机会中已按要求处理', opportunityCount: 1, evidence: ['s1'] }], formatFixes: [{ target: 'understanding', id: 'i2', version: 1, fixed: understanding, reason: '区分表达与推断', sourceIds: ['s1'] }], clusters: [{ clusterId: 'c1', clusterVersion: 1, verdict: 'common', commonality: '有共同依据支持方法候选', evidence: ['s1'] }], proposals: { understandings: [{ ...understanding, origin: 'routine' }], methods: [{ ...method, origin: 'cluster:c1' }] }, probes: [{ itemId: 'i1', itemVersion: 1, what: '下次确认使用范围', evidence: ['s1'] }] },
-  improvement: { same: true, diagnosis: '对用户表达习惯理解不够', kind: 'personal', supplements: [{ op: 'add', target: 'attribution', scopeNodeId: 'root', text: short, traitEvidence: ['s1'], universalStopgap: false }], parameters: [{ name: 'retentionDays', scopeNodeId: 'n1', value: 10, reason: '用户经常较晚返回目标', sourceIds: ['s1'] }], report: null },
   script_writer: { files: [{ name: 'main.mjs', purpose: '同步合成清单' }], usage: '--input <JSON文件> --dry-run', stepsText: '读取合成输入并比较差异', verified: ['语法检查'], notVerified: ['真实写入尚未验证'], problems: '' },
 };
 export function envelope(role, nodeIds = ['n1']) {

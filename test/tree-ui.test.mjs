@@ -23,7 +23,6 @@ import { JSDOM } from 'jsdom';
 import { createTreeSource } from '../packages/method-ui/src/tree-source.mjs';
 import { TreeView, TreeDock, TreeTurnTail } from '../packages/method-ui/src/tree-view.mjs';
 import { installTreeClient } from '../packages/method-ui/src/tree-client.mjs';
-import { improvementFixture, universal, noChange } from './fixtures/tree-improvement/helpers.mjs';
 
 const live = () => new AbortController().signal;
 function uiFixture(t, supplied) {
@@ -262,11 +261,14 @@ test('turn strips are absent while the current goals and turn records remain int
 });
 
 test('U08 jsdom previews a redacted local report and exports only after an explicit click', async t => {
-  const base = improvementFixture(t), a = base.create('我合成报告'), b = base.create('我另一个报告来源'); base.repair(a); base.repair(b); const job = base.improvement.enqueue('learning'); base.completeImprovement(job, universal(job));
-  const f = uiFixture(t, { ...base, resolveSource: base.resolveSource }), dom = await domFixture(t, f);
-  // uiFixture normally supplies a snapshot-only signals adapter; this fixture
-  // has actual learning evidence, so install its real metric adapter explicitly.
-  f.service.metrics = new MetricsService({ repository: f.repo, experience: base.experience, signals: base.signals });
+  const f = uiFixture(t), dom = await domFixture(t, f);
+  const id = 'legacy-report';
+  f.repo.command('fixtureLegacyReport', f.cmd({ id, sourceRefs: [f.ref] }), { kind: 'program', id: 'fixture' }, () => {
+    f.repo.save('tree_reports', { id, producerRole: 'learning', category: '遗漏范围限定检查', fingerprint: digest(id),
+      step: '学习', problem: '遗漏范围限定检查', evidenceRefs: [f.ref], whyUniversal: '合成依据',
+      stopgapIds: [], suggestedFix: '合成建议', status: 'unhandled', exportAudit: [] });
+    return { id };
+  });
   await dom.render(React.createElement(TreeView, { source: dom.source })); await dom.click('给开发者的报告'); await dom.click('遗漏范围限定检查');
   assert.match(document.body.textContent, /原始问题描述已隐藏/); assert.equal(f.repo.list('tree_reports')[0].exportAudit.length, 0);
   const urls = [], old = URL.createObjectURL, oldRevoke = URL.revokeObjectURL; URL.createObjectURL = blob => { urls.push(blob); return 'blob:local-report'; }; URL.revokeObjectURL = () => {};
@@ -291,16 +293,19 @@ test('v3 client installs exactly the three prescribed slots using the actual nat
   const tail = registrations.at(-1), props = tail.definition.inject('main'), rendered = tail.component({ ...props, turn: { turn: 7, status: 'closed', steps: [] } }); assert.equal(rendered.props.nativeTurn, 7); effects[0]()();
 });
 
-test('two actual UI corrections enter diagnosis with exact before/after versions without predeclaring errors', async t => {
-  const base = improvementFixture(t), f = uiFixture(t, base), a = f.create('我修改甲理解'), b = f.create('我修改乙理解');
-  for (const node of [a, b]) { f.asModel('learning', [node]); const id = f.propose(node, { understandings: [{ content: '原来的助手推断', source: 'assistant_inferred', sourceRefs: [f.ref] }] }).understandings.itemIds[0];
-    await f.call('item.edit', { requestId: 'edit-' + node, itemId: id, expectedVersion: 1, replacement: '用户现在明确的具体范围', reason: '补足范围', }); }
-  const resolve = evidenceResolver(f.repo, base.resolveSource); base.jobs.assertSources = sources => sources.every(s => resolve(s.ref)?.sha256 === s.ref.sha256);
-  const job = base.improvement.enqueue('learning'); assert.equal(job.input.repairs.length, 2); assert.ok(job.input.repairs.every(r => r.countsAsError === null));
-  assert.ok(job.input.sources.every(s => s.origin === 'ui')); assert.equal(job.input.repairedItems[0].before.content, '原来的助手推断'); assert.equal(job.input.repairedItems[0].after.content, '用户现在明确的具体范围');
-  // B7 must give its sole job owner this same trusted resolver for native and
-  // UI receipts. This is a source recheck, never an unconditional test bypass.
-  const done = base.completeImprovement(job, noChange()); assert.equal(done.status, 'committed'); assert.equal(f.repo.list('tree_reports').length, 0);
+test('actual UI corrections retain their source and both item versions', async t => {
+  const f = uiFixture(t), nodes = [f.create('我修改甲理解'), f.create('我修改乙理解')];
+  const resolve = evidenceResolver(f.repo, f.resolveSource);
+  for (const node of nodes) {
+    f.asModel('learning', [node]);
+    const [id] = f.propose(node, { understandings: [{ content: '原来的助手推断', source: 'assistant_inferred', sourceRefs: [f.ref] }] }).understandings.itemIds;
+    await f.call('item.edit', { requestId: 'edit-' + node, itemId: id, expectedVersion: 1, replacement: '用户现在明确的具体范围', reason: '补足范围' });
+    assert.equal(f.items.version(id, 1).content, '原来的助手推断');
+    assert.equal(f.items.version(id, 2).content, '用户现在明确的具体范围');
+  }
+  const repairs = f.repo.list('tree_repairs');
+  assert.equal(repairs.length, 2);
+  assert.ok(repairs.every(row => row.countsAsError === null && resolve(row.evidenceRefs[0]).origin === 'ui'));
 });
 
 test('jsdom keeps pending writes visible, then renders a revision conflict without optimistic success', async t => {

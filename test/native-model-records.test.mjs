@@ -44,17 +44,17 @@ test('native request records distinguish response, usage and billing, and never 
   assert.equal(records.get('reported').usage.inputTokens, 8);
 });
 
-test('all seven roles validate and commit through the unmodified native adapter, with no billing fiction', async t => {
+test('all six roles validate and commit through the unmodified native adapter, with no billing fiction', async t => {
   const f = await nativeFixture(t, ({ role, input }) => role === 'attribution'
     ? { actions: [{ action: 'continue', nodeId: input.scope.nodeIds[0] }], statusChanges: [] } : minimal[role] ?? '合成答复', { nativeModels: true });
-  for (const role of ['attribution', 'learning', 'consolidation', 'verification', 'improvement', 'script_writer']) {
+  for (const role of ['attribution', 'learning', 'consolidation', 'verification', 'script_writer']) {
     const result = await f.owner.run(f.enqueue(role).id);
     assert.equal(result.status, 'committed', JSON.stringify(result.error));
   }
   assert.equal((await f.runMain()).status, 'committed');
-  assert.equal(f.requests.length, 7); assert.equal(f.nativeRecords.summary().complete, 7);
+  assert.equal(f.requests.length, 6); assert.equal(f.nativeRecords.summary().complete, 6);
   assert.equal(f.ledger.list().length, 0);
-  await f.owner.recover(); assert.equal(f.requests.length, 7);
+  await f.owner.recover(); assert.equal(f.requests.length, 6);
 });
 
 test('native invalid JSON and output limits preserve originals without retrying or accepting partial output', async t => {

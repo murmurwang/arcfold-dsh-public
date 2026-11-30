@@ -6,9 +6,12 @@ import { modelView } from './model-view.mjs';
 import { MOVE_INVALIDATIONS } from './tree.mjs';
 import { CLUSTER_EVIDENCE } from './cluster-evidence.mjs';
 
-export const ROLE_LIMITS = Object.freeze({ main: 8192, attribution: 2048, learning: 8192, consolidation: 8192, verification: 8192, improvement: 8192, script_writer: 8192 });
+export const ROLE_LIMITS = Object.freeze({ main: 8192, attribution: 2048, learning: 8192, consolidation: 8192, verification: 8192, script_writer: 8192 });
 export const WRITER_TOOLS = Object.freeze(['writer_read', 'writer_list', 'writer_search', 'writer_put', 'writer_probe', 'writer_finish']);
 export const TERMINAL_JOBS = Object.freeze(['committed', 'failed', 'unknown', 'invalid_output', 'stale', 'cancelled']);
+export function retiredJob(job) {
+  return !ROLES.includes(job.role) || Boolean(job.input?.sourceRecheck && job.input.knownItems?.some(item => item.kind === 'supplement'));
+}
 export function needsClusterEvidenceRecheck(job) {
   return job.role === 'verification' && job.status === 'validated' && job.error?.code === CLUSTER_EVIDENCE &&
     !job.clusterEvidenceRecheck && !!(job.nativeLogRef && job.eventsHash && job.rawMessage && job.resultHash === digest(job.rawMessage));
@@ -51,11 +54,11 @@ export function preDispatchLearning(job) {
 export function movedLearning(job) {
   return job?.role === 'learning' && job.status === 'stale' && job.invalidated === true && MOVE_INVALIDATIONS.includes(job.error) && !job.submittedAt && !job.invocationIds.length && !job.trigger?.refreezesMove;
 }
-const priority = { attribution: 0, script_writer: 1, learning: 2, consolidation: 3, verification: 4, improvement: 5, main: 0 };
+const priority = { attribution: 0, script_writer: 1, learning: 2, consolidation: 3, verification: 4, main: 0 };
 const triggers = {
   main: ['user_turn'], attribution: ['human_input'], learning: ['settled_main_turn', 'assignment_correction'],
   consolidation: ['threshold', 'leave_timeout', 'node_complete'], verification: ['window', 'cluster', 'stagnation', 'assignment_correction'],
-  improvement: ['repair_group'], script_writer: ['explicit_script_request', 'learned_script_request'],
+  script_writer: ['explicit_script_request', 'learned_script_request'],
 };
 export function freezeModelConfig(role, value) {
   shape(value, ['provider', 'model', 'reasoningEffort', 'maxTokens', 'preset', 'cwd', 'modelVersion', 'priceVersion', 'budgetScope', 'stage'], ['contextWindow']);
@@ -81,6 +84,7 @@ export class TreeJobs {
   #command(type, requestId, input, expected, mutation) { return this.repo.command(type, { requestId, input, expected }, { kind: 'program', id: 'tree-model-jobs' }, mutation); }
   #replace(job, updates) { return this.repo.save('tree_jobs', { ...job, ...updates }, job.revision); }
   assertCurrent(job) {
+    if (retiredJob(job)) fail('JOB_STALE', 'This background job is no longer supported');
     if (job.invalidated || ['stale', 'cancelled'].includes(job.status)) fail('JOB_STALE', 'Job scope was invalidated');
     for (const [key, revision] of Object.entries(job.inputRevisionSet)) { const index = key.indexOf(':'); if (index < 1 || this.repo.get(key.slice(0, index), key.slice(index + 1))?.revision !== revision) fail('JOB_STALE', 'A frozen input revision changed'); }
     const checked = this.assertSources(job.input.sources);
@@ -98,7 +102,7 @@ export class TreeJobs {
     const id = digest(['model_job', role, key]), prompt = compilePrompt(role), modelConfig = freezeModelConfig(role, config);
     const envelope = { ...jsonClone(input), inputVersion: CONTRACT, role, jobId: id, trigger: jsonClone(trigger) };
     if (canonicalJson(envelope.scope?.nodeIds) !== canonicalJson(nodeIds) || !Array.isArray(envelope.sources) || !Array.isArray(envelope.knownItems) || !envelope.allowedIds) fail('INPUT_CONTRACT', 'A complete frozen scope and reference envelope is required');
-    if (['learning', 'consolidation', 'verification', 'improvement'].includes(role)) envelope.outputBindings = outputBindings(envelope);
+    if (['learning', 'consolidation', 'verification'].includes(role)) envelope.outputBindings = outputBindings(envelope);
     for (const nodeId of nodeIds) { const node = this.repo.get('tree_nodes', nodeId); if (!node || node.deleted) fail('JOB_SCOPE', 'Unknown scope node'); }
     const inputHash = digest(envelope), inputRevisionSet = jsonClone(revisionSet), specification = { role, key, nodeIds, inputHash, inputRevisionSet, modelConfig, promptHash: prompt.hash };
     // Retry under another caller request id must still find this same job.

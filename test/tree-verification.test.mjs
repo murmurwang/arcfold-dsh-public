@@ -50,7 +50,7 @@ async function correctionFixture(t, kind = 'understanding', protectedItem = fals
   const version = f.repo.get('tree_items', id).activeVersion, old = f.repo.get('tree_item_versions', digest(['item_version', id, version]));
   f.tree.correctAssignment(f.cmd({ turnId: removed.id, nodeIds: [b], sourceRefs: [] }, f.expected('tree_turns', removed.id)));
   const intent = f.repo.list('tree_jobs', j => !j.role && j.kind === 'verification' && j.input.itemId === id)[0];
-  const v = verifier(f), job = v.enqueueCorrection(intent);
+  const v = verifier(f), job = kind === 'supplement' ? null : v.enqueueCorrection(intent);
   return { ...f, a, b, removed, retained, itemId: id, old, intent, v, job };
 }
 function completeCorrection(f, output) {
@@ -63,27 +63,43 @@ function completeCorrection(f, output) {
 }
 function sourceDisposition(f, op = 'support') { return { ...emptyVerification(), operations: [{ op, targetId: f.itemId, targetVersion: f.old.version, stage: 'none', reason: '合成：剩余依据足够支持原内容', evidence: f.job.input.sources.map(s => s.id), detail: {} }] }; }
 
-test('assignment source recheck preserves independent evidence and whole bundles, without claiming effectiveness', async t => {
-  for (const kind of ['method', 'supplement']) await t.test(kind, async t => {
-    const f = await correctionFixture(t, kind);
-    assert.deepEqual(f.job.input.sources.map(s => s.ref), f.retained.userSourceRefs);
-    assert.equal(f.builder.activeItems([f.a], kind === 'supplement' ? 'learning' : 'main').length, 0);
-    if (kind === 'method') f.repo.command('fixtureDisabledHook', f.cmd({}), { kind: 'program', id: 'fixture' }, () => {
-      const hook = f.repo.list('tree_hooks', h => h.methodId === f.itemId)[0]; f.repo.save('tree_hooks', { ...hook, enabled: false, manuallyDisabled: true }, hook.revision); return {};
-    });
-    const done = completeCorrection(f, sourceDisposition(f)); assert.equal(done.status, 'committed');
-    const item = f.repo.get('tree_items', f.itemId), current = f.repo.get('tree_item_versions', digest(['item_version', item.id, 2]));
-    assert.equal(item.stale, false); assert.equal(item.validation, 'unverified'); assert.deepEqual(current.sourceRefs, f.retained.userSourceRefs);
-    assert.deepEqual(f.repo.get('tree_item_versions', f.old.id), f.old);
-    assert.equal(f.builder.activeItems([f.a], kind === 'supplement' ? 'learning' : 'main').length, 1);
-    if (kind === 'method') {
-      assert.deepEqual(current.content.sourceRefs, f.retained.userSourceRefs);
-      const hooks = f.repo.list('tree_hooks', h => h.methodId === f.itemId && h.version === 2);
-      assert.equal(hooks.find(h => h.manuallyDisabled).enabled, false);
-      assert.ok(f.repo.list('tree_hooks', h => h.methodId === f.itemId && h.version === 1).every(h => !h.enabled));
-    } else assert.deepEqual(f.repo.get('tree_supplements', digest(['supplement', f.itemId, 2])).traitEvidence, f.retained.userSourceRefs);
-    assert.equal(f.repo.list('tree_repairs').length, 0); assert.equal(f.v.enqueueCorrection(f.intent).id, f.job.id);
+test('assignment source recheck preserves independent method evidence and whole bundles without claiming effectiveness', async t => {
+  const f = await correctionFixture(t, 'method');
+  assert.deepEqual(f.job.input.sources.map(s => s.ref), f.retained.userSourceRefs);
+  assert.equal(f.builder.activeItems([f.a]).length, 0);
+  f.repo.command('fixtureDisabledHook', f.cmd({}), { kind: 'program', id: 'fixture' }, () => {
+    const hook = f.repo.list('tree_hooks', h => h.methodId === f.itemId)[0];
+    f.repo.save('tree_hooks', { ...hook, enabled: false, manuallyDisabled: true }, hook.revision);
+    return {};
   });
+  const done = completeCorrection(f, sourceDisposition(f)); assert.equal(done.status, 'committed');
+  const item = f.repo.get('tree_items', f.itemId), current = f.repo.get('tree_item_versions', digest(['item_version', item.id, 2]));
+  assert.equal(item.stale, false); assert.equal(item.validation, 'unverified'); assert.deepEqual(current.sourceRefs, f.retained.userSourceRefs);
+  assert.deepEqual(f.repo.get('tree_item_versions', f.old.id), f.old);
+  assert.equal(f.builder.activeItems([f.a]).length, 1);
+  assert.deepEqual(current.content.sourceRefs, f.retained.userSourceRefs);
+  const hooks = f.repo.list('tree_hooks', h => h.methodId === f.itemId && h.version === 2);
+  assert.equal(hooks.find(h => h.manuallyDisabled).enabled, false);
+  assert.ok(f.repo.list('tree_hooks', h => h.methodId === f.itemId && h.version === 1).every(h => !h.enabled));
+  assert.equal(f.repo.list('tree_repairs').length, 0);
+  assert.equal(f.v.enqueueCorrection(f.intent).id, f.job.id);
+});
+
+test('assignment correction keeps the archived supplement and does not start a reader for it', async t => {
+  const f = await correctionFixture(t, 'supplement');
+  const bundleId = digest(['supplement', f.itemId, f.old.version]);
+  const bundle = f.repo.get('tree_supplements', bundleId);
+  const item = f.repo.get('tree_items', f.itemId);
+  assert.ok(f.intent);
+  assert.ok(bundle);
+  assert.throws(() => f.v.enqueueCorrection(f.intent), { code: 'JOB_STALE' });
+  assert.equal(f.repo.list('tree_jobs', job => job.role === 'verification').length, 0);
+  assert.equal(item.stale, true);
+  assert.equal(item.activeVersion, f.old.version);
+  assert.deepEqual(f.repo.get('tree_items', f.itemId), item);
+  assert.deepEqual(f.repo.get('tree_item_versions', f.old.id), f.old);
+  assert.deepEqual(f.repo.get('tree_supplements', bundleId), bundle);
+  assert.equal(f.builder.activeItems([f.a]).length, 0);
 });
 
 test('assignment source recheck refuses empty, effect, protected-change and wrong-kind results', async t => {

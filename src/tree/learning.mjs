@@ -85,7 +85,7 @@ export class LearningService {
       if (!previous || !['committed', 'failed', 'invalid_output', 'stale', 'cancelled'].includes(previous.status)) fail('NODE_ORDER', 'Prior own experience has not been processed');
     }
     const material = this.experience.material(turn); if (material.revokedRefs.length) fail('SOURCE_CHANGED', 'Original experience was withdrawn');
-    const context = this.builder.build([nodeId], 'learning'), rows = this.builder.activeItems(context.ancestorPaths.flat(), 'learning');
+    const context = this.builder.build([nodeId], 'learning'), rows = this.builder.activeItems(context.ancestorPaths.flat());
     const otherGoals = this.otherGoals(context.ancestorPaths.flat());
     const priorTurns = turns.slice(0, turns.findIndex(t => t.id === turnId));
     // Compact protocols read this turn plus the previous own turn, and never
@@ -99,8 +99,8 @@ export class LearningService {
       const c = annotations.correction;
       if (!Array.isArray(c.itemIds) || !Array.isArray(c.sourceIds) || !c.sourceIds.length || c.sourceIds.some(id => !material.sources.some(s => s.id === id && s.role === 'user' && s.origin === 'user'))) fail('CORRECTION_REQUIRED', 'Correction must be bound to the current actual user input');
     }
-    const scopedItems = this.repo.list('tree_items', i => context.ancestorPaths.flat().includes(i.nodeId));
-    const historicalIds = (session?.history ?? []).flatMap(h => ['understandings', 'methods', 'supplements'].flatMap(k => h.receipt?.[k]?.itemIds ?? []));
+    const scopedItems = this.repo.list('tree_items', i => i.kind !== 'supplement' && context.ancestorPaths.flat().includes(i.nodeId));
+    const historicalIds = (session?.history ?? []).flatMap(h => ['understandings', 'methods'].flatMap(k => h.receipt?.[k]?.itemIds ?? []));
     const observedIds = new Set([...scopedItems.map(i => i.id), ...historicalIds]);
     const receipts = this.repo.list('tree_change_events', e => e.ordinal > (session?.appliedChangeOrdinal ?? 0) && e.entityIds.some(key => key.startsWith('tree_items:') && observedIds.has(key.slice(11)) || key === 'tree_nodes:' + nodeId || key === 'tree_turns:' + turnId));
     const rejectedOutputs = session ? this.repo.list('tree_jobs', j => j.role === 'learning' && j.nativeSessionId === session.sessionId && ['invalid_output', 'failed'].includes(j.status))

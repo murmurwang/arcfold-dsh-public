@@ -8,15 +8,10 @@ const retired = 'arcfold/tree-context-retired';
 
 export class ContextBuilder extends DomainService {
   constructor(options) { super(options); this.sources = options.sources; this.mounted = new Map(); }
-  activeItems(nodeIds, role = 'main') {
-    return this.repo.listByNodeIds('tree_items', nodeIds, i => i.lifecycle === 'active' && !i.stale && i.activeVersion).flatMap(item => {
+  activeItems(nodeIds) {
+    return this.repo.listByNodeIds('tree_items', nodeIds, i => i.kind !== 'supplement' && i.lifecycle === 'active' && !i.stale && i.activeVersion).flatMap(item => {
       const version = this.repo.get('tree_item_versions', versionId(item.id, item.activeVersion));
       if (!version || version.sourceRefs.some(ref => !this.resolveSource(ref))) return [];
-      if (item.kind === 'supplement') {
-        const supplement = this.repo.get('tree_supplements', digest(['supplement', item.id, item.activeVersion]));
-        if (!supplement || supplement.target !== role) return [];
-        return [{ item, version, supplement }];
-      }
       if (item.kind === 'method') {
         const method = this.repo.get('tree_methods', digest(['method', item.id, item.activeVersion]));
         if (!method || method.pendingScriptRequests.length) return [];
@@ -94,7 +89,7 @@ export class ContextBuilder extends DomainService {
   }
   build(nodeIds, role = 'main') {
     const paths = nodeIds.map(id => this.repo.ancestors(id)), ordered = [...new Map(paths.flat().map(n => [n.id, n])).values()];
-    const items = this.activeItems(ordered.map(n => n.id), role), itemVersions = items.map(({ item }) => ({ itemId: item.id, version: item.activeVersion }));
+    const items = this.activeItems(ordered.map(n => n.id)), itemVersions = items.map(({ item }) => ({ itemId: item.id, version: item.activeVersion }));
     const summaries = ordered.map(n => this.summary(n)).filter(Boolean), summaryVersions = summaries.map(s => ({ nodeId: s.nodeId, version: s.version }));
     const segments = ordered.map(node => {
       const rows = items.filter(i => i.item.nodeId === node.id), summary = summaries.find(s => s.nodeId === node.id), own = nodeIds.includes(node.id);
@@ -102,7 +97,6 @@ export class ContextBuilder extends DomainService {
         understandings: rows.filter(r => r.item.kind === 'understanding').map(({ item, version, previous }) => ({ id: item.id, version: item.activeVersion, source: version.sourceKind, validation: item.validation, content: version.content, ...(previous ? { previous } : {}) })),
         rules: rows.filter(r => r.method?.short).map(({ item, method }) => ({ id: item.id, version: item.activeVersion, text: method.short })),
         methods: rows.filter(r => r.method?.long).map(({ item, method }) => ({ id: item.id, version: item.activeVersion, name: method.long.name, description: method.long.description })),
-        supplements: rows.filter(r => r.supplement).map(({ item, version }) => ({ id: item.id, version: item.activeVersion, text: version.content })),
         experience: summary ? { version: summary.version, oneLine: summary.oneLine, ...(own ? { body: summary.body } : {}) } : null,
         children: own ? this.repo.list('tree_nodes', n => !n.deleted && n.parentId === node.id).map(n => ({ id: n.id, name: n.name, status: n.status, ...this.glance(n) })).sort((a, b) => a.id.localeCompare(b.id)) : [],
         probes: own ? this.repo.list('tree_items', i => i.nodeId === node.id && i.lifecycle === 'active' && i.probe).map(i => ({ itemId: i.id, version: i.activeVersion, what: i.probe.what })) : [] };

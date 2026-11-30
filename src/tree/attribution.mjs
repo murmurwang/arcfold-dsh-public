@@ -43,7 +43,7 @@ export class AttributionService {
     // Ancestor knowledge is inherited, but the global discovery list is omitted.
     if (selection.nodeId) context.segments = context.segments.filter(s => s.key !== 'global-overview');
     const priorAnswer = prior ? this.sources.turn(sessionId, prior.nativeTurn).sources.filter(s => s.origin === 'model' && this.sources.resolve(s.ref)).at(-1) : null;
-    const sources = [...userSources, ...(priorAnswer ? [priorAnswer] : [])], knownItems = this.builder.activeItems(context.ancestorPaths.flat(), 'attribution').map(({ item }) => ({ id: item.id, version: item.activeVersion, nodeId: item.nodeId, kind: item.kind, userProtected: item.userProtected }));
+    const sources = [...userSources, ...(priorAnswer ? [priorAnswer] : [])], knownItems = this.builder.activeItems(context.ancestorPaths.flat()).map(({ item }) => ({ id: item.id, version: item.activeVersion, nodeId: item.nodeId, kind: item.kind, userProtected: item.userProtected }));
     // Candidate node revisions also change when an unrelated turn is linked.
     // Recheck the actual candidate fields atomically at commit instead of
     // rejecting a correct judgment on every unrelated bookkeeping update.

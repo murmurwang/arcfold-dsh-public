@@ -32,7 +32,7 @@ test('the shorter verification instruction expands to the exact unchanged valida
   assert.deepEqual(expand(schema), OUTPUT_SCHEMAS.verification);
   assert.ok(JSON.stringify(schema).length < JSON.stringify(OUTPUT_SCHEMAS.verification).length / 2);
   const prompt = compilePrompt('verification'); assert.ok(prompt.text.length < 3000); assert.equal(prompt.schemaHash, digest(OUTPUT_SCHEMAS.verification));
-  for (const role of ['attribution', 'learning', 'consolidation', 'improvement', 'script_writer']) assert.equal(promptOutputSchema(role), OUTPUT_SCHEMAS[role]);
+  for (const role of ['attribution', 'learning', 'consolidation', 'script_writer']) assert.equal(promptOutputSchema(role), OUTPUT_SCHEMAS[role]);
 });
 
 for (const role of Object.keys(minimal)) test(`C01 ${role}: minimal and complete output; schema and fixed prompt share a hash`, () => {
@@ -41,13 +41,11 @@ for (const role of Object.keys(minimal)) test(`C01 ${role}: minimal and complete
   const prompt = compilePrompt(role); assert.equal(prompt.schemaHash, digest(OUTPUT_SCHEMAS[role])); assert.equal(prompt.hash, digest(prompt.text)); assert.ok(Object.isFrozen(OUTPUT_SCHEMAS[role]));
   assert.deepEqual(JSON.parse(readFileSync(new URL(`./fixtures/tree-model/schemas/${role}.json`, import.meta.url))), OUTPUT_SCHEMAS[role]);
 });
-test('C07 node/summary format versions and unique parameter overrides are validated', () => {
+test('C07 node/summary format versions are validated', () => {
   const output = { ...minimal.verification, formatFixes: [{ target: 'name', id: 'n1', version: 1, fixed: '合成节点名', reason: '修正名称', sourceIds: ['s1'] }] }, e = envelope('verification');
   assert.throws(() => validateOutput('verification', output, e), { code: 'OUTPUT_VERSION' });
   e.allowedIds.nodeVersions = [{ id: 'n1', version: 1 }]; validateOutput('verification', output, e);
   output.formatFixes[0].version = 2; assert.throws(() => validateOutput('verification', output, e), { code: 'OUTPUT_VERSION' });
-  const improvement = structuredClone(full.improvement); improvement.parameters.push(improvement.parameters[0]);
-  assert.throws(() => validateOutput('improvement', improvement, envelope('improvement')), { code: 'OUTPUT_PARAMETER_DUPLICATE' });
 });
 test('C02/C04/C10 closed fields, enums and arrays reject authority, budgets and malformed output', () => {
   for (const key of ['actor', 'permission', 'budget', 'createdAt']) assert.throws(() => validateOutput('learning', { ...minimal.learning, [key]: 'forged' }, envelope('learning')), { code: 'INVALID_OUTPUT' });
@@ -129,16 +127,8 @@ test('consolidation on completing or leaving a goal permits retrospective learni
   input.trigger.reason = 'leave_timeout'; assert.deepEqual(validateOutput('consolidation', summaryAndPromotion, input), summaryAndPromotion);
   input.trigger.reason = 'threshold'; assert.throws(() => validateOutput('consolidation', { ...full.consolidation, broaden: [] }, input), { code: 'OUTPUT_THRESHOLD' });
 });
-test('improvement cannot replace user parameters, modify checkers, or claim universal fixes without reports', () => {
-  const e = envelope('improvement'); e.trigger.explicitParameters = [{ name: 'retentionDays', scopeNodeId: 'n1' }]; assert.throws(() => validateOutput('improvement', full.improvement, e), { code: 'OUTPUT_PROTECTED' });
-  e.trigger.explicitParameters = []; e.trigger.producerRole = 'verification'; assert.throws(() => validateOutput('improvement', full.improvement, e), { code: 'OUTPUT_CHECKER' });
-  const v = { ...full.improvement, kind: 'universal' }; assert.throws(() => validateOutput('improvement', v, envelope('improvement')), { code: 'OUTPUT_REPORT' });
+test('writer files must have relative artifact paths', () => {
   assert.throws(() => validateOutput('script_writer', { ...full.script_writer, files: [{ name: '../outside.mjs', purpose: 'escape' }] }, envelope('script_writer')), { code: 'OUTPUT_ARTIFACT_PATH' });
-});
-test('improvement proposals cannot repair a different producer from the frozen diagnosis', () => {
-  const input = envelope('improvement'); input.trigger.producerRole = 'learning';
-  assert.throws(() => validateOutput('improvement', full.improvement, input), { code: 'OUTPUT_PRODUCER' });
-  input.trigger.producerRole = 'attribution'; assert.deepEqual(validateOutput('improvement', full.improvement, input), full.improvement);
 });
 
 test('learning corrections bind current exact human evidence per item, with no preclassified host flag', () => {
@@ -200,25 +190,6 @@ test('reader validation rejects production review conflicts before reporting acc
   output.clusters[0].verdict = 'common'; validateOutput('verification', output, input);
   input.exposures = [];
   assert.throws(() => validateOutput('verification', output, input), { code: 'METHOD_NOT_EXPOSED' });
-});
-
-test('checker diagnostics cannot change parameters even when they contain no supplements', () => {
-  const input = envelope('improvement'); input.trigger.producerRole = 'verification';
-  assert.deepEqual(outputBindings(input).fixedFields, { supplements: [], parameters: [] });
-  const output = { ...full.improvement, supplements: [] };
-  assert.throws(() => validateOutput('improvement', output, input), { code: 'OUTPUT_CHECKER' });
-  assert.deepEqual(validateOutput('improvement', minimal.improvement, input), minimal.improvement);
-});
-
-test('checker no-change diagnosis is allowed for similar material but cannot carry actions or a personal change', () => {
-  for (const producerRole of ['verification', 'improvement']) {
-    const input = envelope('improvement'); input.trigger.producerRole = producerRole;
-    const none = { ...minimal.improvement, same: true, diagnosis: '相似材料，未证明共同故障；不作修改' };
-    assert.deepEqual(validateOutput('improvement', none, input), none);
-    assert.throws(() => validateOutput('improvement', { ...none, kind: 'personal' }, input), { code: 'OUTPUT_CHECKER' });
-    assert.throws(() => validateOutput('improvement', { ...none, kind: 'universal' }, input), { code: 'OUTPUT_REPORT' });
-    assert.throws(() => validateOutput('improvement', { ...none, parameters: full.improvement.parameters }, input), { code: 'OUTPUT_DIAGNOSIS' });
-  }
 });
 
 test('learning observations reject fabricated, stale, program and foreign-scope evidence before mutation', () => {

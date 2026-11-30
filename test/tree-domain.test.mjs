@@ -132,7 +132,7 @@ test('user parameter overrides inherit nearest scope; local reports require a ma
   const f = fixture(t), a = f.create('A'), b = f.create('B', a);
   f.tree.setParameter(f.cmd({ name: 'retentionDays', scopeNodeId: a, value: 12, sourceRefs: [] })); assert.equal(f.tree.parameter('retentionDays', b), 12); assert.equal(f.tree.parameter('leaveTimeoutHours', b), 24);
   const parameter = f.repo.list('tree_parameters')[0]; f.asModel('improvement', [a]);
-  assert.throws(() => f.tree.setParameter(f.cmd({ name: 'retentionDays', scopeNodeId: a, value: 5, sourceRefs: [f.ref] }, f.expected('tree_parameters', parameter.id))), { code: 'USER_PROTECTED' });
+  assert.throws(() => f.tree.setParameter(f.cmd({ name: 'retentionDays', scopeNodeId: a, value: 5, sourceRefs: [f.ref] }, f.expected('tree_parameters', parameter.id))), { code: 'FORBIDDEN' });
   f.asUser(); const report = { id: 'report', category: 'context', fingerprint: digest('issue'), step: '归属', problem: '用户原话 /Users/private/name.txt', evidenceRefs: [f.ref], whyUniversal: '普遍问题', stopgapIds: [], suggestedFix: '保留来源', status: 'unhandled', exportAudit: [] };
   f.repo.transaction(() => f.repo.save('tree_reports', report)); const preview = f.reports.preview(report.id); assert.equal(canonicalJson(preview).includes('/Users'), false); assert.equal(canonicalJson(preview).includes('用户原话'), false);
   assert.throws(() => f.reports.export(f.cmd({ reportId: report.id, includeEvidence: false, previewHash: digest('outdated') }, f.expected('tree_reports', report.id))), { code: 'PREVIEW_CHANGED' });
