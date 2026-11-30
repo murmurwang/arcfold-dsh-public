@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { learningFixture } from './fixtures/tree-learning/helpers.mjs';
+import { learningFixture, mainItemRows } from './fixtures/tree-learning/helpers.mjs';
 import { compilePrompt } from '../src/tree/prompts.mjs';
 import { digest } from '../src/tree/contracts.mjs';
 
@@ -29,9 +29,8 @@ for (const both of [false, true]) test(`learned long method persists with ${both
   assert.deepEqual(bundle.long, long); assert.deepEqual(bundle.short, both ? short : null);
   const content = f.repo.get('tree_item_versions', digest(['item_version', id, 1]));
   assert.equal(content.sourceRefs.length, 2);
-  const context = JSON.parse(f.builder.build([node], 'main').segments.find(s => s.key === `node:${node}`).text);
-  assert.equal(context.methods[0].name, long.name); assert.equal(context.methods[0].description, long.description);
-  assert.equal(JSON.stringify(context.methods).includes(long.steps), false);
+  const shortText = both ? '；何时用 复盘案例；怎样做 用五步追踪表；依据 用户要求沿用' : '';
+  assert.deepEqual(mainItemRows(f, node), [{ id, itemVersion: 1, text: `${id} 方法 · ${long.name}；${long.description}${shortText}` }]);
 });
 for (const problem of ['empty', 'too-long', 'no-user']) test(`invalid long method (${problem}) preserves independent understandings`, async t => {
   const { f, job, method } = await setup(t), source = current(job);

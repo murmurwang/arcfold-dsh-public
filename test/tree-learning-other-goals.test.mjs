@@ -1,12 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { learningFixture } from './fixtures/tree-learning/helpers.mjs';
+import { learningFixture, mainItemRows } from './fixtures/tree-learning/helpers.mjs';
 import { OTHER_GOALS_LIMIT } from '../src/tree/learning.mjs';
 import { modelView } from '../src/tree/model-view.mjs';
 
 const empty = () => ({ categories: [], understandings: [], changes: [], method: null });
 const current = job => job.input.sources.find(s => s.role === 'user' && job.input.currentTurn.sourceIds.includes(s.id));
-const nodeContext = (f, node) => JSON.parse(f.builder.build([node], 'main').segments.find(s => s.key === `node:${node}`).text);
 const method = (sourceId, extra = {}) => ({ kind: 'collaboration', situation: '遇到自有工具的限制时', action: '先比较调整工具和沿用流程的投入', basis: '合成依据', notApplicable: '',
   expectedEffect: { category: 'omitted', change: 'less', text: '减少提醒重新考虑工具' }, sourceIds: [sourceId], ...extra });
 
@@ -29,8 +28,10 @@ test('learning lists the other goals and places an item about one of them on tha
   const [placedId] = done.resultRef.placed.find(p => p.goalId === b).understandings.itemIds, placed = f.repo.get('tree_items', placedId);
   assert.equal(placed.nodeId, b); assert.equal(placed.placedFromNodeId, a); assert.equal(placed.placementReason, '讲的是开发协作本身'); assert.equal(placed.sourceTurnId, turn.id);
   assert.equal(done.resultRef.understandings.itemIds.length, 1, 'only the unplaced understanding stays on the turn goal');
-  assert.deepEqual(nodeContext(f, b).understandings.map(u => u.content), ['自有开发工具的限制可以改，不必绕道走重流程']);
-  assert.deepEqual(nodeContext(f, a).understandings.map(u => u.content), ['选材时顺带记下的开发经历可作为素材']);
+  assert.deepEqual(mainItemRows(f, b).map(row => row.id), [placedId]);
+  assert.match(mainItemRows(f, b)[0].text, /自有开发工具的限制可以改，不必绕道走重流程/);
+  assert.deepEqual(mainItemRows(f, a).map(row => row.id), done.resultRef.understandings.itemIds);
+  assert.match(mainItemRows(f, a)[0].text, /选材时顺带记下的开发经历可作为素材/);
 });
 
 test('a placed method lands on the other goal', async t => {

@@ -7,6 +7,10 @@ import { digest } from '../../../src/tree/contracts.mjs';
 
 export const emptyLearning = () => ({ understandings: [], revisions: [], methods: [], supplements: [], categories: [] });
 export const emptyVerification = () => ({ operations: [], missed: [], verifications: [], formatFixes: [], clusters: [], proposals: { understandings: [], methods: [] }, probes: [] });
+export function mainItemRows(f, nodeId) {
+  const layer = f.builder.build([nodeId], 'main').segments.find(segment => segment.nodeId === nodeId);
+  return layer.layerRows.filter(row => row.itemVersion !== undefined);
+}
 export function learningFixture(t, options = {}) {
   const f = setup(t), signals = new EpisodeSignals({ repository: f.repo, resolveSource: f.resolveSource, experience: f.experience });
   const clusters = new ClusterService({ repository: f.repo, signals });

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { learningFixture } from './fixtures/tree-learning/helpers.mjs';
+import { learningFixture, mainItemRows } from './fixtures/tree-learning/helpers.mjs';
 import { integratedFixture } from './fixtures/tree-integration/native.mjs';
 import { compilePrompt, OUTPUT_SCHEMAS } from '../src/tree/prompts.mjs';
 import { digest } from '../src/tree/contracts.mjs';
@@ -8,7 +8,6 @@ import { digest } from '../src/tree/contracts.mjs';
 const empty = () => ({ categories: [], understandings: [], changes: [], method: null });
 const current = (job, role = 'user') => job.input.sources.find(s => s.role === role && job.input.currentTurn.sourceIds.includes(s.id));
 const version = (f, id) => { const item = f.repo.get('tree_items', id); return f.repo.get('tree_item_versions', digest(['item_version', id, item.activeVersion])); };
-const nodeContext = (f, node) => JSON.parse(f.builder.build([node], 'main').segments.find(s => s.key === `node:${node}`).text);
 
 test('experience-v1 is the default learning contract with its wire fields and current-turn bindings', async t => {
   const f = learningFixture(t, { outputProtocol: undefined }), node = f.create('合成目标');
@@ -29,7 +28,7 @@ test('an ordinary statement becomes a user-expressed understanding that the next
   assert.equal(done.status, 'committed'); assert.deepEqual(done.rejectedItems, []);
   const [id] = done.resultRef.understandings.itemIds, item = f.repo.get('tree_items', id);
   assert.equal(version(f, id).sourceKind, 'user_expressed'); assert.equal(item.sourceTurnId, turn.id); assert.equal(item.producerRole, 'learning'); assert.equal(item.nodeId, node);
-  assert.deepEqual(nodeContext(f, node).understandings.map(u => [u.content, u.source]), [['用户把准确看得比速度重要', 'user_expressed']]);
+  assert.deepEqual(mainItemRows(f, node), [{ id, itemVersion: 1, text: `${id} 理解 · 用户把准确看得比速度重要；用户表达；未核验` }]);
 });
 
 test('an inference keeps its label and an open question stays unknown', async t => {
@@ -39,7 +38,10 @@ test('an inference keeps its label and an open question stays unknown', async t 
     { content: '用户可能需要能直接拿给评审的成稿', source: 'assistant_inferred', sourceIds: [source.id] },
     { content: '评审更看重结论还是过程，尚不清楚', source: 'unknown', sourceIds: [source.id] }] });
   assert.equal(done.status, 'committed'); assert.equal(done.resultRef.understandings.itemIds.length, 2);
-  assert.deepEqual(nodeContext(f, node).understandings.map(u => u.source).sort(), ['assistant_inferred', 'unknown']);
+  const [inferenceId, questionId] = done.resultRef.understandings.itemIds, rows = new Map(mainItemRows(f, node).map(row => [row.id, row.text]));
+  assert.equal(rows.size, 2);
+  assert.match(rows.get(inferenceId), /用户可能需要能直接拿给评审的成稿；助手推断/);
+  assert.match(rows.get(questionId), /评审更看重结论还是过程，尚不清楚；来源未明/);
 });
 
 test('an old correction field from an earlier session is dropped without losing the rest', async t => {
@@ -88,8 +90,8 @@ test('a stated way of working becomes a short rule in the next context; an assis
   assert.equal(done.status, 'committed'); assert.equal(done.resultRef.methods.itemIds.length, 1); assert.deepEqual(done.resultRef.writerJobs, []);
   const id = done.resultRef.methods.itemIds[0];
   assert.equal(f.repo.get('tree_items', id).lifecycle, 'active');
-  const context = nodeContext(f, node);
-  assert.deepEqual(context.rules.map(r => r.text.action), ['先给结论，再展开细节']); assert.deepEqual(context.methods, []);
+  assert.deepEqual(mainItemRows(f, node), [{ id, itemVersion: 1,
+    text: `${id} 方法 · 何时用 向用户汇报结果时；怎样做 先给结论，再展开细节；依据 用户本轮明确要求；何时不用 用户要求先看过程时` }]);
 
   const next = await f.turn(node, '好的，继续。'), nextJob = f.learning.enqueue(next.id, node), answer = current(nextJob, 'assistant');
   assert.ok(answer);
@@ -119,7 +121,11 @@ test('a quoted change replaces an understanding, while user-protected content is
   const old = f.repo.get('tree_items', table), [replacement] = done.resultRef.understandings.itemIds;
   assert.equal(old.lifecycle, 'changed'); assert.equal(old.replacedBy, replacement);
   assert.equal(f.repo.get('tree_items', guess).lifecycle, 'active');
-  assert.deepEqual(nodeContext(f, node).understandings.map(u => u.content).sort(), ['用户可能要把表格转给同事', '用户现在只要一句话结论'].sort());
+  const rows = new Map(mainItemRows(f, node).map(row => [row.id, row]));
+  assert.equal(rows.size, 2);
+  assert.equal(rows.get(guess).itemVersion, 2);
+  assert.match(rows.get(guess).text, /用户可能要把表格转给同事/);
+  assert.match(rows.get(replacement).text, /用户现在只要一句话结论/);
 });
 
 const learnFirst = async (f, node, text, understandings) => {
@@ -140,16 +146,19 @@ test('a development carries an understanding forward as its next version and the
   assert.equal(now.reason, 'developed'); assert.equal(now.supersedes, 1); assert.equal(now.basis, '用户补充了判断会被新经历更新'); assert.equal(now.sourceKind, 'assistant_inferred');
   assert.equal(f.repo.get('tree_item_versions', digest(['item_version', id, 1])).content, '这一段的中轴是过去形成的判断持续影响后续选择');
   assert.equal(now.sourceRefs.length, firstRefs.length + 1); assert.ok(firstRefs.every(ref => now.sourceRefs.some(r => digest(r) === digest(ref))));
-  const [shown] = nodeContext(f, node).understandings;
-  assert.deepEqual(shown.previous, { content: '这一段的中轴是过去形成的判断持续影响后续选择', basis: '用户补充了判断会被新经历更新' });
+  const [shown] = mainItemRows(f, node);
+  const previous = { content: '这一段的中轴是过去形成的判断持续影响后续选择', basis: '用户补充了判断会被新经历更新' };
+  assert.equal(shown.itemVersion, 2);
+  assert.ok(shown.text.includes('前一版 ' + previous.content));
+  assert.ok(shown.text.includes('发展依据 ' + previous.basis));
   const third = await f.turn(node, '继续。'), next = f.learning.enqueue(third.id, node);
-  assert.deepEqual(next.input.knownItems.find(i => i.id === id).previous, shown.previous);
+  assert.deepEqual(next.input.knownItems.find(i => i.id === id).previous, previous);
 });
 
 test('an understanding that was never developed carries no previous version', async t => {
   const f = learningFixture(t, { outputProtocol: 'experience-v1' }), node = f.create('合成文章');
   await learnFirst(f, node, '读者是开发者。', s => [{ content: '这篇文章的读者是开发者', source: 'user_expressed', sourceIds: [s.id] }]);
-  assert.equal(Object.hasOwn(nodeContext(f, node).understandings[0], 'previous'), false);
+  assert.doesNotMatch(mainItemRows(f, node)[0].text, /前一版|发展依据/);
 });
 
 test('a development of a method, protected or unknown item, or without this turn’s source is rejected alone', async t => {

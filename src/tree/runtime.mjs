@@ -17,7 +17,7 @@ import { TreeJobs, retiredJob, deferredLearning, interruptedLearning, movedLearn
 import { TreeModelOwner } from './model-owner.mjs';
 import { projectJobMessage } from './model-view.mjs';
 import { NativeSources, ExperienceService } from './experience.mjs';
-import { ContextBuilder, mountTreeContext } from './context.mjs';
+import { backgroundTextBytes, ContextBuilder, mountTreeContext } from './context.mjs';
 import { AttributionService } from './attribution.mjs';
 import { TreeService } from './tree.mjs';
 import { ConsolidationService } from './consolidation.mjs';
@@ -86,7 +86,7 @@ class RuntimeContextBuilder extends ContextBuilder {
       // earlier table keeps its place (stable prefix) and the new one is
       // appended; a different goal set retires the earlier table as before.
       value.segments = [...value.segments, { key: `turn-authority:${digest([...turn.nodeIds].sort())}`, nodeId: null, version: digest(authority), text: canonicalJson(authority), sourceRefs: turn.userSourceRefs, itemVersions: [], summaryVersions: [] }];
-      value.renderedHash = digest(value.segments); value.bytes = Buffer.byteLength(value.segments.map(s => s.text).join('\n'));
+      value.renderedHash = digest(value.segments); value.bytes = backgroundTextBytes(value.segments.map(s => s.text));
     }
     return { ...value, key: digest(value) };
   }

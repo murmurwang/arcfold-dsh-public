@@ -10,10 +10,82 @@ import { minimal } from './fixtures/tree-model/contracts.mjs';
 import { CONTRACT, canonicalJson } from '../src/tree/contracts.mjs';
 import { join } from 'node:path';
 import { nativeFixture as meteredNative } from './fixtures/tree-model/native.mjs';
-import { ContextBuilder } from '../src/tree/context.mjs';
+import { backgroundTextBytes, ContextBuilder, planTreeContext, renderLayer, visibleTreeItems } from '../src/tree/context.mjs';
 import { ExperienceService } from '../src/tree/experience.mjs';
 import { ConsolidationService } from '../src/tree/consolidation.mjs';
 import { TreeService } from '../src/tree/tree.mjs';
+
+const understandingRow = (id, content, version = 1) => ({ id, content, version, source: 'user_expressed', validation: 'unverified' });
+function selectedLayer(nodeId, understandings, experience = null, own = true) {
+  const layerRows = renderLayer({ target: { id: nodeId, name: nodeId, status: 'active' }, understandings,
+    rules: [], methods: [], experience, children: [], probes: [] });
+  return { key: 'node:' + nodeId, nodeId, own, layerRows, version: digest(layerRows),
+    text: [...layerRows.map(r => r.text), '同一编号以最后一行为准；标为撤回的不再适用。'].join('\n') };
+}
+const selected = (...segments) => ({ segments, itemVersions: segments.flatMap(segment =>
+  segment.layerRows.filter(r => r.itemVersion !== undefined).map(r => ({ itemId: r.id, version: r.itemVersion }))) });
+const retained = plan => [...plan.retained, ...plan.additions];
+
+test('only changed rows are appended and their effective versions match the full layer', () => {
+  const root = selectedLayer('root', [understandingRow('root-item', '根目标保留')]);
+  const steady = understandingRow('steady', '这个未变化的事实。'.repeat(100));
+  const summary = { version: 1, oneLine: '概要保持', body: { status: '进展保持', next: '旧下一步', pending: ['待定保持'] } };
+  const before = selected(root, selectedLayer('goal', [steady, understandingRow('rewrite', '原版'), understandingRow('remove', '将被撤回')], summary));
+  const base = planTreeContext(before, [], () => true).additions;
+  const after = selected(root, selectedLayer('goal', [steady, understandingRow('rewrite', '新版\n第二行', 2), understandingRow('add', '新条目')],
+    { ...summary, version: 2, body: { ...summary.body, next: '新下一步' } }));
+  const plan = planTreeContext(after, base, () => true);
+  assert.deepEqual(plan.retire, []);
+  assert.deepEqual(plan.retained, base);
+  const [delta] = plan.additions;
+  assert.equal(plan.additions.length, 1);
+  assert.equal(delta.source.layer.mode, 'changes');
+  assert.deepEqual(delta.source.layer.rows.map(r => r.id), ['rewrite', 'add', 'goal/下一步', 'remove']);
+  assert.deepEqual(delta.source.itemVersions, [{ itemId: 'rewrite', version: 2 }, { itemId: 'add', version: 1 }]);
+  assert.match(delta.content[0].text, /rewrite 理解 · 新版 ↵ 第二行/);
+  assert.match(delta.content[0].text, /^remove 撤回$/m);
+  assert.doesNotMatch(delta.content[0].text, /进展保持|待定保持|这个未变化/);
+  assert.equal(Object.hasOwn(delta.source, 'sourceRefs'), false);
+  assert.deepEqual(visibleTreeItems(after, retained(plan)), after.itemVersions);
+  assert.throws(() => visibleTreeItems(after, base), { code: 'CONTEXT_STALE' });
+  assert.deepEqual(planTreeContext(after, retained(plan), () => true).additions, []);
+});
+
+test('accumulated changes over half a layer replace just that layer and restart its byte count', () => {
+  const root = selectedLayer('root', []);
+  const steady = understandingRow('steady', 'stable text '.repeat(90));
+  const snapshot = (value, version) => selected(root, selectedLayer('goal', [steady, understandingRow('changing', value.repeat(38), version)]));
+  const first = snapshot('initial text ', 1), firstMessages = planTreeContext(first, [], () => true).additions;
+  const second = snapshot('updated text ', 2), firstChange = planTreeContext(second, firstMessages, () => true);
+  assert.equal(firstChange.additions[0].source.layer.mode, 'changes');
+  const third = snapshot('updated more ', 3);
+  const firstChangeBytes = Buffer.byteLength(firstChange.additions[0].content[0].text), half = Buffer.byteLength(third.segments[1].text) / 2;
+  assert.ok(firstChangeBytes <= half && firstChangeBytes * 2 > half, 'one change fits; two cross the threshold');
+  const resend = planTreeContext(third, retained(firstChange), () => true);
+  assert.deepEqual(resend.retained, [firstMessages[0]]);
+  assert.strictEqual(resend.retained[0], firstMessages[0]);
+  assert.deepEqual(resend.retire, [firstMessages[1], ...firstChange.additions]);
+  assert.equal(resend.additions[0].source.layer.mode, 'full');
+  assert.deepEqual(visibleTreeItems(third, retained(resend)), third.itemVersions);
+  const fourth = snapshot('after resend ', 4);
+  assert.equal(planTreeContext(fourth, retained(resend), () => true).additions[0].source.layer.mode, 'changes');
+  const partial = planTreeContext(second, [firstMessages[0], ...firstChange.additions], () => true);
+  assert.deepEqual(partial.retire, firstChange.additions);
+  assert.equal(partial.additions[0].source.layer.mode, 'full');
+});
+
+test('resuming a legacy layer emits one full layer and keeps other current messages in place', () => {
+  const root = selectedLayer('root', []), goal = selectedLayer('goal', [understandingRow('item', '当前内容')]);
+  const snapshot = selected(root, goal), [rootMessage] = planTreeContext(snapshot, [], () => true).additions;
+  const old = { source: { kind: 'arcfold/tree-context', componentKey: goal.key, componentVersion: goal.version, sourceRefs: [] },
+    content: [{ type: 'text', text: '{"legacy":true}' }] };
+  const plan = planTreeContext(snapshot, [rootMessage, old], () => true);
+  assert.deepEqual(plan.retained, [rootMessage]);
+  assert.deepEqual(plan.retire, [old]);
+  assert.equal(plan.additions[0].source.layer.mode, 'full');
+  assert.ok(visibleTreeItems(snapshot, retained(plan)).length);
+  assert.deepEqual(planTreeContext(snapshot, retained(plan), () => true).additions, []);
+});
 
 test('experience settles once with original user/assistant/tool references, excluding injected context and reasoning', async t => {
   const f = setup(t), input = f.begin(), turn = await f.attributed(input); f.finish(input); const first = f.settle(turn.id), again = f.settle(turn.id);
@@ -65,7 +137,7 @@ test('128K policy requires source-bound full-input counting and never substitute
 test('real native A/B/A: append same-node updates, preserve common ancestor, remove private scope, compact and resume without losing human/tool originals', async t => {
   const f = await nativeContext(t, 'b3-native-switch', (_o, n) => n === 1 ? calls(['first', 'second']) : answer('Synthetic answer without private rules.'));
   const a = f.create('A'), b = f.create('B'), root = f.repo.rootId();
-  for (const [nodeId, content] of [[root, 'COMMON_ROOT'], [a, 'PRIVATE_A'], [b, 'PRIVATE_B']]) { f.asModel('learning', [nodeId]); f.propose(nodeId, { understandings: [{ content, source: 'assistant_inferred', sourceRefs: [f.ref] }] }); }
+  for (const [nodeId, content] of [[root, 'COMMON_ROOT'], [a, 'PRIVATE_A ' + '已有的合成背景。'.repeat(100)], [b, 'PRIVATE_B']]) { f.asModel('learning', [nodeId]); f.propose(nodeId, { understandings: [{ content, source: 'assistant_inferred', sourceRefs: [f.ref] }] }); }
   f.target(a);
   const mount = async owner => { await f.mount(owner); for (const name of ['first', 'second']) f.host.tool(owner, name, async () => ({ name, done: true })); };
   let agent = await f.host.agent('b3-native-switch', mount);
@@ -79,8 +151,12 @@ test('real native A/B/A: append same-node updates, preserve common ancestor, rem
   await f.host.run(agent, 'Same A, changed background');
   const updated = f.host.requests.at(-1).messages.filter(m => m.source?.kind === 'arcfold/tree-context');
   assert.deepEqual(updated.slice(0, previous.length), previous); assert.equal(updated.length, previous.length + 1);
+  assert.equal(updated.at(-1).source.layer.mode, 'changes');
+  assert.equal(updated.at(-1).source.layer.rows.length, 1);
   const snap = f.builder.capture(agent.session.id), exposure = f.builder.expose(agent.session.id, 'native-main-2', 1, snap);
-  assert.ok(exposure.visibleItemVersions.length >= exposure.itemVersions.length);
+  assert.deepEqual(exposure.visibleItemVersions, exposure.itemVersions);
+  assert.equal(exposure.bytes, backgroundTextBytes(updated.map(m => m.content[0].text)));
+  assert.deepEqual(exposure.components.map(part => part.textHash), updated.map(m => digest(m.content[0].text)));
   const [{ default: Meter }, { BasicCompactionEngine }, { appendPluginRecord }] = await Promise.all([load('@deepseek-ai/dsh-token-meter'), load('@deepseek-ai/dsh-compaction-basic'), load('@deepseek-ai/dsh-session')]);
   await active(await f.host.ctx.plugin(Meter)); let compactInputs = [];
   const Compactor = ownedCompactionClass(BasicCompactionEngine, { appendPluginRecord, summarize: async input => {
