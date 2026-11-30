@@ -13,8 +13,9 @@ import { registerTreeRequestAuthority, ownEvidenceDirectory } from '../native-re
 import { ScriptArtifacts, MethodScriptBroker } from './scripts.mjs';
 import { SnapshotService, ConfinedWorkspaceIO } from './snapshots.mjs';
 import { canonicalPath, processPolicy, beneath } from './host-process.mjs';
-import { TreeJobs, deferredLearning, interruptedLearning, movedLearning, preDispatchLearning, LEARNING_PROVIDER_ERROR, LEARNING_BACKLOG_SKIPPED, NATIVE_PRE_DISPATCH } from './jobs.mjs';
+import { TreeJobs, retiredJob, deferredLearning, interruptedLearning, movedLearning, preDispatchLearning, LEARNING_PROVIDER_ERROR, LEARNING_BACKLOG_SKIPPED, NATIVE_PRE_DISPATCH } from './jobs.mjs';
 import { TreeModelOwner } from './model-owner.mjs';
+import { projectJobMessage } from './model-view.mjs';
 import { NativeSources, ExperienceService } from './experience.mjs';
 import { ContextBuilder, mountTreeContext } from './context.mjs';
 import { AttributionService } from './attribution.mjs';
@@ -24,7 +25,6 @@ import { LearningService, WriterRouter, itemInput } from './learning.mjs';
 import { VerificationService, ConsolidationReflection } from './verification.mjs';
 import { EpisodeSignals, evidenceResolver } from './signals.mjs';
 import { ClusterService } from './clusters.mjs';
-import { ImprovementService } from './improvement.mjs';
 import { MetricsService, ReflectionTriggers } from './metrics.mjs';
 import { LocalReports } from './reports.mjs';
 import { HookService, mountHookContext } from './hooks.mjs';
@@ -153,7 +153,6 @@ export class TreeRuntime {
     this.verification = new VerificationService({ ...common, clusters: this.clusters });
     this.reflection = new ConsolidationReflection({ repository, consolidation: this.consolidation, resolveSource: this.resolveSource, writerRouter: this.writers });
     this.reports = new LocalReports({ repository, resolveSource: this.resolveSource });
-    this.improvement = new ImprovementService({ ...common, reports: this.reports });
     this.metrics = new MetricsService({ repository, experience: this.experience, signals: this.signals, readScope: this.readScope });
     this.triggers = new ReflectionTriggers({ repository, metrics: this.metrics, clusters: this.clusters, verification: this.verification, readScope: this.readScope });
     this.attribution = new AttributionService({ repository, sources: this.sources, contextBuilder: this.builder, jobs: this.jobs, modelOwner: this.owner,
@@ -219,7 +218,7 @@ export class TreeRuntime {
     });
     timing.step('recover-learning-pressure', () => { for (const job of this.repo.list('tree_jobs', j => j.role === 'learning' && j.status === 'failed')) this.handlePressure(job); });
     const replayStarted = performance.now();
-    timing.step('recover-replay-committed', () => this.withReadScope(() => { for (const job of this.repo.list('tree_jobs', j => j.role && j.status === 'committed')) this.afterCommit(job); }));
+    timing.step('recover-replay-committed', () => this.withReadScope(() => { for (const job of this.repo.list('tree_jobs', j => j.role && j.status === 'committed' && !retiredJob(j))) this.afterCommit(job); }));
     this.diagnostic('recovery_timing', { code: 'RECOVERY_TIMING', message: 'Committed job recovery completed' }, { durationMs: Math.round(performance.now() - replayStarted) });
     timing.step('recover-kick', () => this.kick()); return recovered;
   }
@@ -234,7 +233,7 @@ export class TreeRuntime {
       const before = this.repo.list('tree_nodes'), receipt = this.attribution.applyResult(result, context);
       this.metrics.observeTree(receipt, before, { logicalTurnId: receipt.result.turnId }); return receipt;
     }
-    const services = { learning: this.learning, consolidation: this.reflection, verification: this.verification, improvement: this.improvement, script_writer: this.writers };
+    const services = { learning: this.learning, consolidation: this.reflection, verification: this.verification, script_writer: this.writers };
     return services[job.role].applyResult(result, context);
   }
   mainJob(sessionId, nativeTurn) { return this.repo.list('tree_jobs', j => j.role === 'main' && j.trigger.nativeSessionId === sessionId && j.trigger.nativeTurn === nativeTurn)[0]; }
@@ -610,7 +609,8 @@ export class TreeRuntime {
   async beforeSubmit(job, agent) {
     if (job.role !== 'learning' || !this.tokenCounter) return;
     const options = { provider: job.modelConfig.provider, model: job.modelConfig.model, reasoningEffort: job.modelConfig.reasoningEffort, maxTokens: job.modelConfig.maxTokens,
-      messages: [{ role: 'system', content: [{ type: 'text', text: job.prompt.text }] }, ...agent.session.deriveMessages().filter(m => m.role !== 'system'), job.nativeMessage],
+      messages: [{ role: 'system', content: [{ type: 'text', text: job.prompt.text }] },
+        ...agent.session.deriveMessages().filter(m => m.role !== 'system'), projectJobMessage(job.nativeMessage)],
       tools: [], toolHistory: { tools: [], updates: [] }, signal: this.shutdown.signal };
     const reading = await this.tokenCounter.prepare(options), fullRequest = this.tokenCounter.request(options);
     const model = await this.host.llm.resolveModelInfo(job.modelConfig.provider, job.modelConfig.model, this.shutdown.signal);
@@ -744,9 +744,6 @@ export class TreeRuntime {
       if (this.repo.list('tree_jobs', j => ['learning', 'consolidation'].includes(j.role) && j.nodeIds.includes(node.id) && !done.has(j.status)).length) continue;
       let plan; try { plan = this.consolidation.plan(node.id, 'node_complete'); } catch (error) { skip('node_complete')(node.id, error); continue; }
       if (plan) enqueue(plan, 'node_complete');
-    }
-    for (const role of ['attribution', 'learning', 'consolidation', 'verification', 'improvement']) {
-      try { this.improvement.enqueue(role); } catch (error) { if (!busy.has(error.code)) this.diagnostic('improvement_queue', error, { role }); }
     }
   }
   providerErrorDiagnostic(job) {
@@ -917,7 +914,7 @@ export async function installTreeRuntime(ctx, config, { legacyFilename } = {}) {
         modelVersion: versions[0], priceVersion: experiment ? ledger.manifestHash : policy.priceVersion,
         budgetScope: experiment ? TREE_TEST_SCOPE : budget.scope, stage: selected.stage ?? config.stage ?? 'runtime' };
     };
-    if (!nativeModels) for (const role of ['attribution', 'learning', 'consolidation', 'verification', 'improvement', 'script_writer']) modelConfig(role);
+    if (!nativeModels) for (const role of ['attribution', 'learning', 'consolidation', 'verification', 'script_writer']) modelConfig(role);
     if (!nativeModels && !config.tokenCounter) fail('TREE_CONFIG', 'The new tree requires an explicit verified offline token counter');
     if (config.adapter !== undefined && !['desktop-private-v1', 'dsh-native-v1'].includes(config.adapter)) fail('TREE_CONFIG', 'Unknown provider adapter');
     const adapter = await timing.step('model-adapter', async () => config.adapter === 'desktop-private-v1'

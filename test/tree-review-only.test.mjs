@@ -2,7 +2,6 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { learningFixture, emptyLearning } from './fixtures/tree-learning/helpers.mjs';
 import { VerificationService, ConsolidationReflection } from '../src/tree/verification.mjs';
-import { improvementFixture, personal } from './fixtures/tree-improvement/helpers.mjs';
 import { method } from './fixtures/tree-domain/helpers.mjs';
 import { emptyVerification } from './fixtures/tree-learning/helpers.mjs';
 import { digest } from '../src/tree/contracts.mjs';
@@ -124,12 +123,4 @@ test('a consolidation job frozen before the upgrade only updates the summary', a
   const done = finish(f, job, output, (result, context) => reflection.applyResult(result, context));
   assert.equal(done.status, 'committed'); assert.deepEqual(done.resultRef.moved, []); assert.equal(f.repo.get('tree_items', id).nodeId, node);
   assert.ok(f.repo.get('tree_nodes', node).currentSummaryId);
-});
-
-test('an improvement job frozen before the upgrade only reports', t => {
-  const f = improvementFixture(t), node = f.create('合成测试'); f.repair(node); f.repair(node);
-  const job = frozenAsBefore(f, f.improvement.enqueue('learning'), 'arcfold.tree.improvement/4.0.0');
-  const done = f.completeImprovement(job, personal(job));
-  assert.equal(done.status, 'committed'); assert.equal(done.resultRef.reportOnly, true); assert.deepEqual(done.resultRef.supplements, []);
-  assert.equal(f.repo.list('tree_items').length, 0); assert.equal(f.repo.list('tree_parameters').length, 0);
 });

@@ -466,14 +466,22 @@ test('B7 E01/E05 thirty logical turns, three goals, two native sessions and real
         reason: '合成学习输出错误地将材料判为完成，后续原话仍在进行', evidence,
         detail: { replacement: { content: target.content.split('：')[0] + '：材料仍在进行', source: 'user_expressed', sourceIds: evidence } } }] };
     }
-    if (row.role === 'improvement') return { same: true, diagnosis: '两个独立目标的学习均无据判为完成', kind: 'universal', supplements: [], parameters: [],
-      report: { step: 'learning', problem: '学习把材料出现误判为完成', evidence: row.input.sources.map(s => s.id),
-        whyUniversal: '不依赖个人表达习惯，完成需要明确依据', stopgap: '保留未完成状态', suggestedFix: '学习输出前核对明确完成依据' } };
     if (row.role === 'consolidation') return summary();
     return '已收到这条合成信息。';
   });
   const first = await f.main('scope-main-one'), second = await f.main('scope-main-two');
-  for (let n = 0; n < 3; n++) await f.turn(first, `事项${'ABC'[n]}：我纠正之前的要求，合成材料${'原文保留。'.repeat(80)}`);
+  const rootId = f.repo.rootId(), retiredDirective = '合成旧补充指令哨兵';
+  const opening = await f.turn(first, '事项A：我纠正之前的要求，合成材料' + '原文保留。'.repeat(80));
+  const oldSource = opening.userSourceRefs[0], sourceRefs = [oldSource];
+  const itemService = new ItemService({ repository: f.repo, resolveSource: f.runtime.resolveSource,
+    context: () => ({ actor: { kind: 'program', id: 'fixture' } }) });
+  const old = itemService.commitProposal({ requestId: 'fixture-legacy-supplement', expected: {},
+    input: { nodeId: rootId, understandings: [], methods: [],
+      supplements: [{ target: 'learning', text: { situation: '合成', action: retiredDirective, basis: '', notApplicable: '' },
+        sourceRefs, traitEvidence: sourceRefs, universalStopgap: false }] } });
+  assert.equal(old.result.supplements.status, 'applied');
+  const [supplementId] = old.result.supplements.itemIds;
+  for (let n = 1; n < 3; n++) await f.turn(first, `事项${'ABC'[n]}：我纠正之前的要求，合成材料${'原文保留。'.repeat(80)}`);
   for (let n = 3; n < 29; n += 2) await Promise.all([
     f.turn(first, `事项${'ABC'[n % 3]}：第${n + 1}条合成材料，仍在进行。`),
     f.turn(second, `事项${'ABC'[(n + 1) % 3]}：第${n + 2}条合成材料，仍在进行。`),
@@ -484,13 +492,17 @@ test('B7 E01/E05 thirty logical turns, three goals, two native sessions and real
   assert.equal(f.repo.list('tree_jobs', j => j.role === 'learning' && j.status === 'committed').length, 30);
   assert.equal(f.requests.filter(r => r.role === 'attribution').length, 30);
   assert.equal(f.requests.filter(r => r.role === 'main').length, 30);
-  const improvements = f.repo.list('tree_jobs', j => j.role === 'improvement');
-  assert.equal(improvements.filter(j => j.status === 'committed').length, 1, JSON.stringify(improvements));
-  assert.ok(improvements[0].input.repairs.length >= 2);
-  assert.ok(new Set(improvements[0].input.repairs.flatMap(r => r.nodeIds)).size >= 2);
-  const report = f.repo.get('tree_reports', improvements[0].resultRef.reportId);
-  assert.equal(report.status, 'unhandled'); assert.deepEqual(report.exportAudit, []);
-  assert.equal(f.repo.list('tree_repairs').length, 3);
+  const repairs = f.repo.list('tree_repairs');
+  assert.equal(repairs.length, 3);
+  assert.ok(repairs.filter(r => r.countsAsError && r.producerRole === 'learning').length >= 2);
+  assert.equal(f.repo.list('tree_jobs', j => j.role === 'improvement').length, 0);
+  assert.equal(f.repo.get('tree_items', supplementId).lifecycle, 'active');
+  const learningAndVerification = f.requests.filter(r => ['learning', 'verification'].includes(r.role));
+  assert.ok(learningAndVerification.some(r => r.role === 'verification'));
+  for (const row of learningAndVerification) {
+    const text = JSON.stringify(row.body.messages);
+    assert.ok(!text.includes(retiredDirective) && !text.includes(supplementId));
+  }
   for (const row of f.requests.filter(r => r.role === 'main')) {
     const text = JSON.stringify(row.body.messages), segments = row.body.messages.flatMap(m => m.content ?? []).flatMap(b => {
       if (b.type !== 'text') return []; try { return [JSON.parse(b.text)]; } catch { return []; }

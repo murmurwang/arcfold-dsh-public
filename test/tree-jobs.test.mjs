@@ -8,7 +8,7 @@ import { TreeRepository } from '../src/tree/repository.mjs';
 import { TreeJobs } from '../src/tree/jobs.mjs';
 import { TreeModelOwner } from '../src/tree/model-owner.mjs';
 
-test('frozen model input derives current source choices and producer targets from trusted input', async t => {
+test('frozen model input derives current source choices from trusted input', async t => {
   const f = await nativeFixture(t), seed = f.enqueue('learning'), input = structuredClone(seed.input);
   input.sources.push({ ...input.sources[0], id: 'old-answer', role: 'assistant', origin: 'model' });
   input.currentTurn = { id: 'current', sourceIds: ['s1'] };
@@ -17,19 +17,16 @@ test('frozen model input derives current source choices and producer targets fro
   assert.deepEqual(job.input.outputBindings.proposalAndFirstResultSourceIds, []);
   assert.deepEqual(job.input.outputBindings.responseAndDecisionSourceIds, ['s1']);
   assert.equal(digest(job.input), job.inputHash);
-  const repair = f.enqueue('improvement', { trigger: { producerRole: 'consolidation' } });
-  assert.deepEqual(repair.input.outputBindings.supplementTargets, ['consolidation']);
-  assert.equal(repair.input.outputBindings.mode, 'producer_adjustment');
 });
 
-test('G4/R12: all seven roles use real native Agent -> patched adapter -> owned transport -> one settled receipt per step', async t => {
+test('G4/R12: all six roles use real native Agent -> patched adapter -> owned transport -> one settled receipt per step', async t => {
   const f = await nativeFixture(t, ({ role, input }) => role === 'attribution' ? { actions: [{ action: 'continue', nodeId: input.scope.nodeIds[0] }], statusChanges: [] } : minimal[role] ?? '合成答复');
-  for (const role of ['attribution', 'learning', 'consolidation', 'verification', 'improvement', 'script_writer']) {
+  for (const role of ['attribution', 'learning', 'consolidation', 'verification', 'script_writer']) {
     const job = f.enqueue(role), result = await f.owner.run(job.id); assert.equal(result.status, 'committed', JSON.stringify(result.error));
   }
   assert.equal((await f.runMain()).status, 'committed');
-  assert.equal(f.requests.length, 7); assert.equal(f.ledger.list().length, 7); assert.ok(f.ledger.list().every(r => r.status === 'settled'));
-  assert.equal(new Set(f.ledger.list().map(r => r.metadata.role)).size, 7); assert.equal(f.repo.list('tree_invocations').length, 7);
+  assert.equal(f.requests.length, 6); assert.equal(f.ledger.list().length, 6); assert.ok(f.ledger.list().every(r => r.status === 'settled'));
+  assert.equal(new Set(f.ledger.list().map(r => r.metadata.role)).size, 6); assert.equal(f.repo.list('tree_invocations').length, 6);
   assert.ok(f.ledger.list().every(r => r.metadata.treeJobId && r.metadata.treeInvocationId && r.metadata.budgetScope === 'arcfold-tree-v3-150cny'));
   const before = f.requests.length; await f.owner.recover(); assert.equal(f.requests.length, before);
   assert.throws(() => nativeRequestIdentity(f.business, f.ctx.sessions, { sessionId: 'unrelated', purpose: 'extra' }));
@@ -157,12 +154,12 @@ test('full-request input bounds and missing long-context counter reject before t
   const f = await nativeFixture(t); f.owner.inputTokenCount = () => 128001;
   await f.owner.run(f.enqueue('verification').id); assert.equal(f.requests.length, 0); assert.equal(f.ledger.list().length, 0);
   f.owner.inputTokenCount = undefined;
-  await f.owner.run(f.enqueue('improvement', { trigger: { longContextTest: true } }).id); assert.equal(f.requests.length, 0); assert.equal(f.ledger.list().length, 0);
+  await f.owner.run(f.enqueue('consolidation', { trigger: { longContextTest: true } }).id); assert.equal(f.requests.length, 0); assert.equal(f.ledger.list().length, 0);
 });
 
 test('frozen job model/price version cannot disagree with the finite experiment ledger', async t => {
   const f = await nativeFixture(t), original = f.enqueue('learning');
   const stalePrice = f.enqueue('verification', { config: { ...original.modelConfig, priceVersion: 'different-price-version' } });
   await f.owner.run(stalePrice.id); assert.equal(f.requests.length, 0); assert.equal(f.ledger.list().length, 0);
-  assert.throws(() => f.enqueue('improvement', { config: { ...original.modelConfig, maxTokens: 384000 } }));
+  assert.throws(() => f.enqueue('verification', { config: { ...original.modelConfig, maxTokens: 384000 } }));
 });

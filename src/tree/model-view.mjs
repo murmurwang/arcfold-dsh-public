@@ -1,3 +1,5 @@
+import { canonicalJson } from './contracts.mjs';
+
 // The frozen job input is also the envelope that validates model output. It
 // carries refs, hashes and bookkeeping that only the program reads. The model
 // gets this view of it; validation keeps using the complete frozen input.
@@ -12,7 +14,13 @@ const isSource = value => object(value) && typeof value.id === 'string' && typeo
 export function sourceView(source) {
   return { ...pick(source, SOURCE), ...(object(source.elided) ? { elided: { chars: source.elided.chars } } : {}) };
 }
-const segmentView = segment => object(segment) && typeof segment.text === 'string' ? pick(segment, ['key', 'nodeId', 'text']) : walk(segment);
+function stripSegmentSupplements(segment) {
+  if (typeof segment?.text !== 'string' || segment.key !== 'node:' + segment.nodeId || !segment.text.includes('"supplements":')) return segment;
+  const background = JSON.parse(segment.text);
+  delete background.supplements;
+  return { ...segment, text: canonicalJson(background) };
+}
+const segmentView = segment => typeof segment.text === 'string' ? pick(segment, ['key', 'nodeId', 'text']) : walk(segment);
 const listed = (value, view) => Array.isArray(value) ? value.map(row => object(row) ? view(row) : walk(row)) : walk(value);
 const fields = {
   context: value => listed(value, segmentView),
@@ -21,12 +29,27 @@ const fields = {
   changeReceipts: value => listed(value, row => pick(row, ['commandType', 'entityIds', 'beforeVersions', 'afterVersions'])),
   signals: value => listed(value, row => walk(Object.fromEntries(Object.entries(row).filter(([key]) => !['eventId', 'createdAt', 'updatedAt'].includes(key))))),
 };
-function walk(value) {
-  if (Array.isArray(value)) return value.map(walk);
+function walk(value, modelProjection = true) {
+  if (Array.isArray(value)) return value.map(row => walk(row, modelProjection));
   if (!object(value)) return value;
-  if (isSource(value)) return sourceView(value);
-  return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, Object.hasOwn(fields, key) ? fields[key](child) : walk(child)]));
+  if (isSource(value)) return modelProjection ? sourceView(value) : value;
+  const entries = Object.entries(value).filter(([key]) => key !== 'supplements');
+  return Object.fromEntries(entries.map(([key, child]) => {
+    let filtered = child;
+    if (key === 'knownItems' && Array.isArray(child)) filtered = child.filter(item => item?.kind !== 'supplement');
+    if ((key === 'context' || key === 'constraints') && Array.isArray(child)) filtered = child.map(stripSegmentSupplements);
+    return [key, modelProjection && Object.hasOwn(fields, key) ? fields[key](filtered) : walk(filtered, modelProjection)];
+  }));
 }
 
 /** Deterministic model-facing view of a frozen auxiliary job input. */
 export function modelView(input) { return walk(input); }
+
+// A native job message may predate the projection above. The saved source
+// remains authoritative for recovery, while the request uses the reduced view.
+export function projectJobMessage(message) {
+  const block = message.content[0];
+  if (message.content.length !== 1 || block.type !== 'text' || !block.text.includes('supplement')) return message;
+  const text = canonicalJson(walk(JSON.parse(block.text), false));
+  return text === block.text ? message : { ...message, content: [{ ...block, text }] };
+}

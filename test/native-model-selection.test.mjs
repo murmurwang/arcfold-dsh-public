@@ -24,7 +24,7 @@ test('all native roles inherit arbitrary host efforts and explicit absence', asy
   const host = { llm: { prepareCall: async request => ({ config: { ...request, maxTokens: 4096 }, context: { contextWindow: 32768 } }) } };
   for (const reasoningEffort of [undefined, 'medium', 'xhigh']) {
     const source = await captureNativeSelection(host, { options: {}, session: {} }, { provider: 'synthetic', model: 'model', reasoningEffort });
-    for (const role of ['main', 'attribution', 'learning', 'consolidation', 'verification', 'improvement', 'script_writer']) {
+    for (const role of ['main', 'attribution', 'learning', 'consolidation', 'verification', 'script_writer']) {
       const config = nativeModelConfig(role, source, '/synthetic/workspace');
       assert.equal(config.reasoningEffort, reasoningEffort ?? null);
       assert.equal(config.provider, 'synthetic');

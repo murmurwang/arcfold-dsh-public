@@ -294,7 +294,7 @@ export class TreeService extends DomainService {
     this.repo.save('tree_jobs', { id, kind, scopeKey: nodeId, nodeIds: [nodeId], input, inputHash: digest(input), inputRevisionSet: { [recordKey('tree_nodes', nodeId)]: this.node(nodeId).revision }, status: 'queued' }); return id;
   }
   setParameter(command) {
-    return this.repo.command('setParameter', command, this.actor(['improvement']), () => {
+    return this.repo.command('setParameter', command, this.actor(), () => {
       shape(command.input, ['name', 'scopeNodeId', 'value', 'sourceRefs']); const { name, scopeNodeId, value } = command.input; this.node(scopeNodeId); this.scoped(scopeNodeId);
       oneOf(name, ['retentionDays', 'leaveTimeoutHours'], 'parameter'); integer(value, name, 1, name === 'retentionDays' ? 365 : 168);
       this.refs(command.input.sourceRefs, { required: this.context().actor.kind !== 'user' });

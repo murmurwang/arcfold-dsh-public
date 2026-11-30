@@ -25,7 +25,9 @@ export function shape(value, required, optional = []) {
 }
 export const STATUSES = ['active', 'paused', 'completed', 'abandoned'];
 export const CATEGORIES = ['not_understood', 'misread', 'restart', 'repeated', 'overdone', 'omitted', 'misreported', 'redo', 'proceeded', 'approved', 'adopted_proposal', 'confirmed_inference'];
-export const ROLES = ['main', 'attribution', 'learning', 'consolidation', 'verification', 'script_writer', 'improvement'];
+export const ROLES = ['main', 'attribution', 'learning', 'consolidation', 'verification', 'script_writer'];
+// Keep old exposure and call records readable after removing a runtime role.
+const RECORDED_ROLES = [...ROLES, 'improvement'];
 export const IMMUTABLE_KINDS = new Set(['tree_item_versions', 'tree_summaries', 'tree_change_events', 'tree_receipts', 'tree_methods', 'tree_supplements']);
 
 // Minimum persisted contracts. Role-specific output schemas live in B2 and
@@ -110,11 +112,11 @@ export function validateRecord(kind, record) {
   if (kind === 'tree_links') { integer(record.assignmentRevision, 'assignmentRevision'); if (typeof record.active !== 'boolean') fail('INVALID_RECORD', 'Link active must be boolean'); }
   if (kind === 'tree_jobs') oneOf(record.status, ['queued', 'prepared', 'submitted', 'result_received', 'validated', 'committed', 'failed', 'unknown', 'invalid_output', 'stale', 'cancelled'], 'job status');
   if (kind === 'tree_exposures') {
-    oneOf(record.role, ROLES, 'role'); integer(record.treeRevision, 'treeRevision'); integer(record.boundaryIndex, 'boundaryIndex', 0);
+    oneOf(record.role, RECORDED_ROLES, 'role'); integer(record.treeRevision, 'treeRevision'); integer(record.boundaryIndex, 'boundaryIndex', 0);
     for (const ref of record.itemVersions) { shape(ref, ['itemId', 'version']); text(ref.itemId, 'itemId', 512); integer(ref.version, 'item version'); }
     for (const ref of record.summaryVersions) { shape(ref, ['nodeId', 'version']); text(ref.nodeId, 'nodeId', 512); integer(ref.version, 'summary version'); }
   }
-  if (kind === 'tree_invocations') oneOf(record.role, ROLES, 'role');
+  if (kind === 'tree_invocations') oneOf(record.role, RECORDED_ROLES, 'role');
   if (kind === 'tree_hooks' && typeof record.enabled !== 'boolean') fail('INVALID_RECORD', 'Hook enabled must be boolean');
   if (kind === 'tree_meta') { integer(record.schemaVersion, 'schemaVersion'); integer(record.treeRevision, 'treeRevision'); integer(record.lastEventOrdinal, 'lastEventOrdinal', 0); }
   if (kind === 'tree_change_events') integer(record.ordinal, 'ordinal');

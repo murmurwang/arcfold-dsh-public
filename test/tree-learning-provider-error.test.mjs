@@ -124,7 +124,6 @@ test('startup resolves an old unknown, drains its queued turns, then runs depart
     if (role === 'learning') return !resume && input.scope.nodeIds[0] === nodeId ? providerError : empty();
     if (role === 'consolidation') return { summary: { oneLine: '积压已处理', status: '已离开', outputs: [], decisions: [], next: '', pending: [] }, broaden: [], kept: [], retrospect: { understandings: [], methods: [] }, setDown: null };
     if (role === 'verification') return minimal.verification;
-    if (role === 'improvement') return minimal.improvement;
     return '合成回复';
   }, { nativeModels: true });
   f.runtime.learning.outputProtocol = 'experience-v1';

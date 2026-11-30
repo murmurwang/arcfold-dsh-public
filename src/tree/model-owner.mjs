@@ -1,8 +1,8 @@
 import { canonicalJson, digest, fail } from './contracts.mjs';
-import { WRITER_TOOLS, TERMINAL_JOBS, CONTEXT_REJECTED, RESULT_LOST, LEARNING_INTERRUPTED, LEARNING_PROVIDER_ERROR, needsClusterEvidenceRecheck } from './jobs.mjs';
+import { WRITER_TOOLS, TERMINAL_JOBS, CONTEXT_REJECTED, RESULT_LOST, LEARNING_INTERRUPTED, LEARNING_PROVIDER_ERROR, retiredJob, needsClusterEvidenceRecheck } from './jobs.mjs';
 import { directoryContext, contextMatches } from '../learning-runner.mjs';
 import { compilePrompt } from './prompts.mjs';
-import { modelView } from './model-view.mjs';
+import { modelView, projectJobMessage } from './model-view.mjs';
 import { nativeAgentOptions, nativeModel } from './native-models.mjs';
 import { nativeResponseComplete } from './native-model-records.mjs';
 import { LlmError, lastAssistantStreamChunk } from '@deepseek-ai/dsh-llm';
@@ -16,6 +16,11 @@ function disposedWithoutAnswer(events, own) {
   const end = start && events.find(e => e.type === 'turn/end' && e.data?.turn === start.data?.turn && e.seq > own[0].seq);
   if (!end || end.data?.reason?.kind !== 'aborted' || end.data.reason.reason?.kind !== 'disposed') return null;
   return events.some(e => e.type === 'assistant/message' && e.seq > start.seq && e.seq < end.seq) ? null : end;
+}
+function matchesJobMessage(message, original) {
+  if (!original) return false;
+  const actual = canonicalJson(message);
+  return actual === canonicalJson(original) || actual === canonicalJson(projectJobMessage(original));
 }
 const requestHash = options =>digest({ messages: options.messages, tools: options.tools ?? [], toolHistory: options.toolHistory ?? null });
 export function nativePosition(session, allowRetry = false) {
@@ -67,6 +72,21 @@ export class TreeModelOwner {
     // that exact native log position, stays as unanswered history.
     return sourceJob.status === 'failed' && [RESULT_LOST, LEARNING_INTERRUPTED, LEARNING_PROVIDER_ERROR].includes(sourceJob.error?.code) && Boolean(sourceJob.nativeLogRef);
   }
+  #projectLearningHistory(job, session) {
+    for (const seq of [...session.surface.nodes]) {
+      const event = session.eventAt(seq);
+      if (event.type !== 'user/message' || event.data.source?.kind !== 'arcfold/tree-job' ||
+          !event.data.content[0]?.text?.includes('supplement')) continue;
+      const previous = this.jobs.repo.get('tree_jobs', event.data.source.jobId);
+      if (!previous?.nativeMessage || previous.nativeSessionId !== session.id ||
+          !this.previousLearningInput(previous, job) || canonicalJson(event.data) !== canonicalJson(previous.nativeMessage)) continue;
+      const message = projectJobMessage(previous.nativeMessage);
+      if (message === previous.nativeMessage) continue;
+      // Replace the visible message using the host's own history projection.
+      // The original event and model job remain available for recovery.
+      session.append('user/message', message, { surfaceOp: { op: 'replace', startSeq: seq, endSeq: seq }, sourceEventSeqs: [seq] });
+    }
+  }
   assertProjection(job, options) {
     if (options.purpose !== undefined || options.system !== undefined) fail('PURPOSE_BYPASS', 'Tree roles use owned native messages, never purpose calls');
     const config = job.modelConfig;
@@ -84,7 +104,7 @@ export class TreeModelOwner {
         if (message.source?.kind === 'arcfold/tree-job') {
           const sourceJob = this.jobs.repo.get('tree_jobs', message.source.jobId);
           if (!sourceJob || sourceJob.nativeSessionId !== job.nativeSessionId || sourceJob.id !== job.id && !this.previousLearningInput(sourceJob, job)) fail('FOREIGN_JOB_INPUT', 'This session contains input from an unrelated or unresolved job');
-          const expected = this.messageFor(sourceJob);
+          const expected = projectJobMessage(this.messageFor(sourceJob));
           if (canonicalJson(message) !== canonicalJson(expected)) fail('JOB_INPUT_CHANGED', 'Program input differs from the frozen envelope');
           if (sourceJob.id === job.id) current++;
         } else if (message.source?.kind === 'runtime-context') {
@@ -200,7 +220,7 @@ export class TreeModelOwner {
       const own = events.filter(e => e.type === 'user/message' && e.data.source?.jobId === job.id);
       const start = own.length === 1 && events.findLast(e => e.type === 'turn/start' && e.seq < own[0].seq);
       const end = start && events.find(e => e.type === 'turn/end' && e.data.turn === start.data.turn && e.seq > own[0].seq);
-      if (end?.data?.reason?.kind === 'error' && canonicalJson(own[0].data) === canonicalJson(job.nativeMessage)
+      if (end?.data?.reason?.kind === 'error' && matchesJobMessage(own[0].data, job.nativeMessage)
         && !events.some(e => e.type === 'assistant/message' && e.seq > start.seq && e.seq < end.seq))
         return this.jobs.failBeforeInvocation(id, { nativeLogRef: `${job.nativeSessionId}#${end.seq}`, eventsHash: digest(events), reason: end.data.reason.error?.message ?? 'Native request guard rejected before admission' });
     }
@@ -239,7 +259,7 @@ export class TreeModelOwner {
     const end = start && events.find(e => e.type === 'turn/end' && e.data.turn === start.data.turn && e.seq > own[0].seq);
     const error = end?.data.reason?.kind === 'error' ? end.data.reason.error : null;
     if (!error || typeof error.code !== 'string' || !error.code) return null;
-    if (canonicalJson(own[0].data) !== canonicalJson(job.nativeMessage)) return null;
+    if (!matchesJobMessage(own[0].data, job.nativeMessage)) return null;
     if (events.some(e => e.type === 'assistant/message' && e.seq > start.seq && e.seq < end.seq)) return null;
     for (const invocationId of job.invocationIds) {
       const invocation = this.jobs.repo.get('tree_invocations', invocationId), record = invocation && this.ledgerLookup(invocation.ledgerRequestId);
@@ -282,13 +302,14 @@ export class TreeModelOwner {
         }
       }
       this.handles.set(id, handle);
+      if (existing && job.role === 'learning') this.#projectLearningHistory(job, handle.agent.session);
       if (await this.host.sessions.flush(handle.agent.session) !== true) fail('SESSION_NOT_DURABLE', 'Native session is not durably owned');
       // A long learning append can be deferred before submission, inbox append,
       // invocation identity, reservation or any provider request exists.
       await this.beforeSubmit?.(this.jobs.get(id), handle.agent);
       this.jobs.submit(id);
       if (job.role === 'script_writer') deadline = this.timers.setTimeout(() => handle.agent.cancel({ kind: 'user', message: 'Writer reached its 120 second host limit' }, { keepInbox: false }), 120000);
-      handle.agent.followup(this.messageFor(this.jobs.get(id))); await handle.agent.whenIdle();
+      handle.agent.followup(projectJobMessage(this.messageFor(this.jobs.get(id)))); await handle.agent.whenIdle();
       const prefix = handle.agent.session.snapshotEvents();
       if (await this.host.sessions.flush(handle.agent.session) !== true) fail('RESULT_UNKNOWN', 'Native result flush failed');
       const durable = await this.readEvents(job.nativeSessionId, handle);
@@ -309,7 +330,9 @@ export class TreeModelOwner {
   }
   async recover() {
     const results = [];
-    for (const job of this.jobs.repo.list('tree_jobs', j => ['submitted', 'unknown', 'result_received', 'validated'].includes(j.status) && j.role)) {
+    const retired = this.jobs.repo.list('tree_jobs', j => j.role && !TERMINAL_JOBS.includes(j.status) && retiredJob(j));
+    for (const job of retired) this.jobs.transition(job.id, 'stale', { error: { code: 'ROLE_RETIRED', message: 'This background job is no longer supported' } });
+    for (const job of this.jobs.repo.list('tree_jobs', j => ['submitted', 'unknown', 'result_received', 'validated'].includes(j.status) && j.role && !retiredJob(j))) {
       let events;
       try {
         if (!needsClusterEvidenceRecheck(job)) events = await this.readEvents(job.nativeSessionId);

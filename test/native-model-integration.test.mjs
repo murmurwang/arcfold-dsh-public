@@ -30,7 +30,7 @@ test('native DeepSeek and pi-ai routes complete attribution, main and learning w
   const jobs = f.repo.list('tree_jobs').filter(j => j.role);
   assert.ok(jobs.every(j => j.status === 'committed'), JSON.stringify(jobs.map(j => [j.role, j.status, j.error])));
   for (const main of jobs.filter(j => j.role === 'main')) {
-    for (const role of ['learning', 'consolidation', 'verification', 'improvement', 'script_writer']) {
+    for (const role of ['learning', 'consolidation', 'verification', 'script_writer']) {
       const config = f.runtime.backgroundModelConfig(role, { parentJobId: main.id });
       assert.equal(config.provider, main.modelConfig.provider);
       assert.equal(config.model, main.modelConfig.model);

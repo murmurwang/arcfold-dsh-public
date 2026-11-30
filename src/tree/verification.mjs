@@ -1,19 +1,19 @@
 import { CONTRACT, canonicalJson, digest, fail, jsonClone } from './contracts.mjs';
 import { ItemService } from './items.mjs';
+import { retiredJob } from './jobs.mjs';
 import { validateOutput, resolveSourceIds, consolidationReason, RETROSPECT_REASONS } from './prompts.mjs';
 import { effectiveSignals, EpisodeSignals } from './signals.mjs';
 import { itemInput, proposalInput } from './learning.mjs';
-import { LocalReports } from './reports.mjs';
 
 const unique = values => [...new Map(values.map(v => [canonicalJson(v), v])).values()];
 const versionKey = (id, version) => digest(['item_version', id, version]);
 // Prompt versions frozen into jobs by 0.5.x, when review roles only reported.
 // A job keeps the meaning it was frozen with, so these still only report.
-export const REPORT_ONLY_PROMPTS = Object.freeze(['arcfold.tree.consolidation/4.0.0', 'arcfold.tree.verification/4.0.0', 'arcfold.tree.improvement/4.0.0']);
+export const REPORT_ONLY_PROMPTS = Object.freeze(['arcfold.tree.consolidation/4.0.0', 'arcfold.tree.verification/4.0.0']);
 
 export class VerificationService {
   constructor({ repository, experience, contextBuilder, jobs, modelConfig, clusters, writerRouter }) {
-    Object.assign(this, { repo: repository, experience, builder: contextBuilder, jobs, config: modelConfig, clusters, writers: writerRouter }); this.resolveSource = contextBuilder.resolveSource; this.reports = new LocalReports({ repository, resolveSource: this.resolveSource });
+    Object.assign(this, { repo: repository, experience, builder: contextBuilder, jobs, config: modelConfig, clusters, writers: writerRouter }); this.resolveSource = contextBuilder.resolveSource;
   }
   exposureTurn(exposure) {
     const invocation = this.repo.get('tree_invocations', exposure.invocationId) ?? this.repo.list('tree_invocations', i => i.ledgerRequestId === exposure.invocationId)[0];
@@ -48,8 +48,8 @@ export class VerificationService {
     const before = summary?.previousVersion ? this.repo.get('tree_summaries', digest(['summary', nodeId, summary.previousVersion])) : null;
     const context = this.builder.build([nodeId], 'verification'), exposedIds = new Set(exposures.flatMap(e => e.itemVersions.map(v => v.itemId)));
     const reviewNodeIds = [...new Set([nodeId, ...clusterViews.flatMap(c => c.episodes.flatMap(e => e.nodeIds))])];
-    const extraRows = clusterViews.length ? this.builder.activeItems([...new Set(exposures.flatMap(e => e.nodeIds))], 'verification').filter(r => exposedIds.has(r.item.id)) : [];
-    const rows = [...new Map([...this.builder.activeItems(context.ancestorPaths.flat(), 'verification'), ...extraRows].filter(r => ['understanding', 'method'].includes(r.item.kind)).map(r => [r.item.id, r])).values()];
+    const extraRows = clusterViews.length ? this.builder.activeItems([...new Set(exposures.flatMap(e => e.nodeIds))]).filter(r => exposedIds.has(r.item.id)) : [];
+    const rows = [...new Map([...this.builder.activeItems(context.ancestorPaths.flat()), ...extraRows].filter(r => ['understanding', 'method'].includes(r.item.kind)).map(r => [r.item.id, r])).values()];
     const sources = unique([...effects.flatMap(e => [...e.input, ...e.answer, ...e.feedback]), ...clusterViews.flatMap(c => [...c.episodes, ...c.controls].flatMap(e => e.sources))]);
     const knownItems = rows.map(itemInput), trace = knownItems.map(item => ({ ...item, usedTurns: effects.filter(e => e.itemVersions.some(v => v.itemId === item.id && v.version === item.version)).map(e => e.turnId),
       expectation: item.method?.expectation ?? null, inputMode: item.method ? item.method.short ? 'short_rule' : exposures.some(e => e.methodReadVersions?.some(v => v.itemId === item.id && v.version === item.version)) ? 'full_method_read' : 'directory_only' : 'understanding',
@@ -82,10 +82,14 @@ export class VerificationService {
     const existing = this.repo.get('tree_jobs', digest(['model_job', 'verification', key]));
     // A failed or unknown request remains this intent's owner. Never recreate
     // it with a newer prompt, model selection or item revision on restart.
-    if (existing) return existing;
+    if (existing) {
+      if (retiredJob(existing)) fail('JOB_STALE', 'The correction target is a retired supplement');
+      return existing;
+    }
     const item = this.repo.get('tree_items', intent.input.itemId), turn = this.repo.get('tree_turns', intent.input.turnId);
     if (!item || item.lifecycle !== 'active' || !item.stale || item.staleReason !== 'assignment_corrected' || item.activeVersion !== intent.input.itemVersion ||
         turn?.assignmentRevision !== intent.input.assignmentRevision || turn.nodeIds.includes(item.nodeId)) fail('JOB_STALE', 'Correction target or assignment has changed');
+    if (item.kind === 'supplement') fail('JOB_STALE', 'The correction target is a retired supplement');
     const version = this.repo.get('tree_item_versions', versionKey(item.id, item.activeVersion));
     const originalRefs = new Set(version.sourceRefs.map(canonicalJson));
     const turns = this.repo.list('tree_turns', t => (t.experienceRefs ?? t.sourceRefs).some(r => originalRefs.has(canonicalJson(r))));
@@ -100,11 +104,9 @@ export class VerificationService {
     // The old claim is the review target, not new evidence. Removed raw refs
     // stay in the historical version and never enter this frozen request.
     if (item.kind === 'method') { known.content = { ...known.content }; delete known.content.sourceRefs; }
-    const supplement = item.kind === 'supplement' ? this.repo.get('tree_supplements', digest(['supplement', item.id, item.activeVersion])) : null;
     const input = { inputVersion: CONTRACT, role: 'verification', scope: { nodeIds: [node.id], ancestorPaths: [path], treeRevision: this.repo.meta().treeRevision },
       sources, knownItems: [known], allowedIds: { nodeIds: path, subjectIds: [item.id], fileIds: [], opportunitySourceIds: [], clusters: [], nodeVersions: [], summaryVersions: [] }, changeReceipts: [],
-      sourceRecheck: { intentId: intent.id, itemId: item.id, itemVersion: item.activeVersion, removedSourceCount: version.sourceRefs.length - retained.length,
-        ...(supplement ? { universalStopgap: supplement.universalStopgap, retainedTraitSourceIds: sources.filter(s => supplement.traitEvidence.some(ref => digest(ref) === digest(s.ref))).map(s => s.id) } : {}) },
+      sourceRecheck: { intentId: intent.id, itemId: item.id, itemVersion: item.activeVersion, removedSourceCount: version.sourceRefs.length - retained.length },
       assignmentRevision: turn.assignmentRevision, exposures: [], effects: [], trace: [], reviewNodeIds: [node.id], clusters: [],
       window: { id: key, nodeId: node.id, reason: 'assignment_correction' } };
     const revisionSet = { ['tree_items:' + item.id]: item.revision, ['tree_nodes:' + node.id]: node.revision };
@@ -144,18 +146,28 @@ export class VerificationService {
     const output = validateOutput('verification', result, job.input);
     return this.repo.transaction(() => {
       this.jobs.assertCurrent(job);
-      const report = this.reports.recordReview(output, { job, requestId: digest([requestId, 'report']) });
+      const reportId = digest(['review-only-report', job.id]);
+      const evidenceRefs = unique(job.input.sources.map(source => source.ref));
+      this.repo.command('recordReviewOnlyReport', { requestId: digest([requestId, 'report']), expected: {},
+        input: { jobId: job.id, resultHash: digest(output), sourceRefs: evidenceRefs } }, { kind: 'model', role: job.role, id: job.id }, () => {
+        this.repo.save('tree_reports', { id: reportId, category: '检验报告', fingerprint: digest([job.role, job.id]),
+          producerRole: job.trigger.producerRole ?? job.role, step: '检验', problem: '系统已生成一份待核查的报告。', evidenceRefs,
+          whyUniversal: '这是模型的判断，尚未确认。', stopgapIds: [],
+          suggestedFix: '查看报告详情和原始依据；报告不会自动改变已有内容或设置。',
+          status: 'unhandled', exportAudit: [], reviewOutput: output, reviewJobId: job.id });
+        return { reportId };
+      });
       if (job.input.sourceRecheck) {
         const intentId = job.input.sourceRecheck.intentId;
-        this.repo.command('completeSourceRecheckReport', { requestId: digest([requestId, 'intent']), expected: {}, input: { intentId, jobId: job.id, reportId: report.reportId } },
+        this.repo.command('completeSourceRecheckReport', { requestId: digest([requestId, 'intent']), expected: {}, input: { intentId, jobId: job.id, reportId } },
           { kind: 'program', id: 'source-recheck' }, () => {
             const intent = this.repo.get('tree_jobs', intentId);
             if (!intent || intent.status !== 'queued') fail('JOB_STALE', 'Source recheck intent changed');
-            this.repo.save('tree_jobs', { ...intent, status: 'committed', ownedJobId: job.id, reportId: report.reportId }, intent.revision);
-            return { intentId, reportId: report.reportId };
+            this.repo.save('tree_jobs', { ...intent, status: 'committed', ownedJobId: job.id, reportId }, intent.revision);
+            return { intentId, reportId };
           });
       }
-      return { reportId: report.reportId, reportOnly: true };
+      return { reportId, reportOnly: true };
     });
   }
   applyResult(result, { job, requestId }) {

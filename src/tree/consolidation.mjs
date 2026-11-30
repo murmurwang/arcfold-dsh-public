@@ -41,7 +41,7 @@ export class ConsolidationService {
   freeze(plan) {
     const context = this.builder.build([plan.nodeId], 'consolidation'), own = this.builder.node(plan.nodeId);
     const siblings = this.repo.list('tree_nodes', n => !n.deleted && n.parentId === own.parentId && n.id !== own.id).map(n => n.id);
-    const items = this.builder.activeItems([...new Set([...context.ancestorPaths.flat(), ...siblings])], 'consolidation');
+    const items = this.builder.activeItems([...new Set([...context.ancestorPaths.flat(), ...siblings])]);
     const sources = [...new Map(plan.material.flatMap(m => m.sources).map(s => [s.id, s])).values()].map(compactConsolidationSource);
     const knownItems = items.map(({ item, version, method }) => ({ id: item.id, version: item.activeVersion, nodeId: item.nodeId, kind: item.kind, sourceKind: version.sourceKind, userProtected: item.userProtected, content: method ? { short: method.short, long: method.long } : version.content }));
     const { material: _material, learningRecords, ...summaryPlan } = plan;

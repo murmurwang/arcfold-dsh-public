@@ -68,7 +68,7 @@ export class ItemService extends DomainService {
     this.repo.save('tree_supplements', { id: supplementId(id, 1), itemId: id, version: 1, target: proposal.target, scopeNodeId: nodeId, traitEvidence: evidence, universalStopgap: proposal.universalStopgap, reportId: proposal.reportId ?? null }); return id;
   }
   commitProposal(command) {
-    return this.repo.command('commitProposal', command, this.actor(['learning', 'consolidation', 'verification', 'improvement']), () => {
+    return this.repo.command('commitProposal', command, this.actor(['learning', 'consolidation', 'verification']), () => {
       const input = command.input; shape(input, ['nodeId', 'understandings', 'methods', 'supplements'], ['revisions', 'developments']); this.node(input.nodeId); this.scoped(input.nodeId);
       const result = {};
       const partitions = [['understandings', 20, p => this.#understanding(p, input.nodeId)], ['methods', 10, p => this.#method(p, input.nodeId)], ['supplements', 10, p => this.#supplement(p, input.nodeId)]];
