@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { learningFixture, emptyLearning } from './fixtures/tree-learning/helpers.mjs';
+import { learningFixture, emptyLearning, mainItemRows } from './fixtures/tree-learning/helpers.mjs';
 import { nativeContext } from './fixtures/tree-context/native.mjs';
 import { method } from './fixtures/tree-domain/helpers.mjs';
 import { ConsolidationReflection } from '../src/tree/verification.mjs';
@@ -24,7 +24,6 @@ function run(f, job, output) {
 }
 const summary = { oneLine: '合成概况', status: '合成进展', outputs: [], decisions: [], next: '', pending: [] };
 const userSource = job => job.input.sources.find(s => s.role === 'user').id;
-const nodeContext = (f, node) => JSON.parse(f.builder.build([node], 'main').segments.find(s => s.key === `node:${node}`).text);
 
 test('completion retrospect from a runtime-shaped job is kept on the parent, where sibling work reads it', async t => {
   const f = learningFixture(t), parent = f.create('我准备申请材料'), done = f.create('我写好推荐信', parent), sibling = f.create('我写个人陈述', parent);
@@ -38,7 +37,7 @@ test('completion retrospect from a runtime-shaped job is kept on the parent, whe
   assert.equal(result.status, 'committed'); assert.deepEqual(result.rejectedItems, []);
   const [id] = result.resultRef.retrospect.understandings.itemIds, item = f.repo.get('tree_items', id);
   assert.equal(item.nodeId, parent); assert.equal(item.producerRole, 'consolidation');
-  assert.ok(nodeContext(f, parent).understandings.some(u => u.id === id));
+  assert.ok(mainItemRows(f, parent).some(row => row.id === id && row.text.includes('先列事实再写评价')));
   assert.ok(f.builder.build([sibling], 'main').segments.some(s => s.key === `node:${parent}` && s.text.includes('先列事实再写评价')));
 });
 
@@ -96,7 +95,7 @@ test('leaving or completing a goal judges only its own items and saves the reaso
     assert.deepEqual(f.repo.get('tree_summaries', result.resultRef.summaryId).kept, kept);
     assert.equal(f.repo.get('tree_items', local).nodeId, node);
     assert.deepEqual(result.resultRef.moved, [lifted]);
-    assert.ok(nodeContext(f, parent).understandings.some(item => item.id === lifted && item.content === lesson));
+    assert.ok(mainItemRows(f, parent).some(row => row.id === lifted && row.text.includes(lesson)));
     assert.ok(f.builder.build([sibling], 'main').segments.find(segment => segment.nodeId === parent).text.includes(lesson));
   });
 });
