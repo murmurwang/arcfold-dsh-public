@@ -5,6 +5,8 @@ import { canonicalJson, digest } from '../src/tree/contracts.mjs';
 import { validateOutput } from '../src/tree/prompts.mjs';
 import { envelope, minimal } from './fixtures/tree-model/contracts.mjs';
 import { nativeFixture } from './fixtures/tree-model/native.mjs';
+import { integratedFixture } from './fixtures/tree-integration/native.mjs';
+import { ItemService } from '../src/tree/items.mjs';
 
 // Synthetic native source projection, shaped like experience.mjs project().
 const ref = (seq, messageId) => ({ sessionId: 'synthetic-main', seq, ...(messageId ? { messageId } : {}), sha256: digest(['synthetic', seq]) });
@@ -67,6 +69,72 @@ test('output is still checked against the complete frozen input', () => {
   assert.equal(validateOutput('consolidation', output, input).summary.decisions[0].sourceIds[0], 's1');
   output.summary.decisions[0].sourceIds = ['not-in-input'];
   assert.throws(() => validateOutput('consolidation', output, input), { code: 'OUTPUT_REFERENCE' });
+});
+
+test('archived method reads and current item reads preserve exact versions in the model view', () => {
+  const { verification } = inputs(), exposure = verification.exposures[0];
+  const old = { itemId: 'old-method', version: 2 }, next = { itemId: 'new-fact', version: 1 };
+  exposure.methodReadVersions = [old];
+  assert.deepEqual(modelView(verification).exposures[0].itemReadVersions, [old]);
+  exposure.itemReadVersions = [old, next];
+  const view = modelView(verification).exposures[0];
+  assert.deepEqual(view.itemReadVersions, [old, next]);
+  assert.equal(Object.hasOwn(view, 'methodReadVersions'), false);
+  assert.deepEqual(exposure.itemReadVersions, [old, next]);
+});
+
+test('native item reader returns full text for three kinds and rejects wrong versions and outside paths', async t => {
+  let create = null, queue = [];
+  const f = await integratedFixture(t, ({ role, input }) => {
+    if (role === 'attribution') return { actions: [create ? { action: 'create', name: create } : { action: 'continue', nodeId: input.scope.nodeIds[0] }], statusChanges: [] };
+    if (role !== 'main') return minimal[role];
+    const tool = queue.shift();
+    return tool ? { tool: { ...tool, name: 'arcfold_read_item' } } : '合成的工具调用跑完。';
+  });
+  f.runtime.attribution.timers = { setTimeout: fn => setTimeout(fn, 30000), clearTimeout };
+  const agent = await f.main('full-item-reader');
+  const seed = await f.turn(agent, '合成来源');
+  create = '合成旁支'; const sibling = (await f.turn(agent, '创建合成旁支')).nodeIds[0];
+  create = '合成当前目标'; const goal = (await f.turn(agent, '创建合成当前目标')).nodeIds[0];
+  create = null;
+  const root = f.repo.rootId(), sourceRefs = seed.userSourceRefs;
+  const items = new ItemService({ repository: f.repo, resolveSource: f.runtime.resolveSource, context: () => ({ actor: { kind: 'program', id: 'fixture' } }) });
+  const claim = content => ({ content, source: 'user_expressed', sourceRefs });
+  const commit = (requestId, nodeId, changes, expected = {}) => items.commitProposal({ requestId, expected, input: { nodeId, ...changes } }).result;
+  const factText = '🧭'.repeat(650) + '合成事实尾部';
+  const [factId] = commit('fact', root, { facts: [claim(factText)] }).facts.itemIds;
+  const [outsideId] = commit('outside', sibling, { facts: [claim('合成旁支私有正文')] }).facts.itemIds;
+  const [understandingId] = commit('understanding', goal, { understandings: [claim('合成旧版')] }).understandings.itemIds;
+  commit('development', goal, { developments: [{ targetId: understandingId, targetVersion: 1, ...claim('合成新版理解'), basis: '合成推导' }] },
+    { ['tree_items:' + understandingId]: 1 });
+  const long = { name: '合成读取方法', description: '合成目录', whenToUse: '核对时', steps: '核对合成步骤。'.repeat(95), pitfalls: '合成坑点', verify: '核对到末尾' };
+  const extra = { kind: 'steps', text: '逐项核对' };
+  const [methodId] = commit('method', root, { methods: [{ kind: 'technique', short: null, long, servesItemId: factId,
+    extra, hooks: [], scriptRequests: [], sourceRefs }] }).methods.itemIds;
+  queue = [['read-fact', factId], ['read-understanding', understandingId, 2], ['read-method', methodId, 1],
+    ['wrong-version', understandingId, 1], ['outside-path', outsideId]].map(([id, itemId, expectedVersion]) => ({
+    id, args: { itemId, ...(expectedVersion === undefined ? {} : { expectedVersion }) },
+  }));
+  const turn = await f.turn(agent, '按编号核对这几条合成材料');
+  assert.equal(turn.status, 'settled');
+  const results = new Map(agent.session.snapshotEvents().filter(e => e.type === 'tool/result').map(e => [e.data.message.toolCallId, e.data.message]));
+  const read = id => {
+    const result = results.get(id), payload = JSON.parse(result.content[0].text);
+    assert.equal(result.isError, false);
+    assert.equal(payload.ok, true);
+    return payload.value;
+  };
+  assert.deepEqual(read('read-fact'), { itemId: factId, version: 1, kind: 'fact', scopeNodeId: root, sourceKind: 'user_expressed', content: factText });
+  assert.deepEqual(read('read-understanding'), { itemId: understandingId, version: 2, kind: 'understanding', scopeNodeId: goal, sourceKind: 'user_expressed', content: '合成新版理解' });
+  assert.deepEqual(read('read-method'), { itemId: methodId, version: 1, kind: 'method', scopeNodeId: root, sourceKind: 'assistant_inferred',
+    content: { short: null, long, servesItemId: factId, extra }, scripts: [] });
+  for (const id of ['wrong-version', 'outside-path']) {
+    assert.equal(results.get(id).isError, true);
+    assert.doesNotMatch(canonicalJson(results.get(id)), /合成旧版|合成旁支私有正文/);
+  }
+  const exposures = f.repo.list('tree_exposures', e => e.itemReadVersions?.length);
+  assert.deepEqual(exposures.flatMap(e => e.itemReadVersions), [{ itemId: factId, version: 1 }, { itemId: understandingId, version: 2 }, { itemId: methodId, version: 1 }]);
+  assert.ok(exposures.every(e => e.backgroundNodeIds.includes(root) && e.backgroundNodeIds.includes(goal) && !e.backgroundNodeIds.includes(sibling)));
 });
 
 test('native auxiliary requests carry the model view; a message bound earlier is never re-rendered', async t => {

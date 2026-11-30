@@ -117,6 +117,10 @@ export function validateMethodLink(record) {
   oneOf(record.extra.kind, ['steps', 'format', 'tool', 'timing'], 'extra.kind');
   text(record.extra.text, 'extra.text', 200);
 }
+export function recordedItemReads(exposure) {
+  return [...new Map([...(exposure.methodReadVersions ?? []), ...(exposure.itemReadVersions ?? [])]
+    .map(ref => [canonicalJson(ref), ref])).values()];
+}
 function validateAssessmentSignal(record) {
   shape(record, ['id', 'format', 'category', 'assessment', 'polarity', 'sourceRefs', 'nodeId', 'turnId'], ['revision', 'createdAt', 'updatedAt']);
   oneOf(record.format, [ASSESSMENT_SIGNAL_FORMAT], 'signal format');
@@ -179,7 +183,14 @@ export function validateRecord(kind, record) {
         if (!/^[a-f0-9]{64}$/.test(component.textHash)) fail('INVALID_RECORD', 'A background component requires a SHA-256 fingerprint');
       }
     }
-    for (const ref of record.itemVersions) { shape(ref, ['itemId', 'version']); text(ref.itemId, 'itemId', 512); integer(ref.version, 'item version'); }
+    for (const field of ['itemVersions', 'itemReadVersions', 'methodInstructions']) {
+      if (record[field] === undefined) continue;
+      for (const ref of array(record[field], field, 100000)) {
+        shape(ref, field === 'methodInstructions' ? ['itemId', 'version', 'kind'] : ['itemId', 'version']);
+        text(ref.itemId, 'itemId', 512); integer(ref.version, 'item version');
+        if (field === 'methodInstructions') oneOf(ref.kind, ['short', 'long'], 'method instruction kind');
+      }
+    }
     for (const ref of record.summaryVersions) { shape(ref, ['nodeId', 'version']); text(ref.nodeId, 'nodeId', 512); integer(ref.version, 'summary version'); }
   }
   if (kind === 'tree_invocations') oneOf(record.role, RECORDED_ROLES, 'role');

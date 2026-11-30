@@ -106,7 +106,9 @@ const byName = ({ role, input }) => {
 };
 
 test('moving a goal keeps unfrozen learning queued and lets a frozen unsent one be frozen again', async t => {
-  const f = await integratedFixture(t, byName);
+  // This checks both queued jobs after a move. Allow the loopback provider
+  // time to answer while the hosted runner executes the other test files.
+  const f = await integratedFixture(t, byName, { requestTimeoutMs: 12000 });
   f.runtime.scanOne = async () => false;
   const agent = await f.main('moved-learning');
   const upper = await f.turn(agent, '上级。'), one = await f.turn(agent, '目标轮一。'), two = await f.turn(agent, '目标轮二。');
@@ -128,5 +130,6 @@ test('moving a goal keeps unfrozen learning queued and lets a frozen unsent one 
   assert.equal(again.trigger.refreezesMove, true);
   assert.deepEqual(again.input.scope.ancestorPaths[0], [root, target, node]);
   const [later] = learningOf(f.repo, two);
-  assert.equal(later.status, 'committed'); assert.deepEqual(later.input.scope.ancestorPaths[0], [root, target, node]);
+  assert.equal(later.status, 'committed', JSON.stringify(later.error));
+  assert.deepEqual(later.input.scope.ancestorPaths[0], [root, target, node]);
 });

@@ -5,8 +5,11 @@ import { TREE_CONTEXT_SOURCE, assertOwnedCompaction } from './host-context.mjs';
 const actor = { kind: 'program', id: 'tree-context' };
 const versionId = (id, version) => digest(['item_version', id, version]);
 const retired = 'arcfold/tree-context-retired';
-const layerFormat = 'lines-v1';
+// Earlier layers can still carry uncapped items or summary decisions. Refresh
+// them once on resume, using the same full/delta projection.
+const layerFormat = 'lines-v2';
 const layerInstruction = '同一编号以最后一行为准；标为撤回的不再适用。';
+const itemBodyLimit = 600;
 const statusNames = { active: '进行中', paused: '已暂停', completed: '已完成', abandoned: '已放弃' };
 const statusOrigins = { user: '用户设定', model: '助手判断', cascade: '随上级变化' };
 const sourceNames = { user_expressed: '用户表达', assistant_inferred: '助手推断', unknown: '来源未明' };
@@ -16,6 +19,29 @@ const labelled = (label, value) => value ? label + ' ' + value : '';
 const changesHeading = id => id + ' 目标背景更新';
 export const backgroundTextBytes = texts => texts.reduce((size, text) => size + Buffer.byteLength(text), 0);
 
+function selectItem({ item, version, method, previous }, own) {
+  const type = { fact: '事实', understanding: '理解', method: '方法' }[item.kind];
+  const ownLong = Boolean(own && method?.long);
+  let parts;
+  if (method) {
+    const { long, short, servesItemId } = method;
+    parts = [long?.name, labelled('服务条目', servesItemId), long?.description];
+    if (ownLong) parts.push(labelled('何时用', long.whenToUse), labelled('步骤', long.steps),
+      labelled('注意事项', long.pitfalls), labelled('验证', long.verify));
+    if (!long || ownLong) parts.push(labelled('何时用', short?.situation), labelled('怎样做', short?.action),
+      labelled('依据', short?.basis), labelled('何时不用', short?.notApplicable));
+  } else {
+    parts = [version.content, sourceNames[version.sourceKind], validationNames[item.validation],
+      labelled('前一版', previous?.content), labelled('发展依据', previous?.basis)];
+  }
+  const body = singleLine(parts.filter(Boolean).join('；')), chars = [...body], truncated = chars.length > itemBodyLimit;
+  const origin = truncated && !method ? [sourceNames[version.sourceKind], validationNames[item.validation]].join('；') + '；' : '';
+  const text = truncated ? origin + chars.slice(0, itemBodyLimit - [...origin].length).join('') + `…（已截断，使用 arcfold_read_item 读取条目 ${item.id} 全文）` : body;
+  const methodDetail = !truncated && (ownLong ? 'long' : method?.short && !method.long ? 'short' : null);
+  return { id: item.id, type, text, itemVersion: item.activeVersion,
+    ...(ownLong ? { ownOnly: true } : {}), ...(methodDetail ? { methodDetail } : {}) };
+}
+
 // Render the selected snapshot. The row id, item version and evidence anchors
 // stay stable when the same facts are sent across several native requests.
 export function renderLayer(value) {
@@ -24,25 +50,13 @@ export function renderLayer(value) {
     rows.push({ id: rowId, text: rowId + ' ' + type + ' · ' + singleLine(parts.filter(Boolean).join('；')), ...evidence });
   };
   add(id, '目标', [name, statusNames[status], statusOrigins[statusOrigin]]);
-  for (const item of value.understandings) {
-    const previous = item.previous;
-    add(item.id, '理解', [item.content, sourceNames[item.source], validationNames[item.validation],
-      labelled('前一版', previous?.content), labelled('发展依据', previous?.basis)], { itemVersion: item.version });
-  }
-  const methods = new Map(value.rules.map(rule => [rule.id, { version: rule.version, short: rule.text }]));
-  for (const method of value.methods) methods.set(method.id, { ...methods.get(method.id), version: method.version, name: method.name, description: method.description });
-  for (const [itemId, method] of [...methods].sort(([a], [b]) => a.localeCompare(b))) {
-    const s = method.short;
-    add(itemId, '方法', [method.name, method.description, labelled('何时用', s?.situation), labelled('怎样做', s?.action),
-      labelled('依据', s?.basis), labelled('何时不用', s?.notApplicable)], { itemVersion: method.version });
-  }
+  for (const { id, type, text, ...evidence } of value.items) add(id, type, [text], evidence);
   if (value.experience) {
     const { version, oneLine, body } = value.experience, summaryVersion = { nodeId: id, version };
     if (oneLine) add(id + '/概况', '经历概况', [oneLine], { summaryVersion });
     if (body) {
-      const decisions = body.decisions?.map(d => [d.what, d.by === 'user' ? '用户' : '助手', d.when].filter(Boolean).join(' / '));
       for (const [label, content] of [['做到哪', body.status], ['已有产出', body.outputs?.join('；')],
-        ['已有决定', decisions?.join('；')], ['下一步', body.next], ['待定', body.pending?.join('；')]]) {
+        ['下一步', body.next], ['待定', body.pending?.join('；')]]) {
         if (content) add(id + '/' + label, label, [content], { summaryVersion, ownOnly: true });
       }
     }
@@ -165,20 +179,28 @@ export function visibleTreeItems(snapshot, messages) {
 
 export class ContextBuilder extends DomainService {
   constructor(options) { super(options); this.sources = options.sources; this.mounted = new Map(); }
-  activeItems(nodeIds) {
-    return this.repo.listByNodeIds('tree_items', nodeIds, i => ['understanding', 'method'].includes(i.kind) && i.lifecycle === 'active' && !i.stale && i.activeVersion).flatMap(item => {
-      const version = this.repo.get('tree_item_versions', versionId(item.id, item.activeVersion));
-      if (!version || version.sourceRefs.some(ref => !this.resolveSource(ref))) return [];
-      if (item.kind === 'method') {
-        const method = this.repo.get('tree_methods', digest(['method', item.id, item.activeVersion]));
-        if (!method || method.pendingScriptRequests.length) return [];
-        return [{ item, version, method }];
-      }
-      // A developed understanding shows the one version it grew from, so the
-      // reader can tell what was judged before and what this step added.
-      const before = version.reason === 'developed' ? this.repo.get('tree_item_versions', versionId(item.id, version.supersedes)) : null;
-      return [{ item, version, ...(before ? { previous: { content: before.content, basis: version.basis } } : {}) }];
-    }).sort((a, b) => nodeIds.indexOf(a.item.nodeId) - nodeIds.indexOf(b.item.nodeId) || a.item.id.localeCompare(b.item.id));
+  activeItems(nodeIds, { includeFacts = false } = {}) {
+    const kinds = includeFacts ? ['fact', 'understanding', 'method'] : ['understanding', 'method'];
+    return this.repo.listByNodeIds('tree_items', nodeIds, item => kinds.includes(item.kind))
+      .map(item => this.#activeRow(item)).filter(Boolean)
+      .sort((a, b) => nodeIds.indexOf(a.item.nodeId) - nodeIds.indexOf(b.item.nodeId) || a.item.id.localeCompare(b.item.id));
+  }
+  readableItem(nodeIds, itemId) {
+    const item = this.repo.get('tree_items', itemId);
+    return item && nodeIds.includes(item.nodeId) && ['fact', 'understanding', 'method'].includes(item.kind) ? this.#activeRow(item) : null;
+  }
+  #activeRow(item) {
+    if (item.lifecycle !== 'active' || item.stale || !item.activeVersion) return null;
+    const version = this.repo.get('tree_item_versions', versionId(item.id, item.activeVersion));
+    if (!version || version.sourceRefs.some(ref => !this.resolveSource(ref))) return null;
+    if (item.kind === 'method') {
+      const method = this.repo.get('tree_methods', digest(['method', item.id, item.activeVersion]));
+      return method && !method.pendingScriptRequests.length ? { item, version, method } : null;
+    }
+    // A developed understanding shows the one version it grew from, so the
+    // reader can tell what was judged before and what this step added.
+    const before = version.reason === 'developed' ? this.repo.get('tree_item_versions', versionId(item.id, version.supersedes)) : null;
+    return { item, version, ...(before ? { previous: { content: before.content, basis: version.basis } } : {}) };
   }
   // What a list of goals shows about one goal. A summary written before main
   // renamed the goal is hidden until it is refreshed; a "may have been put
@@ -275,31 +297,38 @@ export class ContextBuilder extends DomainService {
       text: canonicalJson(value), sourceRefs: refs, itemVersions: [], summaryVersions: [], turnAssignments: assignments }];
   }
   build(nodeIds, role = 'main') {
-    const paths = nodeIds.map(id => this.repo.ancestors(id)), ordered = [...new Map(paths.flat().map(n => [n.id, n])).values()];
-    const items = this.activeItems(ordered.map(n => n.id)), itemVersions = items.map(({ item }) => ({ itemId: item.id, version: item.activeVersion }));
-    const summaries = ordered.map(n => this.summary(n)).filter(Boolean), summaryVersions = summaries.map(s => ({ nodeId: s.nodeId, version: s.version }));
-    const segments = ordered.map(node => {
+    const main = role === 'main', paths = nodeIds.map(id => this.repo.ancestors(id)), layers = new Map();
+    for (const path of paths) for (const [depth, node] of path.entries()) layers.set(node.id, { node, depth });
+    const ordered = [...layers.values()], goalOrder = new Map(nodeIds.map((id, i) => [id, i]));
+    if (main) ordered.sort((a, b) => (goalOrder.get(a.node.id) ?? nodeIds.length) - (goalOrder.get(b.node.id) ?? nodeIds.length) || b.depth - a.depth);
+    const items = this.activeItems(ordered.map(({ node }) => node.id), { includeFacts: main });
+    const summaries = ordered.map(({ node }) => this.summary(node)).filter(Boolean), summaryVersions = summaries.map(s => ({ nodeId: s.nodeId, version: s.version }));
+    const segments = ordered.map(({ node }) => {
       const rows = items.filter(i => i.item.nodeId === node.id), summary = summaries.find(s => s.nodeId === node.id), own = nodeIds.includes(node.id);
+      if (main) rows.sort((a, b) => b.version.createdAt.localeCompare(a.version.createdAt) || a.item.id.localeCompare(b.item.id));
       const value = { target: { id: node.id, name: node.name, status: node.status, statusOrigin: node.statusOrigin },
-        understandings: rows.filter(r => r.item.kind === 'understanding').map(({ item, version, previous }) => ({ id: item.id, version: item.activeVersion, source: version.sourceKind, validation: item.validation, content: version.content, ...(previous ? { previous } : {}) })),
-        rules: rows.filter(r => r.method?.short).map(({ item, method }) => ({ id: item.id, version: item.activeVersion, text: method.short })),
-        methods: rows.filter(r => r.method?.long).map(({ item, method }) => ({ id: item.id, version: item.activeVersion, name: method.long.name, description: method.long.description })),
+        ...(main ? { items: rows.map(row => selectItem(row, own)) } : {
+          understandings: rows.filter(r => r.item.kind === 'understanding').map(({ item, version, previous }) => ({ id: item.id, version: item.activeVersion, source: version.sourceKind, validation: item.validation, content: version.content, ...(previous ? { previous } : {}) })),
+          rules: rows.filter(r => r.method?.short).map(({ item, method }) => ({ id: item.id, version: item.activeVersion, text: method.short })),
+          methods: rows.filter(r => r.method?.long).map(({ item, method }) => ({ id: item.id, version: item.activeVersion, name: method.long.name, description: method.long.description })),
+        }),
         experience: summary ? { version: summary.version, oneLine: summary.oneLine, ...(own ? { body: summary.body } : {}) } : null,
         children: own ? this.repo.list('tree_nodes', n => !n.deleted && n.parentId === node.id).map(n => ({ id: n.id, name: n.name, status: n.status, ...this.glance(n) })).sort((a, b) => a.id.localeCompare(b.id)) : [],
         probes: own ? this.repo.list('tree_items', i => i.nodeId === node.id && i.lifecycle === 'active' && i.probe)
-          .filter(i => role !== 'main' || !i.probe.evidenceRefs?.some(ref => !this.resolveSource(ref)))
+          .filter(i => !main || !i.probe.evidenceRefs?.some(ref => !this.resolveSource(ref)))
           .map(i => ({ itemId: i.id, version: i.activeVersion, what: i.probe.what })) : [] };
-      const layerRows = role === 'main' ? renderLayer(value).map(row => {
+      const layerRows = main ? renderLayer(value).map(row => {
         const child = row.childId && this.repo.get('tree_nodes', row.childId);
         const childSummary = child && !child.summaryNameStale && this.summary(child);
         return childSummary?.oneLine ? { ...row, summaryVersion: { nodeId: child.id, version: childSummary.version } } : row;
       }) : null;
       const text = layerRows ? layerText(layerRows) : canonicalJson({ ...value, instruction: '同一节点以最后一份背景为准；旧版中没有继续列出的内容已撤销。' });
-      return { key: `node:${node.id}`, nodeId: node.id, version: digest(value), text,
+      return { key: `node:${node.id}`, nodeId: node.id, version: digest(layerRows ?? value), text,
         ...(layerRows ? { layerRows, own } : {}),
         sourceRefs: [...rows.flatMap(r => r.version.sourceRefs), ...(summary?.sourceRefs ?? [])],
         itemVersions: rows.map(r => ({ itemId: r.item.id, version: r.item.activeVersion })), summaryVersions: summary ? [{ nodeId: node.id, version: summary.version }] : [] };
     });
+    const itemVersions = segments.flatMap(s => s.itemVersions);
     // Names/parent/status/oneLine are the explicitly permitted global discovery
     // view; the parent lets main see where each goal sits in the tree.
     // No sibling understanding, method, source text or summary body enters it.
@@ -310,7 +339,7 @@ export class ContextBuilder extends DomainService {
       summaryVersions: this.repo.list('tree_nodes', n => !n.deleted && n.status === 'active').flatMap(n => { const summary = this.summary(n); return summary ? [{ nodeId: n.id, version: summary.version }] : []; }) });
     return { role, nodeIds: [...nodeIds], ancestorPaths: paths.map(p => p.map(n => n.id)), segments, itemVersions, summaryVersions,
       treeRevision: this.repo.meta().treeRevision, renderedHash: digest(segments),
-      bytes: role === 'main' ? backgroundTextBytes(segments.map(s => s.text)) : Buffer.byteLength(segments.map(s => s.text).join('\n')) };
+      bytes: main ? backgroundTextBytes(segments.map(s => s.text)) : Buffer.byteLength(segments.map(s => s.text).join('\n')) };
   }
   scope(sessionId) { return this.repo.meta().contextSessions?.[sessionId] ?? null; }
   async activate(sessionId, turnId, { cancelPrevious, expectedEpoch } = {}) {
@@ -360,7 +389,10 @@ export class ContextBuilder extends DomainService {
     const id = digest(['exposure', invocationId]), existing = this.repo.get('tree_exposures', id);
     if (existing) { if (existing.contextKey !== snapshot.key || existing.revoked) fail('EXPOSURE_CHANGED', 'An invocation cannot change exposure'); return existing; }
     this.repo.command('recordTreeExposure', { requestId: id, expected: {}, input: { invocationId, contextKey: snapshot.key } }, actor, () => {
+      const methodInstructions = snapshot.segments.flatMap(s => (s.layerRows ?? []).filter(row => row.methodDetail)
+        .map(row => ({ itemId: row.id, version: row.itemVersion, kind: row.methodDetail })));
       this.repo.save('tree_exposures', { id, invocationId, role: snapshot.role, nodeIds: snapshot.nodeIds, itemVersions: snapshot.itemVersions, visibleItemVersions: visibleVersions, summaryVersions: snapshot.summaryVersions,
+        ...(snapshot.role === 'main' ? { methodInstructions } : {}),
         backgroundNodeIds: [...new Set(snapshot.ancestorPaths.flat())],
         components, renderedHash: messages ? digest(messages) : snapshot.renderedHash, contextKey: snapshot.key, treeRevision: snapshot.treeRevision, modelSessionId: sessionId, boundaryIndex, scopeEpoch: snapshot.scopeEpoch,
         bytes: messages ? backgroundTextBytes(messages.map(m => m.content[0].text)) : snapshot.bytes }); return { exposureId: id };

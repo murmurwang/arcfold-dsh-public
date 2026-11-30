@@ -17,8 +17,9 @@ import { TreeService } from '../src/tree/tree.mjs';
 
 const understandingRow = (id, content, version = 1) => ({ id, content, version, source: 'user_expressed', validation: 'unverified' });
 function selectedLayer(nodeId, understandings, experience = null, own = true) {
-  const layerRows = renderLayer({ target: { id: nodeId, name: nodeId, status: 'active' }, understandings,
-    rules: [], methods: [], experience, children: [], probes: [] });
+  const layerRows = renderLayer({ target: { id: nodeId, name: nodeId, status: 'active' },
+    items: understandings.map(row => ({ id: row.id, type: '理解', itemVersion: row.version, text: row.content + '；用户表达；未核验' })),
+    experience, children: [], probes: [] });
   return { key: 'node:' + nodeId, nodeId, own, layerRows, version: digest(layerRows),
     text: [...layerRows.map(r => r.text), '同一编号以最后一行为准；标为撤回的不再适用。'].join('\n') };
 }
@@ -116,6 +117,68 @@ test('ancestor rules and directories deduplicate; sibling private content stays 
   f.asModel('learning', [b]); f.propose(b, { understandings: [{ content: 'SIBLING_PRIVATE_FACT', source: 'assistant_inferred', sourceRefs: [f.ref] }] });
   const built = f.builder.build([a]); const text = built.segments.map(s => s.text).join('\n'); assert.ok(text.includes('共同理解')); assert.ok(text.includes('目录描述')); assert.equal(text.includes('LONG_PRIVATE_STEPS'), false); assert.equal(text.includes('SIBLING_PRIVATE_FACT'), false);
   assert.equal(f.builder.build([a, b]).segments.filter(s => s.nodeId === f.repo.rootId()).length, 1);
+});
+test('main selects current goals first, sorts by current version and caps each item body', t => {
+  const f = setup(t), root = f.repo.rootId(), group = f.create('合成分组');
+  const a = f.create('合成甲', group), branch = f.create('合成子组', group), b = f.create('合成乙', branch);
+  const claim = content => ({ content, source: 'user_expressed', sourceRefs: [f.ref] });
+  const at = second => { f.repo.now = () => `2026-01-01T00:00:${String(second).padStart(2, '0')}.000Z`; };
+  f.asModel('learning', [a]); at(1);
+  const [changed, folded] = f.propose(a, { understandings: [claim('合成旧版'), claim('合成已归纳')] }).understandings.itemIds;
+  at(2);
+  const [fact] = f.items.commitProposal(f.cmd({ nodeId: a, facts: [claim('🧭'.repeat(641) + '合成全文尾部')] })).result.facts.itemIds;
+  at(3);
+  f.items.commitProposal(f.cmd({ nodeId: a, developments: [{ targetId: changed, targetVersion: 1, ...claim('合成新版'), basis: '合成发展依据' }] }, f.expected('tree_items', changed)));
+  at(4);
+  f.asModel('consolidation', [a]); f.items.subsume(f.cmd({ itemId: folded, version: 1, subsumedBy: changed, sourceRefs: [f.ref] },
+    { ...f.expected('tree_items', folded), ...f.expected('tree_items', changed) }));
+  // Updating item metadata must not move an older version to the top.
+  f.repo.transaction(() => { const item = f.repo.get('tree_items', fact); f.repo.save('tree_items', { ...item, validation: 'supported' }, item.revision); });
+  const snapshot = f.builder.build([a, b]);
+  assert.deepEqual(snapshot.segments.filter(s => s.nodeId).map(s => s.nodeId), [a, b, branch, group, root]);
+  assert.deepEqual(snapshot.ancestorPaths, [[root, group, a], [root, group, branch, b]]);
+  const main = snapshot.segments.find(s => s.nodeId === a), visible = main.layerRows.filter(row => row.itemVersion !== undefined);
+  assert.deepEqual(visible.map(r => [r.id, r.itemVersion]), [[changed, 2], [fact, 1]]);
+  assert.match(visible[0].text, /合成新版.*前一版 合成旧版.*发展依据 合成发展依据/);
+  const prefix = fact + ' 事实 · ', hint = `…（已截断，使用 arcfold_read_item 读取条目 ${fact} 全文）`;
+  assert.ok(visible[1].text.startsWith(prefix + '用户表达；已有支持；'));
+  assert.ok(visible[1].text.endsWith(hint));
+  assert.equal([...visible[1].text.slice(prefix.length, -hint.length)].length, 600);
+  assert.doesNotMatch(visible[1].text, /[\uD800-\uDFFF]/u);
+  assert.doesNotMatch(main.text, /合成全文尾部|合成已归纳/);
+  assert.equal(f.builder.readableItem([a], folded), null);
+  assert.equal(f.builder.build([a], 'learning').itemVersions.some(v => v.itemId === fact), false);
+});
+
+test('current long instructions become an ancestor directory, and main omits summary decisions', t => {
+  const f = setup(t), goal = f.create('合成事项'), child = f.create('合成子事项', goal);
+  f.asModel('learning', [goal]);
+  const [target] = f.propose(goal, { understandings: [{ content: '合成依据', source: 'user_expressed', sourceRefs: [f.ref] }] }).understandings.itemIds;
+  const long = { name: '合成核对法', description: '按步骤核对', whenToUse: '核对时', steps: '打开原件\n读结论', pitfalls: '避免越界', verify: '核对摘录' };
+  const [methodId] = f.items.commitProposal(f.cmd({ nodeId: goal, methods: [{ ...method([f.ref]), long, servesItemId: target,
+    extra: { kind: 'steps', text: '核对原件' } }] })).result.methods.itemIds;
+  const id = digest(['summary', goal, 1]), node = f.repo.get('tree_nodes', goal);
+  f.repo.transaction(() => {
+    f.repo.save('tree_summaries', { id, nodeId: goal, version: 1, oneLine: '合成概要', throughTurnIds: [],
+      body: { status: '合成进度', outputs: ['合成产出'], decisions: [{ what: '合成决定', by: 'user' }], next: '合成下一步', pending: ['合成待定'] },
+      sourceRefs: [f.ref], previousVersion: null });
+    f.repo.save('tree_nodes', { ...node, currentSummaryId: id }, node.revision);
+  });
+  const own = f.builder.build([goal]), ownLayer = own.segments.find(s => s.nodeId === goal), ownRow = ownLayer.layerRows.find(r => r.id === methodId);
+  assert.equal(ownRow.methodDetail, 'long');
+  for (const part of [long.name, long.description, target, '核对时', '打开原件 ↵ 读结论', '避免越界', '核对摘录']) assert.ok(ownRow.text.includes(part));
+  for (const part of ['合成概要', '合成进度', '合成产出', '合成下一步', '合成待定']) assert.ok(ownLayer.text.includes(part));
+  assert.doesNotMatch(ownLayer.text, /合成决定/);
+  assert.match(f.builder.build([goal], 'learning').segments.find(s => s.nodeId === goal).text, /合成决定/);
+  const scoped = f.builder.build([child]), ancestor = scoped.segments.find(s => s.nodeId === goal);
+  assert.equal(ancestor.layerRows.find(r => r.id === methodId).text, `${methodId} 方法 · ${long.name}；服务条目 ${target}；${long.description}`);
+  assert.match(ancestor.text, /合成概要/);
+  assert.doesNotMatch(ancestor.text, /合成进度|合成决定/);
+  const reusable = s => f.builder.reusableComponent(s), before = planTreeContext(own, [], reusable).additions;
+  const projected = planTreeContext(scoped, before, reusable);
+  assert.ok(projected.retire.some(m => m.source.componentKey === ownLayer.key));
+  assert.doesNotMatch(textOf(retained(projected)), /打开原件|核对摘录/);
+  assert.deepEqual(visibleTreeItems(scoped, retained(projected)), scoped.itemVersions);
 });
 test('correcting assignment invalidates a method based only on a settled tool result and keeps that original reference', async t => {
   const f = setup(t), a = f.create('A'), b = f.create('B'), input = f.begin(), turn = await f.attributed(input); f.finish(input); f.settle(turn.id);
@@ -320,7 +383,9 @@ test('the turn table stays in place while the goals stay the same, and is retire
   assert.equal(tables({ messages: firstOfTwo }).length, 2); assert.match(tables({ messages: firstOfTwo }).at(-1).instruction, /^以最后一份编号表为准/);
   assert.doesNotMatch(tables({ messages: firstOfTwo }).at(-1).instruction, /arcfold_revise_goal/, 'main is not told to revise goals');
   assert.equal(f.repo.get('tree_nodes', goal).name, '目标甲');
-  phase = 'three'; await f.turn(agent, '换个事：目标乙。');
+  phase = 'three'; const third = await f.turn(agent, '换个事：目标乙。');
   assert.ok(replaced().length >= 1, 'a different goal set retires the earlier table');
-  assert.equal(tables({ messages: mains.at(-1).body.messages }).length, 1);
+  const current = tables({ messages: mains.at(-1).body.messages });
+  assert.equal(current.length, 1);
+  assert.deepEqual(current[0].backgroundOrder, [third.nodeIds[0], f.repo.rootId()]);
 });

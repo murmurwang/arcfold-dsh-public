@@ -21,7 +21,7 @@ async function setup(t) {
   const method = { kind: 'technique', short: null, long, expectedEffect: { category: 'omitted', change: 'less', text: '复盘少漏环节' }, sourceIds: [current(job).id, procedure.id] };
   return { f, node, job, method };
 }
-for (const both of [false, true]) test(`learned long method persists with ${both ? 'both texts' : 'no short text'} and enters the directory`, async t => {
+for (const both of [false, true]) test(`learned long method persists with ${both ? 'both texts' : 'no short text'} and reaches its current goal`, async t => {
   const { f, node, job, method } = await setup(t);
   const done = f.complete(job, { ...empty(), method: { ...method, short: both ? short : null } });
   assert.equal(done.status, 'committed'); assert.deepEqual(done.rejectedItems, []);
@@ -30,7 +30,8 @@ for (const both of [false, true]) test(`learned long method persists with ${both
   const content = f.repo.get('tree_item_versions', digest(['item_version', id, 1]));
   assert.equal(content.sourceRefs.length, 2);
   const shortText = both ? '；何时用 复盘案例；怎样做 用五步追踪表；依据 用户要求沿用' : '';
-  assert.deepEqual(mainItemRows(f, node), [{ id, itemVersion: 1, text: `${id} 方法 · ${long.name}；${long.description}${shortText}` }]);
+  assert.deepEqual(mainItemRows(f, node), [{ id, itemVersion: 1, ownOnly: true, methodDetail: 'long',
+    text: `${id} 方法 · ${long.name}；${long.description}；何时用 ${long.whenToUse}；步骤 ${long.steps}；注意事项 ${long.pitfalls}；验证 ${long.verify}${shortText}` }]);
 });
 for (const problem of ['empty', 'too-long', 'no-user']) test(`invalid long method (${problem}) preserves independent understandings`, async t => {
   const { f, job, method } = await setup(t), source = current(job);
@@ -47,7 +48,7 @@ test('learning guidance preserves source and one-off boundaries and explains lon
   for (const part of ['不补步骤、不改顺序', '上一轮助手给出五步追踪表', '仅要求这一次', '回查不到就不写', '四项合计 2000 字内', '至少一个非 null']) assert.ok(text.includes(part));
 });
 
-test('native learning retains the previous procedure and main reads the exact full method', async t => {
+test('native learning retains the previous procedure and the old method tool keeps its result shape', async t => {
   const { integratedFixture } = await import('./fixtures/tree-integration/native.mjs');
   let mainStep = 0, learned = 0, methodId;
   const f = await integratedFixture(t, ({ role, input }) => {
@@ -71,8 +72,8 @@ test('native learning retains the previous procedure and main reads the exact fu
   methodId = f.repo.list('tree_items', i => i.kind === 'method')[0]?.id; assert.ok(methodId);
   await f.turn(agent, '按模板复盘');
   const events = agent.session.snapshotEvents();
-  const result = events.find(e => e.type === 'tool/result' && e.data.callId === 'read-long');
-  const texts = JSON.stringify(result ?? events.filter(e => e.type === 'tool/result'));
-  assert.ok(texts.includes(long.steps), texts);
-  assert.ok(f.repo.list('tree_exposures', e => e.methodReadVersions?.some(v => v.itemId === methodId)).length);
+  const result = events.find(e => e.type === 'tool/result' && e.data.message.toolCallId === 'read-long').data.message;
+  assert.equal(result.isError, false);
+  assert.deepEqual(JSON.parse(result.content[0].text), { ok: true, value: { methodId, version: 1, long, scopeNodeId: f.repo.rootId(), scripts: [] } });
+  assert.ok(f.repo.list('tree_exposures', e => e.itemReadVersions?.some(v => v.itemId === methodId && v.version === 1)).length);
 });

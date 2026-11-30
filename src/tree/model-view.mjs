@@ -1,4 +1,4 @@
-import { canonicalJson } from './contracts.mjs';
+import { canonicalJson, recordedItemReads } from './contracts.mjs';
 
 // The frozen job input is also the envelope that validates model output. It
 // carries refs, hashes and bookkeeping that only the program reads. The model
@@ -25,7 +25,11 @@ const listed = (value, view) => Array.isArray(value) ? value.map(row => object(r
 const fields = {
   context: value => listed(value, segmentView),
   constraints: value => listed(value, segmentView),
-  exposures: value => listed(value, row => pick(row, ['id', 'nodeIds', 'itemVersions', 'visibleItemVersions', 'role'])),
+  exposures: value => listed(value, row => {
+    const reads = recordedItemReads(row);
+    return { ...pick(row, ['id', 'nodeIds', 'itemVersions', 'visibleItemVersions', 'role']),
+      ...(reads.length ? { itemReadVersions: reads } : {}) };
+  }),
   changeReceipts: value => listed(value, row => pick(row, ['commandType', 'entityIds', 'beforeVersions', 'afterVersions'])),
   signals: value => listed(value, row => walk(Object.fromEntries(Object.entries(row).filter(([key]) => !['eventId', 'createdAt', 'updatedAt'].includes(key))))),
 };

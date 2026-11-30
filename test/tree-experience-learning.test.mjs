@@ -90,7 +90,7 @@ test('a stated way of working becomes a short rule in the next context; an assis
   assert.equal(done.status, 'committed'); assert.equal(done.resultRef.methods.itemIds.length, 1); assert.deepEqual(done.resultRef.writerJobs, []);
   const id = done.resultRef.methods.itemIds[0];
   assert.equal(f.repo.get('tree_items', id).lifecycle, 'active');
-  assert.deepEqual(mainItemRows(f, node), [{ id, itemVersion: 1,
+  assert.deepEqual(mainItemRows(f, node), [{ id, itemVersion: 1, methodDetail: 'short',
     text: `${id} 方法 · 何时用 向用户汇报结果时；怎样做 先给结论，再展开细节；依据 用户本轮明确要求；何时不用 用户要求先看过程时` }]);
 
   const next = await f.turn(node, '好的，继续。'), nextJob = f.learning.enqueue(next.id, node), answer = current(nextJob, 'assistant');
