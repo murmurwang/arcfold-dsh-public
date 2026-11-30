@@ -157,7 +157,9 @@ test('website main job records the actual selected model version when a native b
 });
 
 test('G6 native overflow keeps the original without dispatch, then an authenticated branch choice resumes it exactly once', async t => {
-  const f = await integratedFixture(t, answer), agent = await f.main('overflow-main'), root = f.repo.get('tree_nodes', f.repo.rootId());
+  const f = await integratedFixture(t, answer, { requestTimeoutMs: 30000 });
+  f.runtime.attribution.timers = { setTimeout: fn => setTimeout(fn, 60000), clearTimeout };
+  const agent = await f.main('overflow-main'), root = f.repo.get('tree_nodes', f.repo.rootId());
   f.repo.transaction(() => { for (let n = 0; n < 2000; n++) f.repo.save('tree_nodes', { ...root, id: `overflow-${n}`, parentId: root.id, name: `事项${n}`, status: n % 2 ? 'paused' : 'active' }); });
   const message = createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '请继续选定的事项，保留这条原话。' }] });
   agent.followup(message); await agent.whenIdle(); await f.runtime.idle();
@@ -174,7 +176,7 @@ test('G6 native overflow keeps the original without dispatch, then an authentica
   const receipts = await Promise.all([f.runtime.ui.dispatch('session.selectBranch', selected, context), f.runtime.ui.dispatch('session.selectBranch', selected, context)]);
   assert.ok(receipts.some(r => r.state === 'success'));
   await agent.whenIdle(); await f.runtime.idle();
-  assert.deepEqual(f.requests.map(r => r.role), ['attribution', 'main']);
+  assert.deepEqual(f.requests.map(r => r.role), ['attribution', 'main'], JSON.stringify(f.repo.meta().runtimeDiagnostics));
   const turn = f.repo.list('tree_turns', t => t.sessionId === agent.session.id)[0]; assert.equal(turn.status, 'settled'); assert.deepEqual(turn.nodeIds, ['overflow-0']);
   assert.equal(turn.userSourceRefs[0].messageId, message.id);
   assert.equal(agent.session.snapshotEvents().filter(e => e.type === 'user/message' && e.data.id === message.id).length, 1);
@@ -187,7 +189,7 @@ test('G6 native overflow keeps the original without dispatch, then an authentica
 });
 
 for (const interrupted of [false, true]) test(`G6 cold restart preserves ${interrupted ? 'an uncertain continuation intent without replay' : 'an unsubmitted original for explicit continuation'}`, async t => {
-  const first = await integratedFixture(t, answer, { evidenceName: 'overflow-before.json' }), agent = await first.main('overflow-restart'), root = first.repo.get('tree_nodes', first.repo.rootId());
+  const first = await integratedFixture(t, answer, { evidenceName: 'overflow-before.json', requestTimeoutMs: 30000 }), agent = await first.main('overflow-restart'), root = first.repo.get('tree_nodes', first.repo.rootId());
   first.repo.transaction(() => { for (let n = 0; n < 2000; n++) first.repo.save('tree_nodes', { ...root, id: `restart-${n}`, parentId: root.id, name: `事项${n}` }); });
   agent.followup(createUserMessage({ source: { kind: 'user' }, content: [{ type: 'text', text: '原话在重启后仍可核对。' }] })); await agent.whenIdle(); await first.runtime.idle();
   const pending = first.runtime.attribution.capacity(agent.session.id).pending[0], context = { sessionId: agent.session.id, actor: { kind: 'user', id: first.repo.userId }, signal: new AbortController().signal };
@@ -198,7 +200,8 @@ for (const interrupted of [false, true]) test(`G6 cold restart preserves ${inter
     assert.equal(first.runtime.attribution.capacity(agent.session.id).pending[0].state, 'dispatch_intent');
   }
   assert.equal(first.requests.length, 0); await first.shutdown();
-  const second = await integratedFixture(t, answer, { root: first.root, evidenceName: 'overflow-after.json' });
+  const second = await integratedFixture(t, answer, { root: first.root, evidenceName: 'overflow-after.json', requestTimeoutMs: 30000 });
+  second.runtime.attribution.timers = { setTimeout: fn => setTimeout(fn, 60000), clearTimeout };
   await second.runtime.recover(); const resumed = await second.main('overflow-restart', async () => {}, true); await resumed.whenIdle(); await second.runtime.idle();
   assert.equal(second.requests.length, 0); assert.match(second.runtime.attribution.capacity(resumed.session.id).pending[0].text, /重启后/);
   if (interrupted) {

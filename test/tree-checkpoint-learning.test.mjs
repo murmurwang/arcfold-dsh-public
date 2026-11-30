@@ -16,9 +16,9 @@ function learningFixture(t, overrides = {}) {
   const reading = new CheckpointLearningService({ repository: f.repo, contextBuilder: f.builder, experience: f.experience, jobs: f.jobs, signals,
     modelConfig: () => ({ ...f.config(), ...overrides }) });
   let nativeTurn = 0;
-  async function settle(text = '以后沿用这个合成做法。') {
+  async function settle(text = '以后沿用这个合成做法。', nodeId = root) {
     const input = f.begin('checkpoint', ++nativeTurn, text);
-    f.owner.targetNodeId = root;
+    f.owner.targetNodeId = nodeId;
     const turn = await f.attributed(input);
     f.finish(input);
     const receipt = f.settle(turn.id);
@@ -86,7 +86,7 @@ test('checkpoint scan responds to leave, idle, completion, and twenty turns', t 
   TreeRuntime.prototype.planScan.call({
     repo: { list: () => nodes },
     consolidation: { departedGoals: () => ['left'], dueGoals: () => ['idle'] },
-    learning: { pendingTurns: id => Array(id === 'count' ? 20 : id === 'less' ? 19 : 1).fill(null), enqueue: (id, reason) => queued.push([id, reason]) },
+    learning: { planCorrections() {}, pendingTurns: id => Array(id === 'count' ? 20 : id === 'less' ? 19 : 1).fill(null), enqueue: (id, reason) => queued.push([id, reason]) },
     diagnostic: (_kind, error) => { throw error; },
   });
   assert.equal(LEARNING_CHECKPOINT_TURNS, 20);
@@ -234,4 +234,26 @@ test('a changed catalog revision invalidates frozen checkpoint evidence before a
   f.repo.transaction(() => f.repo.save('tree_items', { ...item, validation: 'supported' }, item.revision));
   assert.throws(() => f.jobs.prepare(job.id), { code: 'JOB_STALE' });
   assert.equal(f.jobs.get(job.id).invocationIds.length, 0);
+});
+
+test('moving an earlier turn to another goal learns its corrected assignment without rewinding that goal', async t => {
+  const f = learningFixture(t), earlier = await f.settle('重新归属的合成原话。');
+  const another = f.create('合成目标'), latest = await f.settle('这个目标较晚的原话。', another);
+  const newer = f.reading.enqueue(another, 'compaction');
+  assert.equal(f.validated(newer, checkpointResult()).status, 'validated');
+  assert.equal(f.apply(newer).status, 'committed');
+  f.asUser();
+  const correction = f.tree.correctAssignment(f.cmd({ turnId: earlier.id, nodeIds: [another], sourceRefs: [] },
+    f.expected('tree_turns', earlier.id))).result.jobs[0];
+  for (let i = 0; i < 2; i++) f.reading.planCorrections(error => { throw error; });
+  const [job, ...duplicates] = f.repo.list('tree_jobs', job => job.input?.checkpoint?.correction === correction);
+  assert.ok(job);
+  assert.deepEqual(duplicates, []);
+  const user = job.input.turns[0].sources.find(row => row.role === 'user');
+  assert.equal(f.validated(job, checkpointResult({ facts: [{ content: '这条原话归到新目标。', source: 'user_expressed',
+    nodeId: another, sourceIds: [user.id] }] })).status, 'validated');
+  assert.equal(f.apply(job).resultRef.correctedTurnId, earlier.id);
+  assert.equal(f.repo.get('tree_jobs', correction).status, 'committed');
+  assert.equal(f.repo.get('tree_nodes', another).learnedThroughTurnId, latest.id);
+  assert.deepEqual(f.reading.pendingTurns(another), []);
 });

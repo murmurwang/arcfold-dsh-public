@@ -10,6 +10,12 @@ import { CHECKPOINT_LEARNING } from './checkpoint-prompt.mjs';
 export const ROLE_LIMITS = Object.freeze({ main: 8192, attribution: 2048, learning: 8192, consolidation: 8192, verification: 8192, script_writer: 8192 });
 export const WRITER_TOOLS = Object.freeze(['writer_read', 'writer_list', 'writer_search', 'writer_put', 'writer_probe', 'writer_finish']);
 export const TERMINAL_JOBS = Object.freeze(['committed', 'failed', 'unknown', 'invalid_output', 'stale', 'cancelled']);
+export function learningCorrectionIntent(job) {
+  if (job?.kind !== 'learning' || job.role || job.triggerKind) return false;
+  const { turnId, assignmentRevision, sourceRefs } = job.input;
+  return Boolean(turnId && Number.isInteger(assignmentRevision) && Array.isArray(sourceRefs) &&
+    job.id === digest(['correction_job', 'learning', job.nodeIds[0], { turnId, assignmentRevision, sourceRefs }]));
+}
 export function retiredJob(job) {
   return !ROLES.includes(job.role) || Boolean(job.input?.sourceRecheck && job.input.knownItems?.some(item => item.kind === 'supplement'));
 }
@@ -108,7 +114,14 @@ export class TreeJobs {
     if (role === 'learning' && trigger.kind === 'learning_checkpoint') {
       if (trigger.producerRole !== 'program' || input.outputProtocol !== CHECKPOINT_LEARNING || !input.turns?.length)
         fail('JOB_TRIGGER', 'A learning checkpoint needs its frozen host batch');
-      oneOf(trigger.reason, ['node_leave', 'leave_timeout', 'node_complete', 'compaction', 'turn_count'], 'checkpoint reason');
+      oneOf(trigger.reason, ['node_leave', 'leave_timeout', 'node_complete', 'compaction', 'turn_count', 'assignment_correction'], 'checkpoint reason');
+      if (trigger.reason === 'assignment_correction') {
+        const correction = this.repo.get('tree_jobs', input.checkpoint?.correction), [turn] = input.turns;
+        if (!learningCorrectionIntent(correction) || correction.status !== 'queued' ||
+            correction.nodeIds[0] !== nodeIds[0] || input.turns.length !== 1 ||
+            correction.input.turnId !== turn.turnId || correction.input.assignmentRevision !== turn.assignmentRevision)
+          fail('JOB_TRIGGER', 'A correction checkpoint requires the original user correction intent');
+      }
     } else if (role === 'learning' && (trigger.kind === 'settled_main_turn' ? trigger.producerRole !== 'main' || trigger.status !== 'settled' : trigger.actorKind !== 'user')) fail('RECURSIVE_JOB', 'Learning requires settled main experience or a trusted user correction');
     if (role === 'learning' && nodeIds.length !== 1) fail('JOB_SCOPE', 'Each learning job belongs to one node');
     const id = digest(['model_job', role, key]), prompt = compilePrompt(role, input.outputProtocol), modelConfig = freezeModelConfig(role, config);

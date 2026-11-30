@@ -4,6 +4,7 @@ import { compactLearningSource } from './experience.mjs';
 import { mainExposureInvocation } from './signals.mjs';
 import { modelView } from './model-view.mjs';
 import { validateOutput } from './prompts.mjs';
+import { learningCorrectionIntent } from './jobs.mjs';
 import { CHECKPOINT_LEARNING, checkpointLearningPrompt } from './checkpoint-prompt.mjs';
 
 export const LEARNING_CHECKPOINT_TURNS = 20;
@@ -27,19 +28,36 @@ export class CheckpointLearningService {
   }
 
   pendingTurns(nodeId) {
-    const node = this.builder.node(nodeId), turns = this.experience.turns(nodeId, { includeInterrupted: false });
+    const node = this.builder.node(nodeId);
+    const turns = this.experience.turns(nodeId, { includeInterrupted: false })
+      .filter(turn => node.learnedCorrections?.[turn.id] !== turn.assignmentRevision);
     if (node.learnedThroughTurnId) {
       const through = this.repo.get('tree_turns', node.learnedThroughTurnId);
       if (!through) fail('LEARNING_WATERMARK', 'The recorded learning boundary could not be verified');
       return turns.filter(turn => order(turn, through) > 0);
     }
-    // Older jobs are evidence that particular turns have already been applied.
-    // Skip only a consecutive prefix with the same assignments.
+    // Older jobs prove only a consecutive prefix with the same assignments.
     const prior = new Set(this.repo.list('tree_jobs', job => job.role === 'learning' && job.status === 'committed' &&
       !job.invalidated && job.nodeIds[0] === nodeId && job.input.currentTurn)
       .map(job => canonicalJson([job.input.currentTurn.id, job.input.currentTurn.assignmentRevision])));
     const first = turns.findIndex(turn => !prior.has(canonicalJson([turn.id, turn.assignmentRevision])));
     return first < 0 ? [] : turns.slice(first);
+  }
+
+  planCorrections(onError) {
+    for (const intent of this.repo.list('tree_jobs', job => job.status === 'queued' && learningCorrectionIntent(job))) {
+      const turn = this.repo.get('tree_turns', intent.input.turnId), [nodeId] = intent.nodeIds;
+      if (turn?.assignmentRevision !== intent.input.assignmentRevision || !turn.nodeIds.includes(nodeId) ||
+          ['failed', 'interrupted'].includes(turn.status)) {
+        this.repo.command('discardLearningCorrection', { requestId: digest(['discard-learning-correction', intent.id]), expected: {}, input: { intentId: intent.id } }, actor, () => {
+          this.repo.save('tree_jobs', { ...intent, status: 'stale', error: 'assignment_corrected' }, intent.revision);
+          return { intentId: intent.id };
+        });
+      } else if (turn.status === 'settled') {
+        try { this.enqueue(nodeId, 'assignment_correction', [turn], intent.id); }
+        catch (error) { onError(error, { nodeId, intentId: intent.id }); }
+      }
+    }
   }
 
   catalog(nodeIds) {
@@ -77,7 +95,7 @@ export class CheckpointLearningService {
     return this.enqueue(nodeId, 'compaction');
   }
 
-  enqueue(nodeId, reason, pending = this.pendingTurns(nodeId)) {
+  enqueue(nodeId, reason, pending = this.pendingTurns(nodeId), correction = null) {
     if (!pending.length || this.repo.list('tree_jobs', job => job.role === 'learning' && job.nodeIds[0] === nodeId && !finished.has(job.status)).length) return null;
     const node = this.builder.node(nodeId), path = this.repo.ancestors(nodeId).map(({ id, name }) => ({ id, name }));
     const ids = path.map(goal => goal.id), catalog = this.catalog(ids), previous = this.builder.summary(node);
@@ -92,13 +110,14 @@ export class CheckpointLearningService {
       turns: [], sources: [], catalog, knownItems: catalog.map(({ id, kind, nodeId, version }) => ({ id, kind, nodeId, version })),
       allowedIds: { nodeIds: ids, subjectIds: catalog.map(item => item.id), fileIds: [] }, changeReceipts: [],
       summary, episode, signalTypes: Object.entries(CATEGORIES).map(([type, detail]) => ({ type, ...detail })),
-      checkpoint: { base: node.learnedThroughTurnId ?? null, summaryId: node.currentSummaryId ?? null, through: through.id } };
+      checkpoint: { base: node.learnedThroughTurnId ?? null, summaryId: node.currentSummaryId ?? null, through: through.id, ...(correction ? { correction } : {}) } };
     const trigger = { kind: 'learning_checkpoint', producerRole: 'program', reason, modelSourceTurnId: through.id };
     // UTF-8 bytes are an upper bound on text tokens for the configured
     // byte-pair encoders. Count the complete projected job plus its reply.
     const window = config.contextWindow ?? 128000, response = config.maxTokens ?? 8192;
     const budget = window - response - Buffer.byteLength(checkpointLearningPrompt) - 1024;
     const revisions = Object.fromEntries(catalog.map(({ id }) => ['tree_items:' + id, this.repo.get('tree_items', id).revision]));
+    if (correction) revisions['tree_jobs:' + correction] = this.repo.get('tree_jobs', correction).revision;
     for (const turn of pending) {
       const material = this.experience.material(turn);
       if (material.revokedRefs.length) fail('SOURCE_CHANGED', 'Checkpoint contains a withdrawn original');
@@ -112,7 +131,7 @@ export class CheckpointLearningService {
     }
     if (!input.turns.length) fail('CHECKPOINT_CAPACITY', 'A single frozen turn and its catalog exceed the model context');
     input.sources = unique(input.sources);
-    const last = input.turns.at(-1).turnId, key = digest(['checkpoint-learning', nodeId, last]);
+    const last = input.turns.at(-1).turnId, key = correction ? digest(['checkpoint-learning-correction', correction]) : digest(['checkpoint-learning', nodeId, last]);
     return this.jobs.enqueue({ role: 'learning', key, nodeIds: [nodeId], input, revisionSet: revisions, config,
       trigger: { ...trigger, turnId: last } });
   }
@@ -164,6 +183,14 @@ export class CheckpointLearningService {
         requestId: digest([requestId, 'change', index]), expected: expected([change.targetId]),
         input: { itemId: change.targetId, version: change.targetVersion, mark: change.mark, content: change.content, sourceRefs: refs(change.sourceIds) },
       });
+      const result = { facts: { itemIds: facts }, understandings: { itemIds: understandings }, methods: { itemIds: methods }, categories,
+        existing: output.existing.map(({ sourceIds, ...row }) => ({ ...row, sourceRefs: refs(sourceIds) })) };
+      if (checkpoint.correction) {
+        const intent = this.repo.get('tree_jobs', checkpoint.correction);
+        this.repo.save('tree_jobs', { ...intent, status: 'committed', ownedJobId: job.id }, intent.revision);
+        this.repo.save('tree_nodes', { ...current, learnedCorrections: { ...current.learnedCorrections, [last]: turns[0].assignmentRevision } }, current.revision);
+        return { ...result, correctedTurnId: last };
+      }
       const summaryId = this.saveSummary(current, job, output.summary);
       const finalTurn = this.repo.get('tree_turns', last);
       const remainder = [
@@ -173,8 +200,7 @@ export class CheckpointLearningService {
       this.repo.save('tree_nodes', { ...current, currentSummaryId: summaryId, summaryNameStale: false, learnedThroughTurnId: last,
         pendingLearningThroughTurnId: remainder?.turn.id ?? null,
         pendingLearningReason: remainder?.reason ?? null }, current.revision);
-      return { facts: { itemIds: facts }, understandings: { itemIds: understandings }, methods: { itemIds: methods }, categories,
-        existing: output.existing.map(({ sourceIds, ...row }) => ({ ...row, sourceRefs: refs(sourceIds) })), summaryId, learnedThroughTurnId: last };
+      return { ...result, summaryId, learnedThroughTurnId: last };
     }).result;
   }
 

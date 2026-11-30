@@ -694,6 +694,7 @@ export class TreeRuntime {
     return started;
   }
   planScan() {
+    this.learning.planCorrections((error, detail) => { if (!busy.has(error.code)) this.diagnostic('learning_checkpoint', error, detail); });
     const departed = new Set(this.consolidation.departedGoals()), due = new Set(this.consolidation.dueGoals());
     for (const node of this.repo.list('tree_nodes', row => !row.deleted && row.lastOwnTurnAt)) {
       let reason = node.pendingLearningReason, diagnosticKind = 'learning_checkpoint';

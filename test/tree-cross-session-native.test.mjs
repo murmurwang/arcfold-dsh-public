@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { integratedFixture } from './fixtures/tree-integration/native.mjs';
-import { emptyLearning, emptyVerification } from './fixtures/tree-learning/helpers.mjs';
+import { checkpointResult, emptyVerification } from './fixtures/tree-learning/helpers.mjs';
 
 const summary = () => ({ summary: { oneLine: '合成目标已整理', status: '合成进展', outputs: [], decisions: [], next: '', pending: [] },
   broaden: [], kept: [], retrospect: { understandings: [], methods: [] }, setDown: null });
@@ -14,7 +14,7 @@ test('native provider receives the other session’s same-goal answer without si
       const node = runtime.repo.list('tree_nodes', item => item.name === name)[0];
       return { actions: [node ? { action: 'switch', nodeId: node.id } : { action: 'create_child', parentId: runtime.repo.rootId(), name }], statusChanges: [] };
     }
-    if (row.role === 'learning') return emptyLearning();
+    if (row.role === 'learning') return checkpointResult();
     if (row.role === 'verification') return emptyVerification();
     if (row.role === 'consolidation') return summary();
     return JSON.stringify(row.body.messages).includes('相册私有') ? '相册独有答复' : '集合、慢行观察、结束收尾';
@@ -41,7 +41,7 @@ test('a new session leaving a goal schedules exactly one consolidation per switc
       const node = runtime.repo.list('tree_nodes', item => item.name === name)[0];
       return { actions: [node ? { action: 'switch', nodeId: node.id } : { action: 'create', name }], statusChanges: [] };
     }
-    if (row.role === 'learning') return emptyLearning();
+    if (row.role === 'learning') return checkpointResult();
     if (row.role === 'verification') return emptyVerification();
     if (row.role === 'consolidation') return summary();
     return '合成答复';

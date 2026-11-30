@@ -126,7 +126,7 @@ test('stagnation is only a review candidate with actual per-turn refs, never a c
   const f = learningFixture(t), a = f.create('我深入一个复杂问题'), m = metric(f);
   for (let i = 0; i < 10; i++) await f.feedback(a, 'proceeded', '继续推敲' + i);
   const candidate = m.stagnation(a); assert.equal(candidate.status, 'candidate_only'); assert.equal(candidate.progress.length, 10); assert.ok(candidate.progress.every(p => p.sourceRefs.length)); assert.equal(f.repo.get('tree_nodes', a).status, 'active');
-  const turnId = candidate.turnIds.at(-1); f.repo.command('fixtureConfirmedOutput', f.cmd({ turnId }), { kind: 'program', id: 'fixture' }, () => { const meta = f.repo.meta(); meta.progressEvidence[turnId].confirmedOutputs = ['synthetic-output']; f.repo.save('tree_meta', meta, meta.revision); return {}; });
+  const turnId = candidate.turnIds.at(-1); f.repo.command('fixtureConfirmedOutput', f.cmd({ turnId }), { kind: 'program', id: 'fixture' }, () => { const meta = f.repo.meta(); meta.progressEvidence = { ...meta.progressEvidence, [turnId]: { ...candidate.progress.at(-1), confirmedOutputs: ['synthetic-output'] } }; f.repo.save('tree_meta', meta, meta.revision); return {}; });
   assert.equal(m.stagnation(a), null);
 });
 

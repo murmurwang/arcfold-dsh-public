@@ -23,6 +23,8 @@ export const checkpointLearningPrompt = `arcfold.tree.learning/7.0.0
 
 trigger.reason 是 node_leave、leave_timeout 或 node_complete 时，另读 episode，把只有看完整段经历才看得出的理解也写下来，例如他做这类事的习惯。
 
+trigger.reason 是 assignment_correction 时，只从这一轮为新归属的目标学习，保留原来的经历进度。
+
 来源：每个信号和每条条目的 sourceIds，只从 turns 的来源编号里选。source 写 user_expressed 时，内容不能超出用户的原话；其余写 assistant_inferred。没有值得记的，对应数组留空。
 
 只返回一个符合以下结构的 JSON 对象。method.long 不为空时含 name、description、whenToUse、steps、pitfalls、verify。
