@@ -1,4 +1,4 @@
-import { CONTRACT, canonicalJson, digest, fail, jsonClone } from './contracts.mjs';
+import { CONTRACT, canonicalJson, digest, fail, jsonClone, recordedItemReads } from './contracts.mjs';
 import { ItemService } from './items.mjs';
 import { retiredJob } from './jobs.mjs';
 import { validateOutput, resolveSourceIds, consolidationReason, RETROSPECT_REASONS } from './prompts.mjs';
@@ -10,6 +10,17 @@ const versionKey = (id, version) => digest(['item_version', id, version]);
 // Prompt versions frozen into jobs by 0.5.x, when review roles only reported.
 // A job keeps the meaning it was frozen with, so these still only report.
 export const REPORT_ONLY_PROMPTS = Object.freeze(['arcfold.tree.consolidation/4.0.0', 'arcfold.tree.verification/4.0.0']);
+
+function methodInputMode(item, exposures) {
+  if (!item.method) return 'understanding';
+  const matches = ref => ref.itemId === item.id && ref.version === item.version;
+  if (exposures.some(exposure => recordedItemReads(exposure).some(matches))) return 'full_method_read';
+  if (exposures.some(exposure => exposure.methodInstructions?.some(ref => ref.kind === 'long' && matches(ref)))) return 'full_method_background';
+  if (exposures.some(exposure => exposure.methodInstructions
+    ? exposure.methodInstructions.some(ref => ref.kind === 'short' && matches(ref))
+    : item.method.short && (exposure.visibleItemVersions ?? exposure.itemVersions).some(matches))) return 'short_rule';
+  return 'directory_only';
+}
 
 export class VerificationService {
   constructor({ repository, experience, contextBuilder, jobs, modelConfig, clusters, writerRouter }) {
@@ -52,7 +63,7 @@ export class VerificationService {
     const rows = [...new Map([...this.builder.activeItems(context.ancestorPaths.flat()), ...extraRows].filter(r => ['understanding', 'method'].includes(r.item.kind)).map(r => [r.item.id, r])).values()];
     const sources = unique([...effects.flatMap(e => [...e.input, ...e.answer, ...e.feedback]), ...clusterViews.flatMap(c => [...c.episodes, ...c.controls].flatMap(e => e.sources))]);
     const knownItems = rows.map(itemInput), trace = knownItems.map(item => ({ ...item, usedTurns: effects.filter(e => e.itemVersions.some(v => v.itemId === item.id && v.version === item.version)).map(e => e.turnId),
-      expectation: item.method?.expectation ?? null, inputMode: item.method ? item.method.short ? 'short_rule' : exposures.some(e => e.methodReadVersions?.some(v => v.itemId === item.id && v.version === item.version)) ? 'full_method_read' : 'directory_only' : 'understanding',
+      expectation: item.method?.expectation ?? null, inputMode: methodInputMode(item, exposures),
       categoryCount: new Set(effects.filter(e => e.itemVersions.some(v => v.itemId === item.id && v.version === item.version)).flatMap(e => e.signals.filter(s => s.category === item.method?.expectation?.category).map(s => s.eventId))).size }));
     const window = { nodeId, reason, summaryId, summaryVersion: summary?.version ?? null, throughTurnIds: turns.map(t => t.id), effectsHash: digest(effects), clusterVersions: clusterViews.map(c => [c.id, c.revision]) };
     window.consolidationWindow = summary ? digest(['consolidation-window', nodeId, summary.sourceWatermark ?? [summary.throughTurnIds, summary.assignmentVersions]]) : null;

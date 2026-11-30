@@ -10,6 +10,7 @@ const strings = { type: 'array', required: true, items: { type: 'string' } };
 export const TREE_TOOLS = Object.freeze({
   arcfold_mark_complete: { nodeId: requiredString, expectedRevision: requiredVersion, reason: requiredString },
   arcfold_read_history: { nodeId: requiredString, kind: { type: 'string', enum: ['summary', 'turns'], required: true }, afterTurnId: { type: 'string' }, limit: { type: 'integer' } },
+  arcfold_read_item: { itemId: requiredString, expectedVersion: { type: 'integer' } },
   arcfold_read_method: { methodId: requiredString, expectedVersion: { type: 'integer' } },
   arcfold_run_method_script: { methodId: requiredString, expectedVersion: requiredVersion, scriptId: requiredString, args: { type: 'object', required: true, additionalProperties: true } },
   arcfold_request_script: { methodId: { type: 'string' }, expectedVersion: { type: 'integer' }, purpose: requiredString, evidenceIds: strings, fileRefs: strings },
@@ -17,7 +18,8 @@ export const TREE_TOOLS = Object.freeze({
 const descriptions = {
   arcfold_mark_complete: '把本轮目标标为助手判断的完成，保留理由和来源；先检查对应钩子，用户仍可重新打开。',
   arcfold_read_history: '在当前节点的上级链或直接子节点分页读取原始经历或摘要。来源已撤回时不返回原文。',
-  arcfold_read_method: '读取当前范围内一个有效方法的完整说明、准确版本和脚本逻辑编号。读取不扩大权限。',
+  arcfold_read_item: '按编号读取当前路径上一条有效事实、理解或方法的全文和准确版本。用于背景中截断的条目或只列出名称的长方法。预期版本失效时按当前版本重查。读取不扩大权限。',
+  arcfold_read_method: '兼容旧调用的读取工具。读取当前范围内一个有效方法的完整说明、准确版本和脚本逻辑编号。',
   arcfold_run_method_script: '通过受限执行入口运行当前有效方法脚本。自动检查版本、权限和快照；参数不接受路径、命令或权限覆盖。',
   arcfold_request_script: '根据本轮真实证据排入专用脚本作者。新方法省略methodId/expectedVersion，不要求先有方法。evidenceIds只取本轮授权背景evidence中的id。fileRefs只取背景fileRefs中已登记的逻辑编号，不是文件名或路径；背景fileRefs为空时必须传[]。工作区文件名及读写目标写在purpose中，由作者只读工具核实；无需让用户另外上传工作区文件。purpose只描述业务输入、输出与约束，不另设计命令行开关或要求将作者私有脚本写到工作区。宿主固定以--input临时JSON参数文件调用，试跑加--dry-run；正式执行由arcfold_run_method_script的可信权限控制，不需要额外apply/write开关。返回任务状态，不自动执行；不要无限轮询。',
 };
@@ -60,16 +62,32 @@ export async function executeTreeTool(ctx, runtime, name, args, exec) {
     if (args.kind === 'turns') return history.history(args.nodeId, { afterTurnId: args.afterTurnId ?? null, limit: args.limit ?? 10 });
     const summary = runtime.builder.summary(repo.get('tree_nodes', args.nodeId)); return { items: summary ? [summary] : [], revokedRefs: [], nextCursor: null };
   }
-  if (name === 'arcfold_read_method') {
-    shape(args, ['methodId'], ['expectedVersion']);
-    const row = runtime.builder.activeItems(scope.ancestorPaths.flat()).find(r => r.item.id === args.methodId && r.method);
-    if (!row || args.expectedVersion !== undefined && args.expectedVersion !== row.item.activeVersion) fail('METHOD_STALE', 'Method is unavailable in the current scope/version');
-    repo.command('recordFullMethodRead', { requestId, expected: { ['tree_items:' + row.item.id]: row.item.revision }, input: { itemId: row.item.id, version: row.item.activeVersion, exposureId: exposure.id } }, actor, () => {
-      const old = repo.get('tree_exposures', exposure.id), values = old.methodReadVersions ?? [], value = { itemId: row.item.id, version: row.item.activeVersion };
-      repo.save('tree_exposures', { ...old, methodReadVersions: [...new Map([...values, value].map(v => [digest(v), v])).values()] }, old.revision); return value;
+  if (name === 'arcfold_read_item' || name === 'arcfold_read_method') {
+    const legacy = name === 'arcfold_read_method', idKey = legacy ? 'methodId' : 'itemId';
+    shape(args, [idKey], ['expectedVersion']);
+    if (!legacy && args.expectedVersion !== undefined) integer(args.expectedVersion, 'expectedVersion', 1);
+    const itemId = args[idKey], row = runtime.builder.readableItem(scope.ancestorPaths.flat(), itemId);
+    if (!row || (legacy && !row.method) || (args.expectedVersion !== undefined && args.expectedVersion !== row.item.activeVersion)) {
+      if (legacy) fail('METHOD_STALE', 'Method is unavailable in the current scope/version');
+      fail('ITEM_STALE', '条目在当前路径或版本不可用。请核对本轮背景中的条目和当前版本。');
+    }
+    const version = row.item.activeVersion, value = { itemId, version };
+    repo.command(legacy ? 'recordFullMethodRead' : 'recordFullItemRead',
+      { requestId, expected: { ['tree_items:' + itemId]: row.item.revision }, input: { ...value, exposureId: exposure.id } }, actor, () => {
+      const old = repo.get('tree_exposures', exposure.id), values = old.itemReadVersions ?? [];
+      if (!values.some(v => v.itemId === itemId && v.version === version))
+        repo.save('tree_exposures', { ...old, itemReadVersions: [...values, value] }, old.revision);
+      return value;
     });
-    return { methodId: row.item.id, version: row.item.activeVersion, long: row.method.long, scopeNodeId: row.item.nodeId,
-      scripts: row.method.scripts.map(s => { const artifact = repo.list('tree_script_artifacts', a => a.scriptId === s.id && a.version === s.version && a.methodId === row.item.id)[0]; return { scriptId: s.id, usage: artifact?.usage ?? '' }; }) };
+    const scopeNodeId = row.item.nodeId, sourceKind = row.version.sourceKind;
+    if (!row.method) return { ...value, kind: row.item.kind, scopeNodeId, sourceKind, content: row.version.content };
+    const { short, long, servesItemId, extra } = row.method;
+    const scripts = row.method.scripts.map(s => {
+      const artifact = repo.list('tree_script_artifacts', a => a.scriptId === s.id && a.version === s.version && a.methodId === itemId)[0];
+      return { scriptId: s.id, usage: artifact?.usage ?? '' };
+    });
+    if (legacy) return { methodId: itemId, version, long, scopeNodeId, scripts };
+    return { ...value, kind: 'method', scopeNodeId, sourceKind, content: { short, long, ...(servesItemId ? { servesItemId, extra } : {}) }, scripts };
   }
   if (name === 'arcfold_request_script') {
     shape(args, ['purpose', 'evidenceIds', 'fileRefs'], ['methodId', 'expectedVersion']); text(args.purpose, 'purpose', 2000); array(args.evidenceIds, 'evidenceIds', 20); array(args.fileRefs, 'fileRefs', 20);

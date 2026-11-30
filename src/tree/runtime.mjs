@@ -80,8 +80,9 @@ class RuntimeContextBuilder extends ContextBuilder {
         // attribution; main does not revise them.
         nodes: turn.nodeIds.map(id => { const node = this.repo.get('tree_nodes', id); return { id, name: node.name, expectedRevision: node.revision,
           path: this.repo.ancestors(id).map(n => ({ id: n.id, name: n.name, expectedRevision: n.revision })) }; }),
+        backgroundOrder: value.segments.filter(s => s.nodeId !== null).map(s => s.nodeId),
         evidence: sources.filter(Boolean).map(s => ({ id: s.id, messageId: s.ref.messageId })), fileRefs: [],
-        instruction: '以最后一份编号表为准，之前编号表里的版本号和证据编号已经失效。工具参数的节点版本和证据编号必须逐字使用本段当前值；此编号表不增加执行授权。nodes是本轮当前目标，path从根到当前目标。目标已在回答前调整好，你不修改目标。' };
+        instruction: '以最后一份编号表为准，之前编号表里的版本号和证据编号已经失效。工具参数的节点版本和证据编号必须逐字使用本段当前值；此编号表不增加执行授权。nodes是本轮当前目标，path从根到当前目标。按backgroundOrder从当前目标往上看背景。目标已在回答前调整好，你不修改目标。' };
       // Keyed by the current goals, not the turn: while they stay the same, an
       // earlier table keeps its place (stable prefix) and the new one is
       // appended; a different goal set retires the earlier table as before.
@@ -328,7 +329,7 @@ export class TreeRuntime {
     }
     let job = this.mainJob(sessionId, nativeTurn);
     if (!job) {
-      const sources = turn.userSourceRefs.map(this.resolveSource), context = this.builder.build(turn.nodeIds), rows = this.builder.activeItems(context.ancestorPaths.flat());
+      const sources = turn.userSourceRefs.map(this.resolveSource), context = this.builder.build(turn.nodeIds), rows = this.builder.activeItems(context.ancestorPaths.flat(), { includeFacts: true });
       job = this.jobs.enqueue({ role: 'main', key: turn.id, nodeIds: turn.nodeIds, revisionSet: {}, config: this.modelConfig('main', agent, payload.modelSelection),
         trigger: { kind: 'user_turn', producerRole: 'user', origin: 'user', nativeSessionId: sessionId, nativeTurn, turnId: turn.id },
         input: { scope: { nodeIds: turn.nodeIds, ancestorPaths: context.ancestorPaths, treeRevision: context.treeRevision }, sources, knownItems: rows.map(itemInput), assignmentRevision: turn.assignmentRevision,
@@ -456,7 +457,7 @@ export class TreeRuntime {
   turnEffects(agent) {
     const events = agent.session.snapshotEvents(), start = events.findLast(e => e.type === 'turn/start');
     const calls = events.filter(e => e.type === 'tool/call' && e.seq > (start?.seq ?? -1)), files = [];
-    const readOnly = new Set(['read', 'glob', 'grep', 'ask_user', 'todo', 'web_fetch', 'arcfold_read_method', 'arcfold_read_history', 'arcfold_mark_complete', 'arcfold_request_script']);
+    const readOnly = new Set(['read', 'glob', 'grep', 'ask_user', 'todo', 'web_fetch', 'arcfold_read_item', 'arcfold_read_method', 'arcfold_read_history', 'arcfold_mark_complete', 'arcfold_request_script']);
     let complete = true;
     for (const call of calls) {
       if (readOnly.has(call.data.name)) continue;
