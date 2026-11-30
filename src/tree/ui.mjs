@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { canonicalJson, digest, fail, shape, text, integer, array, oneOf, validateShort, validateLong, STATUSES, CATEGORIES } from './contracts.mjs';
+import { canonicalJson, digest, fail, shape, text, integer, array, oneOf, validateShort, validateLong, STATUSES, LEGACY_CATEGORIES as CATEGORIES } from './contracts.mjs';
 import { TreeService, SignalService } from './tree.mjs';
 import { ItemService } from './items.mjs';
 import { evidenceResolver, effectiveSignals, signalPolarity, EpisodeSignals } from './signals.mjs';
@@ -243,10 +243,10 @@ export class TreeUIService {
     fail('ENDPOINT_NOT_FOUND', 'Unknown tree mutation', 404);
   }
   editItem(command, item, old, actor) {
+    if (item.kind === 'supplement') fail('READ_ONLY_ITEM', 'Historical supplements are read-only');
     if (item.lifecycle !== 'active') fail('VERSION_CONFLICT', 'Only active content may be edited; unfinished drafts can be withdrawn');
     text(command.input.reason, 'reason'); const replacement = command.input.replacement;
-    if (item.kind === 'understanding') text(replacement, 'understanding', 2000);
-    else if (item.kind === 'supplement') validateShort(replacement);
+    if (item.kind !== 'method') text(replacement, item.kind, 2000);
     else { shape(replacement, ['short', 'long']); if (!replacement.short && !replacement.long) fail('TEXT_REQUIRED', 'A method needs text'); if (replacement.short) validateShort(replacement.short); if (replacement.long) validateLong(replacement.long); }
     return this.repo.command('editTreeItem', command, actor, () => {
       const sourceRefs = item.stale ? old.sourceRefs.filter(ref => {
@@ -258,7 +258,7 @@ export class TreeUIService {
       if (item.kind === 'method') {
         const bundle = this.repo.get('tree_methods', methodId(item.id, old.version)), hooks = bundle.hooks.map(ref => { const row = this.repo.get('tree_hooks', digest(['hook_version', ref.id, ref.version])); this.repo.save('tree_hooks', { ...row, enabled: false }, row.revision); this.repo.save('tree_hooks', { ...row, id: digest(['hook_version', ref.id, version]), version }); return { id: ref.id, version }; });
         this.repo.save('tree_methods', { ...bundle, id: methodId(item.id, version), version, ...replacement, hooks, evaluation: { status: 'unverified', windowId: null, evidenceIds: [] } });
-      } else if (item.kind === 'supplement') { const bundle = this.repo.get('tree_supplements', digest(['supplement', item.id, old.version])); this.repo.save('tree_supplements', { ...bundle, id: digest(['supplement', item.id, version]), version, ...(item.stale ? { traitEvidence: bundle.traitEvidence.filter(ref => sourceRefs.some(r => digest(r) === digest(ref))) } : {}) }); }
+      }
       this.repo.save('tree_items', { ...item, activeVersion: version, validation: 'unverified', userProtected: true, producerRole: 'user', producerJobId: null,
         ...(item.stale ? { stale: false, staleReason: null, sourceReview: { ...item.sourceReview, status: 'resolved_by_user', userEditRef: digest(['change', command.requestId]) } } : {}) }, item.revision);
       for (const e of this.repo.list('tree_exposures', e => !e.revoked && e.itemVersions.some(v => v.itemId === item.id))) this.repo.save('tree_exposures', { ...e, revoked: true, invalidationReason: 'user_edit' }, e.revision);

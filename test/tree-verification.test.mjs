@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { learningFixture, emptyVerification } from './fixtures/tree-learning/helpers.mjs';
-import { method } from './fixtures/tree-domain/helpers.mjs';
+import { historicalSupplement, method } from './fixtures/tree-domain/helpers.mjs';
 import { VerificationService, ConsolidationReflection } from '../src/tree/verification.mjs';
 import { digest } from '../src/tree/contracts.mjs';
 import { ItemService } from '../src/tree/items.mjs';
@@ -43,15 +43,16 @@ async function correctionFixture(t, kind = 'understanding', protectedItem = fals
   const proposals = { understandings: [], methods: [], supplements: [] };
   if (kind === 'understanding') proposals.understandings.push({ content: '合成待复核认识', source: 'assistant_inferred', sourceRefs: refs });
   if (kind === 'method') proposals.methods.push(method(refs));
-  if (kind === 'supplement') proposals.supplements.push({ target: 'learning', text: { situation: '合成情境', action: '合成做法', basis: '剩余原话', notApplicable: '' }, sourceRefs: refs, traitEvidence: refs, universalStopgap: false });
-  const result = service.commitProposal(f.cmd({ nodeId: a, ...proposals })).result;
-  const id = Object.values(result).flatMap(r => r.itemIds ?? [])[0]; assert.ok(id);
+  const id = kind === 'supplement' ? historicalSupplement(f.repo, a, refs)
+    : Object.values(service.commitLegacyProposal(f.cmd({ nodeId: a, ...proposals })).result).flatMap(r => r.itemIds ?? [])[0];
+  assert.ok(id);
   f.asUser(); if (protectedItem) service.confirm(f.cmd({ itemId: id, version: 1 }, f.expected('tree_items', id)));
+  const beforeAssignment = service.item(id);
   const version = f.repo.get('tree_items', id).activeVersion, old = f.repo.get('tree_item_versions', digest(['item_version', id, version]));
   f.tree.correctAssignment(f.cmd({ turnId: removed.id, nodeIds: [b], sourceRefs: [] }, f.expected('tree_turns', removed.id)));
   const intent = f.repo.list('tree_jobs', j => !j.role && j.kind === 'verification' && j.input.itemId === id)[0];
   const v = verifier(f), job = kind === 'supplement' ? null : v.enqueueCorrection(intent);
-  return { ...f, a, b, removed, retained, itemId: id, old, intent, v, job };
+  return { ...f, a, b, removed, retained, itemId: id, beforeAssignment, old, intent, v, job };
 }
 function completeCorrection(f, output) {
   f.jobs.prepare(f.job.id); f.jobs.submit(f.job.id);
@@ -89,14 +90,10 @@ test('assignment correction keeps the archived supplement and does not start a r
   const f = await correctionFixture(t, 'supplement');
   const bundleId = digest(['supplement', f.itemId, f.old.version]);
   const bundle = f.repo.get('tree_supplements', bundleId);
-  const item = f.repo.get('tree_items', f.itemId);
-  assert.ok(f.intent);
+  assert.equal(f.intent, undefined);
   assert.ok(bundle);
-  assert.throws(() => f.v.enqueueCorrection(f.intent), { code: 'JOB_STALE' });
   assert.equal(f.repo.list('tree_jobs', job => job.role === 'verification').length, 0);
-  assert.equal(item.stale, true);
-  assert.equal(item.activeVersion, f.old.version);
-  assert.deepEqual(f.repo.get('tree_items', f.itemId), item);
+  assert.deepEqual(f.repo.get('tree_items', f.itemId), f.beforeAssignment);
   assert.deepEqual(f.repo.get('tree_item_versions', f.old.id), f.old);
   assert.deepEqual(f.repo.get('tree_supplements', bundleId), bundle);
   assert.equal(f.builder.activeItems([f.a]).length, 0);

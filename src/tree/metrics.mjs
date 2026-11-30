@@ -1,4 +1,4 @@
-import { canonicalJson, digest, fail, CATEGORIES, integer, text } from './contracts.mjs';
+import { canonicalJson, digest, fail, LEGACY_CATEGORIES as CATEGORIES, integer, text } from './contracts.mjs';
 import { effectiveSignals, signalPolarity } from './signals.mjs';
 
 export const METRIC_VERSION = 'arcfold.observed-metrics/1';

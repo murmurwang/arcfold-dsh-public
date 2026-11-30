@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { array, canonicalJson, digest, fail, integer, oneOf, shape, sourceRefs, text, CATEGORIES, STATUSES } from './contracts.mjs';
+import { array, canonicalJson, digest, fail, integer, oneOf, shape, sourceRefs, text, LEGACY_CATEGORIES, STATUSES } from './contracts.mjs';
 import { recordKey } from './repository.mjs';
 
 // Invalidations that only change where a goal sits. A learning not yet frozen
@@ -269,9 +269,13 @@ export class TreeService extends DomainService {
       for (const nodeId of nodeIds) this.repo.save('tree_links', { id: digest(['link', turnId, assignmentRevision, nodeId]), turnId, nodeId, assignmentRevision, active: true, sourceRefs: experienceRefs });
       this.replace('tree_turns', turn, { nodeIds, assignmentRevision }); this.#invalidateScope(removed, 'assignment_corrected');
       const jobs = [], matching = new Set(experienceRefs.map(canonicalJson));
-      for (const item of this.repo.list('tree_items', i => removed.includes(i.nodeId) && i.lifecycle === 'active')) {
+      for (const item of this.repo.list('tree_items', i => i.kind !== 'supplement' && removed.includes(i.nodeId) && ['active', 'subsumed'].includes(i.lifecycle))) {
         const version = this.repo.get('tree_item_versions', digest(['item_version', item.id, item.activeVersion]));
         if (!version?.sourceRefs.some(r => matching.has(canonicalJson(r)))) continue;
+        if (item.lifecycle === 'subsumed') {
+          this.replace('tree_items', item, { stale: true, staleReason: 'assignment_corrected' });
+          continue;
+        }
         if (version.sourceRefs.every(r => matching.has(canonicalJson(r)))) {
           this.replace('tree_items', item, { lifecycle: 'invalid', invalidationReason: 'assignment_corrected' });
           for (const h of this.repo.list('tree_hooks', h => h.methodId === item.id && h.enabled)) this.replace('tree_hooks', h, { enabled: false });
@@ -314,7 +318,7 @@ export class SignalService extends DomainService {
   #write(input, correctionOf = null) {
     shape(input, ['eventId', 'subjectRefs', 'dimension', 'subitem', 'category', 'polarity', 'evidenceKind', 'sourceRefs', 'nodeIds', 'confidence']);
     text(input.eventId, 'eventId', 512); array(input.subjectRefs, 'subjects', 20).forEach(s => text(s, 'subject', 512));
-    oneOf(input.category, CATEGORIES, 'category'); oneOf(input.polarity, ['negative', 'weak', 'strong'], 'polarity'); oneOf(input.evidenceKind, ['language', 'ui', 'program'], 'evidenceKind');
+    oneOf(input.category, LEGACY_CATEGORIES, 'category'); oneOf(input.polarity, ['negative', 'weak', 'strong'], 'polarity'); oneOf(input.evidenceKind, ['language', 'ui', 'program'], 'evidenceKind');
     if (input.evidenceKind === 'language') this.refs(input.sourceRefs); else this.refs(input.sourceRefs, { required: false });
     if (input.evidenceKind === 'ui' && this.context().actor.kind !== 'user') fail('FORGED_UI', 'Only a trusted user operation is UI evidence');
     if (this.context().actor.kind === 'model' && this.context().eventIds && !this.context().eventIds.includes(input.eventId)) fail('UNKNOWN_EVENT', 'Event was not supplied to this invocation');
@@ -335,6 +339,7 @@ export class SignalService extends DomainService {
   correct(command) {
     return this.repo.command('correctSignal', command, this.actor([], true), () => {
       shape(command.input, ['signalId', 'replacement']); const old = this.repo.get('tree_signals', command.input.signalId); if (!old) fail('SIGNAL_NOT_FOUND', 'Signal missing');
+      if (Object.hasOwn(old, 'format')) fail('SIGNAL_FORMAT', 'This correction command only handles legacy signals');
       this.repo.requireExpected(command, 'tree_signals', old.id); const replacement = command.input.replacement;
       if (replacement.eventId !== old.eventId || canonicalJson([...replacement.subjectRefs].sort()) !== canonicalJson(old.subjectRefs)) fail('SIGNAL_CONFLICT', 'Correction must keep the original observation identity');
       const result = this.#write(replacement, old.id);

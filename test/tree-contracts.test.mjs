@@ -2,10 +2,27 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { validateOutput, parseFinalOutput, compilePrompt, OUTPUT_SCHEMAS, resolveSourceIds, promptOutputSchema, outputBindings } from '../src/tree/prompts.mjs';
 import { full as fixtureFull, minimal, envelope as fixtureEnvelope, understanding, method, short } from './fixtures/tree-model/contracts.mjs';
-import { digest } from '../src/tree/contracts.mjs';
+import { ASSESSMENT_SIGNAL_FORMAT, CATEGORIES, digest, validateRecord } from '../src/tree/contracts.mjs';
 import { readFileSync } from 'node:fs';
 
 const feedbackIds = ['s1', 'feedback-2', 'feedback-3'];
+test('assessment signal records have the declared catalog, derived assessment and one exact source', () => {
+  assert.deepEqual(Object.keys(CATEGORIES), [
+    'misread', 'restart', 'clarify_meaning', 'restate_goal', 'pull_back', 'useless_step', 'restate_progress', 'redo_done',
+    'restate_decision', 'outdated', 'restate_preference', 'misapplied', 'overdone', 'inference_rejected', 'guessed',
+    'asked_known', 'remind_method', 'reteach', 'general_fix', 'preference_confirmed', 'inference_confirmed', 'answered_question',
+    'proposal_adopted', 'bigger_delegation', 'approved', 'proceeded',
+  ]);
+  const record = { id: 'sample-signal', format: ASSESSMENT_SIGNAL_FORMAT, category: 'misread', assessment: '指令理解', polarity: 'negative',
+    sourceRefs: [{ sessionId: 'native', seq: 4, sha256: digest('原话') }], nodeId: 'goal', turnId: 'turn' };
+  for (const [category, { label, assessment, polarity }] of Object.entries(CATEGORIES)) {
+    assert.ok(label.length);
+    for (const item of category === 'pull_back' ? ['目标对齐', '目标追踪'] : [assessment])
+      validateRecord('tree_signals', { ...record, category, assessment: item, polarity });
+  }
+  for (const changes of [{ format: 'other' }, { category: 'redo' }, { polarity: 'weak' }, { assessment: '目标追踪' }, { subjectRefs: [] }, { sourceRefs: [] }, { turnId: '' }])
+    assert.throws(() => validateRecord('tree_signals', { ...record, ...changes }));
+});
 const full = { ...fixtureFull, verification: { ...fixtureFull.verification,
   clusters: [{ ...fixtureFull.verification.clusters[0], evidence: feedbackIds }] } };
 function envelope(role) {

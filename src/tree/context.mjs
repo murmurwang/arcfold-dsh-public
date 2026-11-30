@@ -9,7 +9,7 @@ const retired = 'arcfold/tree-context-retired';
 export class ContextBuilder extends DomainService {
   constructor(options) { super(options); this.sources = options.sources; this.mounted = new Map(); }
   activeItems(nodeIds) {
-    return this.repo.listByNodeIds('tree_items', nodeIds, i => i.kind !== 'supplement' && i.lifecycle === 'active' && !i.stale && i.activeVersion).flatMap(item => {
+    return this.repo.listByNodeIds('tree_items', nodeIds, i => ['understanding', 'method'].includes(i.kind) && i.lifecycle === 'active' && !i.stale && i.activeVersion).flatMap(item => {
       const version = this.repo.get('tree_item_versions', versionId(item.id, item.activeVersion));
       if (!version || version.sourceRefs.some(ref => !this.resolveSource(ref))) return [];
       if (item.kind === 'method') {
@@ -47,7 +47,7 @@ export class ContextBuilder extends DomainService {
         ? this.sources.resolveMany(source.sourceRefs).every(Boolean) : source.sourceRefs.every(ref => this.resolveSource(ref));
     } catch { return false; }
     return available &&
-      (source.itemVersions ?? []).every(v => { const item = this.repo.get('tree_items', v.itemId); return item && !item.stale && item.lifecycle !== 'invalid'; }) &&
+      (source.itemVersions ?? []).every(v => { const item = this.repo.get('tree_items', v.itemId); return item && !item.stale && !['invalid', 'subsumed'].includes(item.lifecycle); }) &&
       (source.turnAssignments ?? []).every(v => { const turn = this.repo.get('tree_turns', v.turnId); return turn?.status === 'settled' && turn.assignmentRevision === v.assignmentRevision && turn.nodeIds.includes(v.nodeId); }) &&
       (source.summaryVersions ?? []).every(v => Boolean(this.summary({ id: v.nodeId, currentSummaryId: digest(['summary', v.nodeId, v.version]) })));
   }
@@ -162,6 +162,7 @@ export class ContextBuilder extends DomainService {
     if (existing) { if (existing.contextKey !== snapshot.key || existing.revoked) fail('EXPOSURE_CHANGED', 'An invocation cannot change exposure'); return existing; }
     this.repo.command('recordTreeExposure', { requestId: id, expected: {}, input: { invocationId, contextKey: snapshot.key } }, actor, () => {
       this.repo.save('tree_exposures', { id, invocationId, role: snapshot.role, nodeIds: snapshot.nodeIds, itemVersions: snapshot.itemVersions, visibleItemVersions: visibleVersions, summaryVersions: snapshot.summaryVersions,
+        backgroundNodeIds: [...new Set(snapshot.ancestorPaths.flat())],
         renderedHash: messages ? digest(messages) : snapshot.renderedHash, contextKey: snapshot.key, treeRevision: snapshot.treeRevision, modelSessionId: sessionId, boundaryIndex, scopeEpoch: snapshot.scopeEpoch,
         bytes: messages ? Buffer.byteLength(canonicalJson(messages)) : snapshot.bytes }); return { exposureId: id };
     }); return this.repo.get('tree_exposures', id);

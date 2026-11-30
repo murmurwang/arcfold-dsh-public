@@ -72,7 +72,7 @@ try {
   const scriptTarget = await f.ctx.fs.resolve(artifact.files[0].sourcePath).catch(() => null);
   if (scriptTarget) await assert.rejects(f.ctx.fs.readText(scriptTarget));
   const items = new ItemService({ repository: f.repo, resolveSource: f.runtime.resolveSource, context: () => ({ actor: { kind: 'program', id: 'synthetic-hook' } }) });
-  items.commitProposal({ requestId: 'deny-second-script', expected: {}, input: { nodeId: executed.nodeIds[0], understandings: [], supplements: [], methods: [{ ...method(executed.userSourceRefs), hooks: [{ moment: 'before_tool', conditions: [{ field: 'toolName', op: 'equals', value: 'arcfold_run_method_script' }], action: 'block', message: '合成验收：禁止第二次执行' }] }] } });
+  items.commitLegacyProposal({ requestId: 'deny-second-script', expected: {}, input: { nodeId: executed.nodeIds[0], understandings: [], supplements: [], methods: [{ ...method(executed.userSourceRefs), hooks: [{ moment: 'before_tool', conditions: [{ field: 'toolName', op: 'equals', value: 'arcfold_run_method_script' }], action: 'block', message: '合成验收：禁止第二次执行' }] }] } });
   phase = 'blocked'; mainStep = 0; await f.turn(agent, '尝试被钩子禁止的第二次执行。');
   assert.equal(f.repo.list('tree_script_runs').length, 1, 'Denied tool body must not enter the broker');
   const context = { actor: { kind: 'user', id: f.repo.userId }, sessionId: agent.session.id, signal: new AbortController().signal };

@@ -3,9 +3,146 @@ import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
-import { fixture, method, short, hook } from './fixtures/tree-domain/helpers.mjs';
-import { canonicalJson, digest, RECORD_FIELDS, validateRecord } from '../src/tree/contracts.mjs';
+import { fixture, historicalSupplement, method, short, hook } from './fixtures/tree-domain/helpers.mjs';
+import { ASSESSMENT_SIGNAL_FORMAT, canonicalJson, digest, RECORD_FIELDS, validateRecord } from '../src/tree/contracts.mjs';
+import { ContextBuilder } from '../src/tree/context.mjs';
+import { effectiveSignals, EpisodeSignals } from '../src/tree/signals.mjs';
 import { futureRecords } from './fixtures/tree-domain/record-fixtures.mjs';
+
+test('new facts and linked methods write with preserved sources alongside legacy methods', t => {
+  const f = fixture(t), nodeId = f.create('条目格式');
+  f.asModel('learning', [nodeId]);
+  const words = '周二下午才能开会', ref = f.source(words);
+  const command = f.cmd({ nodeId, facts: [{ content: words, source: 'user_expressed', sourceRefs: [ref] }] });
+  const [factId] = f.items.commitProposal(command).result.facts.itemIds;
+  assert.equal(f.items.commitProposal(command).result.facts.itemIds[0], factId);
+  assert.equal(f.items.item(factId).kind, 'fact');
+  const fact = f.items.version(factId, 1);
+  assert.equal(fact.content, words);
+  assert.deepEqual(fact.sourceRefs, [ref]);
+  const modelRef = f.source('这不是用户原话', 'assistant', 'model');
+  assert.equal(f.items.commitProposal(f.cmd({ nodeId, facts: [{ ...command.input.facts[0], sourceRefs: [modelRef] }] })).result.facts.code, 'USER_SOURCE_REQUIRED');
+  const { expectedEffect, ...unlinked } = method([f.ref]);
+  const extra = { kind: 'timing', text: '只在周二下午发出会议邀请' };
+  const linked = { ...unlinked, servesItemId: factId, extra };
+  const submit = (...methods) => f.items.commitProposal(f.cmd({ nodeId, methods })).result.methods;
+  assert.match(submit({ ...unlinked, extra }).reason, /servesItemId/);
+  assert.match(submit(linked, { ...unlinked, servesItemId: factId }).reason, /extra/);
+  assert.equal(f.repo.list('tree_methods').length, 0, 'a rejected method partition must not leave a partial bundle');
+  assert.equal(submit({ ...linked, servesItemId: 'missing' }).code, 'METHOD_TARGET_INVALID');
+  assert.equal(submit({ ...linked, extra: { ...extra, kind: 'guess' } }).code, 'INVALID_FIELD');
+  const [id] = submit(linked).itemIds, [oldId] = f.propose(nodeId, { methods: [{ ...unlinked, expectedEffect }] }).methods.itemIds;
+  const bundle = (itemId, version = 1) => f.repo.get('tree_methods', digest(['method', itemId, version]));
+  assert.deepEqual([bundle(id).servesItemId, bundle(id).extra, bundle(id).expectation], [factId, extra, null]);
+  assert.deepEqual(f.items.version(id, 1).content, linked);
+  assert.equal(submit({ ...linked, servesItemId: oldId }).code, 'METHOD_TARGET_INVALID');
+  assert.deepEqual(bundle(oldId).expectation, expectedEffect);
+  assert.equal(Object.hasOwn(bundle(oldId), 'servesItemId'), false);
+  f.asUser();
+  f.items.confirm(f.cmd({ itemId: id, version: 1 }, f.expected('tree_items', id)));
+  assert.deepEqual([bundle(id, 2).servesItemId, bundle(id, 2).extra, bundle(id, 2).expectation], [factId, extra, null]);
+});
+
+test('subsuming and restoring checks evidence, permissions and revisions and preserves both versions', t => {
+  const f = fixture(t), nodeId = f.create('归纳');
+  const ref = f.source('这一轮第一次提出具体安排');
+  const { turnId } = f.tree.applyAttribution(f.attribution([{ action: 'continue', nodeId }], { sourceRefs: [ref], userSourceRefs: [ref] })).result;
+  f.asModel('learning', [nodeId]);
+  const [original, broader] = f.items.commitProposal(f.cmd({ nodeId, understandings: [ref, f.ref].map((sourceRef, i) =>
+    ({ content: `合成理解${i}`, source: 'assistant_inferred', sourceRefs: [sourceRef] })) })).result.understandings.itemIds;
+  const versions = [original, broader].map(id => f.items.version(id, 1));
+  const builder = new ContextBuilder({ repository: f.repo, resolveSource: f.items.resolveSource, context: () => f.context });
+  const exposureId = f.expose(nodeId, [original, broader]);
+  const expected = id => f.expected('tree_items', id), sources = [ref];
+  const subsume = f.cmd({ itemId: original, version: 1, subsumedBy: broader, sourceRefs: sources }, { ...expected(original), ...expected(broader) });
+  const restore = () => f.cmd({ itemId: original, version: 1, sourceRefs: sources }, expected(original));
+  f.asModel('consolidation', [nodeId]);
+  assert.throws(() => f.items.subsume(f.cmd(subsume.input, expected(original))), { code: 'EXPECTED_REQUIRED' });
+  assert.throws(() => f.items.subsume(f.cmd({ ...subsume.input, subsumedBy: original }, expected(original))), { code: 'SUBSUMPTION_TARGET' });
+  assert.throws(() => f.items.subsume(f.cmd({ ...subsume.input, sourceRefs: [] }, subsume.expected)), { code: 'SOURCE_REQUIRED' });
+  const first = f.items.subsume(subsume);
+  assert.equal(first.result.subsumedBy, broader);
+  assert.equal(f.items.item(original).lifecycle, 'subsumed');
+  assert.deepEqual(builder.activeItems([nodeId]).map(r => r.item.id), [broader]);
+  assert.equal(builder.reusableComponent({ sourceRefs: sources, itemVersions: [{ itemId: original, version: 1 }] }), false);
+  assert.equal(f.repo.get('tree_exposures', exposureId).revoked, undefined);
+  assert.deepEqual(f.repo.get('tree_change_events', first.eventIds[0]).sourceRefs, sources);
+  assert.deepEqual(f.items.subsume(subsume), first);
+  f.asModel('learning', [nodeId]);
+  const undo = restore();
+  assert.throws(() => f.items.restore(f.cmd({ ...undo.input, version: 2 }, undo.expected)), { code: 'VERSION_CONFLICT' });
+  assert.throws(() => f.items.restore(f.cmd({ ...undo.input, sourceRefs: [{ ...ref, sha256: digest('改写了的原话') }] }, undo.expected)), { code: 'SOURCE_CHANGED' });
+  const second = f.items.restore(undo);
+  assert.deepEqual(f.items.restore(undo), second);
+  assert.equal(f.items.item(original).lifecycle, 'active');
+  assert.equal(f.items.item(original).subsumedBy, null);
+  assert.deepEqual([original, broader].map(id => f.items.version(id, 1)), versions);
+  assert.equal(f.repo.list('tree_change_events', e => ['subsumeItem', 'restoreSubsumedItem'].includes(e.commandType)).length, 2);
+  f.asUser(); f.items.confirm(f.cmd({ itemId: original, version: 1 }, expected(original)));
+  const protectedChange = f.cmd({ ...subsume.input, version: 2 }, { ...expected(original), ...expected(broader) });
+  f.asModel('consolidation', [nodeId]);
+  assert.throws(() => f.items.subsume(protectedChange), { code: 'USER_PROTECTED' });
+  f.asUser(); f.items.subsume(protectedChange);
+  f.asModel('learning', [nodeId]);
+  assert.throws(() => f.items.restore(f.cmd({ ...undo.input, version: 2 }, expected(original))), { code: 'USER_PROTECTED' });
+  f.asUser();
+  f.tree.correctAssignment(f.cmd({ turnId, nodeIds: [f.repo.rootId()], sourceRefs: [] }, f.expected('tree_turns', turnId)));
+  assert.throws(() => f.items.restore(f.cmd({ ...undo.input, version: 2 }, expected(original))), { code: 'VERSION_CONFLICT' });
+});
+
+test('new signals bind to real user turns, share the store with legacy signals and use original goal exposure', t => {
+  const f = fixture(t), nodeId = f.create('真正的目标'), wrongGoal = f.create('另一个目标'), child = f.create('目标内的步骤', nodeId);
+  const service = new EpisodeSignals({ repository: f.repo, resolveSource: f.items.resolveSource });
+  const turns = ['又理解错了', '重新拉回原目标', '没有背景记录', '旧格式轮次'].map(words => {
+    const ref = f.source(words);
+    const { turnId } = f.tree.applyAttribution(f.attribution([{ action: 'continue', nodeId }], { sourceRefs: [ref], userSourceRefs: [ref] })).result;
+    const turn = f.repo.get('tree_turns', turnId);
+    f.repo.command('fixtureSettleTurn', f.cmd({ turnId, sourceRefs: [ref] }), { kind: 'program', id: 'fixture' }, () => {
+      f.repo.save('tree_turns', { ...turn, status: 'settled', settledAt: f.repo.now() }, turn.revision);
+      return { turnId };
+    });
+    return { turnId, sources: [{ ...f.items.resolveSource(ref), id: digest(ref), ref }] };
+  });
+  const exposure = (turnId, selected, path, legacy = false) => {
+    const turn = f.repo.get('tree_turns', turnId), invocationId = digest(['fixture-main', turnId]), jobId = digest(['fixture-job', turnId]);
+    const input = { scope: { ancestorPaths: [path] } }, hash = digest(input), ledgerRequestId = digest(['fixture-ledger', invocationId]);
+    f.repo.command('fixtureMainExposure', f.cmd({ turnId }), { kind: 'program', id: 'fixture' }, () => {
+      if (legacy) f.repo.save('tree_jobs', { id: jobId, role: 'main', kind: 'main', scopeKey: turn.id, input, inputHash: hash, inputRevisionSet: {}, status: 'committed' });
+      f.repo.save('tree_invocations', { id: invocationId, jobId, role: 'main', nativeSessionId: turn.sessionId, nativeTurn: turn.nativeTurn,
+        ordinal: 1, modelConfigHash: hash, promptHash: hash, inputHash: hash, allowedTools: [], state: 'result_received', ledgerRequestId });
+      f.repo.save('tree_exposures', { id: digest(['exposure', invocationId]), invocationId: legacy ? ledgerRequestId : invocationId, role: 'main',
+        nodeIds: [selected], ...(legacy ? {} : { backgroundNodeIds: path }),
+        itemVersions: [], summaryVersions: [], renderedHash: hash, treeRevision: f.repo.meta().treeRevision, modelSessionId: turn.sessionId, boundaryIndex: 1 });
+      return {};
+    });
+  };
+  exposure(turns[0].turnId, child, [f.repo.rootId(), nodeId, child]);
+  exposure(turns[1].turnId, wrongGoal, [f.repo.rootId(), wrongGoal]);
+  exposure(turns[3].turnId, wrongGoal, [f.repo.rootId(), wrongGoal], true);
+  f.tree.moveNode(f.cmd({ nodeId: wrongGoal, parentId: nodeId, sourceRefs: [] }, f.expected('tree_nodes', wrongGoal)));
+  const job = { id: 'learning-job', role: 'learning', nodeIds: [nodeId], input: { turns },
+    inputRevisionSet: Object.assign({}, ...turns.map(turn => f.expected('tree_turns', turn.turnId))) };
+  const record = (category, index) => ({ category, turnId: turns[index].turnId, sourceId: turns[index].sources[0].id });
+  const old = f.signals.record(f.cmd({ eventId: 'legacy-message', subjectRefs: ['understanding-v1'], dimension: 'cooperation', subitem: 'understanding',
+    category: 'misread', polarity: 'negative', evidenceKind: 'language', sourceRefs: [turns[0].sources[0].ref], nodeIds: [nodeId], confidence: 1 })).result.signalId;
+  const original = f.repo.get('tree_signals', old), classifications = [record('misread', 0), record('pull_back', 0), record('pull_back', 1), record('pull_back', 3)];
+  const refs = { job, requestId: 'assessment-signals-request' }, written = service.recordCategories(classifications, refs);
+  assert.deepEqual(service.recordCategories(classifications, refs), written);
+  assert.throws(() => service.recordCategories(classifications.slice(1), refs), { code: 'IDEMPOTENCY_CONFLICT' });
+  assert.ok(service.recordCategories(classifications, { job, requestId: 'another-checkpoint' }).every(value => value.duplicate));
+  const rows = written.map(value => f.repo.get('tree_signals', value.signalId));
+  assert.deepEqual(rows.map(row => row.assessment), ['指令理解', '目标对齐', '目标追踪', '目标追踪']);
+  assert.ok(rows.every(r => r.format === ASSESSMENT_SIGNAL_FORMAT && r.nodeId === nodeId && !Object.hasOwn(r, 'subjectRefs')));
+  assert.deepEqual(rows.map(row => [row.turnId, row.sourceRefs[0]]), [0, 0, 1, 3].map(i => [turns[i].turnId, turns[i].sources[0].ref]));
+  assert.deepEqual(f.repo.get('tree_signals', old), original);
+  assert.deepEqual(effectiveSignals(f.repo), [original]);
+  assert.throws(() => service.recordCategories([record('approved', 2), record('pull_back', 2)], { job, requestId: 'no-exposure' }), { code: 'SIGNAL_EXPOSURE_REQUIRED' });
+  const wrongTurn = { ...record('approved', 1), sourceId: turns[0].sources[0].id };
+  assert.throws(() => service.recordCategories([wrongTurn], { job, requestId: 'wrong-turn' }), { code: 'SIGNAL_USER_REQUIRED' });
+  assert.throws(() => service.recordCategories([record('approved', 2)], { job: { ...job, nodeIds: [wrongGoal] }, requestId: 'wrong-goal' }), { code: 'SIGNAL_SCOPE' });
+  assert.throws(() => service.recordCategories([record('approved', 2)], { job: { ...job, inputRevisionSet: {} }, requestId: 'missing-revision' }), { code: 'EXPECTED_REQUIRED' });
+  assert.equal(f.repo.list('tree_signals').length, 5);
+});
 
 test('D01: 100 deliveries commit one attribution, receipt, link and event; changed input conflicts', t => {
   const f = fixture(t), command = f.attribution([{ action: 'create', name: '写作' }]); const first = f.tree.applyAttribution(command);
@@ -173,10 +310,14 @@ test('undo-create tombstones only an empty node; another turn keeps the node and
 
 test('all 27 persisted contracts round-trip; future-role identities retain uniqueness and malformed records roll back', t => {
   const f = fixture(t), nodeId = f.create('协议'); f.asModel('learning', [nodeId]);
-  const proposals = f.propose(nodeId, { understandings: [{ content: '理解', source: 'assistant_inferred', sourceRefs: [f.ref] }], methods: [method([f.ref])], supplements: [{ target: 'learning', text: short, sourceRefs: [f.ref], traitEvidence: [f.ref], universalStopgap: false }] });
+  const proposals = f.propose(nodeId, { understandings: [{ content: '理解', source: 'assistant_inferred', sourceRefs: [f.ref] }], methods: [method([f.ref])] });
+  const supplementId = historicalSupplement(f.repo, nodeId, [f.ref]);
   f.expose(nodeId, [...proposals.understandings.itemIds, ...proposals.methods.itemIds]);
   f.signals.record(f.cmd({ eventId: 'fixture-event', subjectRefs: ['answer'], dimension: 'cooperation', subitem: 'understanding', category: 'approved', polarity: 'strong', evidenceKind: 'language', sourceRefs: [f.ref], nodeIds: [nodeId], confidence: 1 }));
   f.asUser(); f.tree.setParameter(f.cmd({ name: 'retentionDays', scopeNodeId: nodeId, value: 10, sourceRefs: [] }));
+  const supplement = f.items.item(supplementId);
+  assert.throws(() => f.items.withdraw(f.cmd({ itemId: supplementId, version: 1, reason: '合成测试' }, f.expected('tree_items', supplementId))), { code: 'READ_ONLY_ITEM' });
+  assert.deepEqual(f.items.item(supplementId), supplement);
   const rows = futureRecords(nodeId, f.ref); f.repo.transaction(() => rows.forEach(([kind, row]) => f.repo.save(kind, row)));
   for (const kind of Object.keys(RECORD_FIELDS)) { assert.ok(f.repo.list(kind).length, kind); for (const row of f.repo.list(kind)) { validateRecord(kind, row); assert.ok(row.revision > 0); assert.equal(new Date(row.createdAt).toISOString(), row.createdAt); } }
   const before = f.repo.list('tree_learning_sessions');

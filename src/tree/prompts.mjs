@@ -1,4 +1,4 @@
-import { CONTRACT, CATEGORIES, ROLES, canonicalJson, count, digest, fail, jsonClone, validateRef } from './contracts.mjs';
+import { CONTRACT, LEGACY_CATEGORIES as CATEGORIES, ROLES, canonicalJson, count, digest, fail, jsonClone, validateRef } from './contracts.mjs';
 import { HOOK_RULES } from './items.mjs';
 import { learningCorrections, quotedSource, validateObservations } from './observations.mjs';
 import { CLUSTER_EVIDENCE, requireClusterReactions } from './cluster-evidence.mjs';
