@@ -223,3 +223,15 @@ test('new evidence restores a subsumed item without copying it or appending past
     applied.push(speech);
   }
 });
+
+test('a changed catalog revision invalidates frozen checkpoint evidence before a request is sent', async t => {
+  const f = learningFixture(t);
+  f.asModel('learning', [f.root]);
+  const [id] = f.propose(f.root, { understandings: [{ content: '原合成理解。', sourceRefs: [f.ref], source: 'user_expressed' }] }).understandings.itemIds;
+  await f.settle();
+  const job = f.reading.enqueue(f.root, 'node_leave'), item = f.repo.get('tree_items', id);
+  assert.equal(job.inputRevisionSet['tree_items:' + id], item.revision);
+  f.repo.transaction(() => f.repo.save('tree_items', { ...item, validation: 'supported' }, item.revision));
+  assert.throws(() => f.jobs.prepare(job.id), { code: 'JOB_STALE' });
+  assert.equal(f.jobs.get(job.id).invocationIds.length, 0);
+});

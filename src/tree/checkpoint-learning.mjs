@@ -92,13 +92,13 @@ export class CheckpointLearningService {
       turns: [], sources: [], catalog, knownItems: catalog.map(({ id, kind, nodeId, version }) => ({ id, kind, nodeId, version })),
       allowedIds: { nodeIds: ids, subjectIds: catalog.map(item => item.id), fileIds: [] }, changeReceipts: [],
       summary, episode, signalTypes: Object.entries(CATEGORIES).map(([type, detail]) => ({ type, ...detail })),
-      checkpoint: { base: node.learnedThroughTurnId ?? null, through: through.id } };
+      checkpoint: { base: node.learnedThroughTurnId ?? null, summaryId: node.currentSummaryId ?? null, through: through.id } };
     const trigger = { kind: 'learning_checkpoint', producerRole: 'program', reason, modelSourceTurnId: through.id };
     // UTF-8 bytes are an upper bound on text tokens for the configured
     // byte-pair encoders. Count the complete projected job plus its reply.
     const window = config.contextWindow ?? 128000, response = config.maxTokens ?? 8192;
     const budget = window - response - Buffer.byteLength(checkpointLearningPrompt) - 1024;
-    const revisions = {};
+    const revisions = Object.fromEntries(catalog.map(({ id }) => ['tree_items:' + id, this.repo.get('tree_items', id).revision]));
     for (const turn of pending) {
       const material = this.experience.material(turn);
       if (material.revokedRefs.length) fail('SOURCE_CHANGED', 'Checkpoint contains a withdrawn original');
@@ -122,9 +122,6 @@ export class CheckpointLearningService {
     const output = validateOutput('learning', raw, job.input), [nodeId] = job.nodeIds;
     const { checkpoint, turns, scope } = job.input, last = turns.at(-1).turnId;
     const current = this.builder.node(nodeId);
-    if ((current.learnedThroughTurnId ?? null) !== checkpoint.base ||
-        canonicalJson(this.repo.ancestors(nodeId).map(node => node.id)) !== canonicalJson(scope.ancestorPaths[0]))
-      fail('JOB_STALE', 'Checkpoint learning order or path changed');
     const itemSource = { kind: 'model', role: 'learning', id: job.id };
     const service = new ItemService({ repository: this.repo, resolveSource: this.resolveSource,
       context: () => ({ actor: itemSource, nodeIds: scope.ancestorPaths[0] }) });

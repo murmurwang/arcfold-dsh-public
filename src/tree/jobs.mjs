@@ -88,6 +88,13 @@ export class TreeJobs {
     if (retiredJob(job)) fail('JOB_STALE', 'This background job is no longer supported');
     if (job.invalidated || ['stale', 'cancelled'].includes(job.status)) fail('JOB_STALE', 'Job scope was invalidated');
     for (const [key, revision] of Object.entries(job.inputRevisionSet)) { const index = key.indexOf(':'); if (index < 1 || this.repo.get(key.slice(0, index), key.slice(index + 1))?.revision !== revision) fail('JOB_STALE', 'A frozen input revision changed'); }
+    if (job.role === 'learning' && job.input.outputProtocol === CHECKPOINT_LEARNING) {
+      const [nodeId] = job.nodeIds, node = this.repo.get('tree_nodes', nodeId), checkpoint = job.input.checkpoint;
+      if (!node || node.deleted || (node.learnedThroughTurnId ?? null) !== checkpoint.base ||
+          (node.currentSummaryId ?? null) !== checkpoint.summaryId ||
+          canonicalJson(this.repo.ancestors(nodeId).map(row => row.id)) !== canonicalJson(job.input.scope.ancestorPaths[0]))
+        fail('JOB_STALE', 'Checkpoint order, summary or path changed');
+    }
     const checked = this.assertSources(job.input.sources);
     if (checked?.then) fail('ASYNC_GUARD', 'Source recheck must be synchronous'); if (checked === false) fail('JOB_STALE', 'A frozen source changed or was withdrawn');
     if (digest(job.input) !== job.inputHash || digest(job.modelConfig) !== job.modelConfigHash || digest(job.prompt.text) !== job.promptHash) fail('JOB_CORRUPT', 'Frozen model input was altered');
