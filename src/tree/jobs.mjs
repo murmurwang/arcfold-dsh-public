@@ -4,8 +4,8 @@ import { compilePrompt, parseFinalOutput, outputBindings } from './prompts.mjs';
 import { recordKey } from './repository.mjs';
 import { modelView } from './model-view.mjs';
 import { MOVE_INVALIDATIONS } from './tree.mjs';
-import { CLUSTER_EVIDENCE } from './cluster-evidence.mjs';
 import { CHECKPOINT_LEARNING } from './checkpoint-prompt.mjs';
+import { REFLECTION_PROTOCOL } from './reflection-prompt.mjs';
 
 export const ROLE_LIMITS = Object.freeze({ main: 8192, attribution: 2048, learning: 8192, consolidation: 8192, verification: 8192, script_writer: 8192 });
 export const WRITER_TOOLS = Object.freeze(['writer_read', 'writer_list', 'writer_search', 'writer_put', 'writer_probe', 'writer_finish']);
@@ -18,10 +18,6 @@ export function learningCorrectionIntent(job) {
 }
 export function retiredJob(job) {
   return !ROLES.includes(job.role) || Boolean(job.input?.sourceRecheck && job.input.knownItems?.some(item => item.kind === 'supplement'));
-}
-export function needsClusterEvidenceRecheck(job) {
-  return job.role === 'verification' && job.status === 'validated' && job.error?.code === CLUSTER_EVIDENCE &&
-    !job.clusterEvidenceRecheck && !!(job.nativeLogRef && job.eventsHash && job.rawMessage && job.resultHash === digest(job.rawMessage));
 }
 export const CONTEXT_REJECTED = 'CONTEXT_WINDOW_EXCEEDED';
 export const LEARNING_PROVIDER_ERROR = 'LEARNING_PROVIDER_ERROR';
@@ -64,7 +60,7 @@ export function movedLearning(job) {
 const priority = { attribution: 0, script_writer: 1, learning: 2, consolidation: 3, verification: 4, main: 0 };
 const triggers = {
   main: ['user_turn'], attribution: ['human_input'], learning: ['learning_checkpoint', 'settled_main_turn', 'assignment_correction'],
-  consolidation: ['threshold', 'leave_timeout', 'node_complete'], verification: ['window', 'cluster', 'stagnation', 'assignment_correction'],
+  consolidation: ['threshold', 'leave_timeout', 'node_complete'], verification: ['signal_reflection', 'assignment_correction', 'window'],
   script_writer: ['explicit_script_request', 'learned_script_request'],
 };
 export function freezeModelConfig(role, value) {
@@ -101,6 +97,11 @@ export class TreeJobs {
           canonicalJson(this.repo.ancestors(nodeId).map(row => row.id)) !== canonicalJson(job.input.scope.ancestorPaths[0]))
         fail('JOB_STALE', 'Checkpoint order, summary or path changed');
     }
+    if (job.role === 'verification' && job.input.outputProtocol === REFLECTION_PROTOCOL) {
+      const node = this.repo.get('tree_nodes', job.nodeIds[0]);
+      if (!node || node.deleted || canonicalJson(node.reflectedThroughSignal ?? null) !== canonicalJson(job.input.reflection.base) ||
+          this.repo.meta().treeRevision !== job.input.scope.treeRevision) fail('JOB_STALE', 'Reflection order or scope changed');
+    }
     const checked = this.assertSources(job.input.sources);
     if (checked?.then) fail('ASYNC_GUARD', 'Source recheck must be synchronous'); if (checked === false) fail('JOB_STALE', 'A frozen source changed or was withdrawn');
     if (digest(job.input) !== job.inputHash || digest(job.modelConfig) !== job.modelConfigHash || digest(job.prompt.text) !== job.promptHash) fail('JOB_CORRUPT', 'Frozen model input was altered');
@@ -123,6 +124,9 @@ export class TreeJobs {
           fail('JOB_TRIGGER', 'A correction checkpoint requires the original user correction intent');
       }
     } else if (role === 'learning' && (trigger.kind === 'settled_main_turn' ? trigger.producerRole !== 'main' || trigger.status !== 'settled' : trigger.actorKind !== 'user')) fail('RECURSIVE_JOB', 'Learning requires settled main experience or a trusted user correction');
+    if (role === 'verification' && trigger.kind === 'signal_reflection' &&
+        (trigger.producerRole !== 'program' || input.outputProtocol !== REFLECTION_PROTOCOL || nodeIds.length !== 1 || !input.signals?.length))
+      fail('JOB_TRIGGER', 'Signal reflection requires one host-owned goal and its frozen signals');
     if (role === 'learning' && nodeIds.length !== 1) fail('JOB_SCOPE', 'Each learning job belongs to one node');
     const id = digest(['model_job', role, key]), prompt = compilePrompt(role, input.outputProtocol), modelConfig = freezeModelConfig(role, config);
     const envelope = { ...jsonClone(input), inputVersion: CONTRACT, role, jobId: id, trigger: jsonClone(trigger) };
@@ -134,7 +138,7 @@ export class TreeJobs {
     let priorCheckpoints = [], refreeze = false;
     if (existing) {
       if (existing.specificationHash === specificationHash) return existing;
-      if (input.outputProtocol !== CHECKPOINT_LEARNING) fail('JOB_IDENTITY_CONFLICT', 'A job key cannot be reused with different frozen input or configuration');
+      if (![CHECKPOINT_LEARNING, REFLECTION_PROTOCOL].includes(input.outputProtocol)) fail('JOB_IDENTITY_CONFLICT', 'A job key cannot be reused with different frozen input or configuration');
       if (existing.status !== 'stale' || existing.submittedAt || existing.invocationIds.length ||
           this.repo.list('tree_invocations', call => call.jobId === id).length) return existing;
       refreeze = true;
@@ -260,9 +264,9 @@ export class TreeJobs {
     return this.transition(id, 'result_received', { rawMessage: jsonClone(message), resultHash, nativeLogRef, eventsHash, resultReceivedAt: this.repo.now() });
   }
   validate(id) {
-    const job = this.get(id), recheck = needsClusterEvidenceRecheck(job);
-    if (!recheck && ['validated', 'committed', 'invalid_output', 'stale'].includes(job.status)) return job;
-    if (!recheck && job.status !== 'result_received') fail('RESULT_REQUIRED', 'Durable received output required');
+    const job = this.get(id);
+    if (['validated', 'committed', 'invalid_output', 'stale'].includes(job.status)) return job;
+    if (job.status !== 'result_received') fail('RESULT_REQUIRED', 'Durable received output required');
     let status, details;
     try {
       this.assertCurrent(job);
@@ -270,23 +274,11 @@ export class TreeJobs {
       status = 'validated';
       details = { validatedResult: parsed.result, outputEnvelope: { schemaVersion: CONTRACT, jobId: id, inputHash: job.inputHash, result: parsed.result }, rawHash: parsed.rawHash, rejectedItems: parsed.rejectedItems ?? [] };
     } catch (e) {
-      if (recheck && !['JOB_STALE', CLUSTER_EVIDENCE].includes(e.code)) throw e;
       status = e.code === 'JOB_STALE' ? 'stale' : 'invalid_output';
       details = { error: { code: e.code ?? 'OUTPUT_JSON', message: e.message, validationErrors: e.validationErrors ?? e.errors ?? [] }, rawHash: e.rawHash ?? digest(job.rawMessage),
         ...(e.rejectedItems ? { rejectedItems: e.rejectedItems } : {}) };
     }
-    if (!recheck) return this.transition(id, status, details);
-    // The old validation and apply error are durable. Recheck without
-    // reopening an invocation or permitting a generic validated -> invalid transition.
-    this.#command('recheckClusterEvidence', digest(['cluster-evidence-recheck', id]), { jobId: id, status }, { [recordKey('tree_jobs', id)]: job.revision }, () => {
-      this.#replace(job, {
-        clusterEvidenceRecheck: { previousError: job.error, previousRejectedItems: job.rejectedItems ?? [] },
-        error: null, ...details, status,
-        ...(status === 'invalid_output' ? { validatedResult: null, outputEnvelope: null } : {}),
-        ...(TERMINAL_JOBS.includes(status) ? { leaseOwner: null } : {}),
-      }); return { jobId: id, status };
-    });
-    return this.get(id);
+    return this.transition(id, status, details);
   }
   commit(id, applyResult = () => ({})) {
     const job = this.get(id); if (job.status === 'committed') return job;

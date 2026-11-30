@@ -1,9 +1,8 @@
 import { CONTRACT, CATEGORIES as ASSESSMENT_CATEGORIES, LEGACY_CATEGORIES as CATEGORIES, ROLES, canonicalJson, count, digest, fail, jsonClone, validateRef } from './contracts.mjs';
 import { HOOK_RULES } from './items.mjs';
 import { learningCorrections, quotedSource, validateObservations } from './observations.mjs';
-import { CLUSTER_EVIDENCE, requireClusterReactions } from './cluster-evidence.mjs';
-import { DomainError } from '../store.mjs';
 import { CHECKPOINT_LEARNING, CHECKPOINT_LEARNING_VERSION, checkpointLearningPrompt } from './checkpoint-prompt.mjs';
+import { REFLECTION_PROTOCOL, REFLECTION_VERSION, signalReflectionPrompt } from './reflection-prompt.mjs';
 
 export const PROMPT_VERSION = 'arcfold.tree.prompts/3.1.4';
 const str = (max = 2000, min = 0) => ({ type: 'string', minLength: min, pattern: '^[^\\u0000]*$', ...(max === null ? {} : { maxLength: max }) });
@@ -31,6 +30,9 @@ const checkpointSchema = obj({
   changes: arr(obj({ targetId: id('item'), targetVersion: num(1), mark: en(['changed', 'invalid']), content: str(2000, 1), sourceIds: sources })),
   summary: obj({ oneLine: str(60), status: str(2000), next: str(2000), pending: arr(str(2000), 100) }),
 });
+// Reject individual invalid entries while applying a reflection. A valid
+// neighboring fix can still be committed and retains its own source receipt.
+const reflectionSchema = obj({ attributions: arr({}, 400), fixes: arr({}, 100), notes: arr({}, 100) });
 const hook = union(...Object.entries(HOOK_RULES).map(([moment, rule]) => obj({ moment: literal(moment), conditions: arr(obj({ field: en(rule.fields), op: en(['equals', 'contains', 'not_contains', 'starts_with', 'ends_with']), value: union(str(512), { type: 'boolean' }) }), 16), action: en(rule.actions), message: str(80) })));
 const scriptRequest = obj({ purpose: str(2000, 1), evidence, files: arr(id('file'), 20) });
 const expectation = obj({ category: en(CATEGORIES), change: en(['gone', 'less', 'more']), text: str(40, 1) });
@@ -188,10 +190,12 @@ function validateCheckpoint(value, envelope, human) {
   }
 }
 export function validateOutput(role, output, envelope) {
-  const schema = role === 'learning' ? learningSchema(output, envelope) : OUTPUT_SCHEMAS[role]; if (!schema) fail('OUTPUT_ROLE', 'This role has no structured auxiliary output');
+  const reflection = role === 'verification' && envelope?.outputProtocol === REFLECTION_PROTOCOL;
+  const schema = reflection ? reflectionSchema : role === 'learning' ? learningSchema(output, envelope) : OUTPUT_SCHEMAS[role]; if (!schema) fail('OUTPUT_ROLE', 'This role has no structured auxiliary output');
   const value = jsonClone(output), errors = []; check(schema, value, '$', errors);
   if (errors.length) { const e = new Error('Model output failed its closed schema'); e.code = 'INVALID_OUTPUT'; e.errors = errors; throw e; }
   if (!envelope || envelope.role !== role || !Array.isArray(envelope.sources) || !Array.isArray(envelope.knownItems) || !envelope.allowedIds) fail('INPUT_CONTRACT', 'Frozen reference envelope required');
+  if (reflection) return value;
   references(schema, value, envelope);
   const source = id => envelope.sources.find(s => s.id === id), human = ids => ids.some(id => source(id)?.role === 'user' && source(id)?.origin === 'user');
   const item = (id, version) => { const i = envelope.knownItems.find(i => i.id === id); if (!i || i.version !== version) fail('OUTPUT_VERSION', 'Output refers to an old or unknown version'); return i; };
@@ -319,65 +323,6 @@ export function validateOutput(role, output, envelope) {
       }
       for (const p of value.probes) if (p.itemId !== target.id || p.itemVersion !== target.version) fail('RECHECK_OUTPUT', 'Probe must bind the correction target');
       return value;
-    }
-    // These are existing production adoption rules. Reject them in the shared
-    // reader contract too, before a semantic runner can report acceptance.
-    const formatItems = value.formatFixes.filter(f => ['understanding', 'method'].includes(f.target));
-    const operationIds = [...value.operations.map(o => o.targetId), ...formatItems.map(f => f.id)];
-    const evaluationIds = value.verifications.map(v => v.methodId);
-    if (new Set(operationIds).size !== operationIds.length || new Set(evaluationIds).size !== evaluationIds.length || new Set(value.formatFixes.map(f => f.target + ':' + f.id)).size !== value.formatFixes.length) fail('DUPLICATE_REVIEW', 'One operation, format correction and evaluation per target in a window');
-    if ([...value.proposals.understandings, ...value.proposals.methods].filter(p => p.origin === 'routine').length > 1) fail('ROUTINE_LIMIT', 'Routine reflection proposes at most one item');
-    for (const op of value.operations) {
-      const i = item(op.targetId, op.targetVersion); if (i.userProtected && op.op !== 'support') fail('OUTPUT_PROTECTED', 'User-protected content cannot be changed by a model');
-      if (op.op === 'promote' && !ancestor(i.nodeId, op.detail.toNodeId)) fail('OUTPUT_PROMOTION', 'Promotion only goes to ancestors');
-      if (op.op === 'demote' && (!(i.originChain ?? [i.originNodeId]).includes(op.detail.toNodeId) || !ancestor(op.detail.toNodeId, i.nodeId))) fail('OUTPUT_DEMOTION', 'Demotion needs a recorded origin chain');
-      if (op.op === 'merge') { const other = item(op.detail.targetId, op.detail.targetVersion); if (other.userProtected || other.id === i.id || other.nodeId !== i.nodeId || other.kind !== i.kind) fail('OUTPUT_MERGE', 'Invalid merge target'); }
-    }
-    for (const v of value.verifications) {
-      const method = item(v.methodId, v.methodVersion);
-      if (method.kind !== 'method') fail('OUTPUT_METHOD_KIND', 'Method evaluations cannot target an understanding');
-      const opportunities = new Set(v.evidence.filter(id => (envelope.allowedIds.opportunitySourceIds ?? []).includes(id))).size;
-      if (v.opportunityCount > opportunities || v.opportunityCount === 0 && v.result !== 'unclear') fail('OUTPUT_OPPORTUNITY', 'No observed opportunity cannot count as achieved or failed');
-      // The reader protocol must reject the same incomplete repair as the
-      // domain service, before a generic harness can label it committed.
-      if (v.result === 'not_met' && requiresMethodRepair(envelope, method) &&
-          !value.operations.some(o => o.targetId === method.id && o.op !== 'support') &&
-          !value.formatFixes.some(f => f.target === 'method' && f.id === method.id)) fail('REPAIR_REQUIRED', 'An own unprotected failed method requires an explicit repair operation');
-    }
-    for (const c of value.clusters) {
-      if (!(envelope.allowedIds.clusters ?? []).some(i => i.id === c.clusterId && i.version === c.clusterVersion)) fail('OUTPUT_VERSION', 'Cluster revision changed');
-      const cluster = envelope.clusters?.find(i => i.id === c.clusterId && i.revision === c.clusterVersion);
-      if (!Array.isArray(cluster?.episodes)) fail('INPUT_CONTRACT', 'Verification requires the frozen episodes of the exact cluster revision');
-      requireClusterReactions(cluster.episodes, c.evidence.map(id => source(id).ref));
-    }
-    for (const p of value.probes) item(p.itemId, p.itemVersion);
-    for (const f of value.formatFixes) {
-      if (['understanding', 'method'].includes(f.target)) { if (item(f.id, f.version).userProtected) fail('OUTPUT_PROTECTED', 'Format fixes cannot bypass protected content'); }
-      else if (!(envelope.allowedIds[f.target === 'name' ? 'nodeVersions' : 'summaryVersions'] ?? []).some(v => v.id === f.id && v.version === f.version)) fail('OUTPUT_VERSION', 'Node and summary format fixes require an exact supplied version');
-      if (f.target === 'summary') for (const decision of f.fixed.decisions) if (decision.by === 'user' && !human(decision.sourceIds)) fail('USER_SOURCE_REQUIRED', 'A reported user decision requires a real user source');
-    }
-    for (const [partition, proposals] of Object.entries(value.proposals)) for (const proposal of proposals) {
-      if (proposal.origin.startsWith('cluster:')) {
-        if (value.clusters.find(c => c.clusterId === proposal.origin.slice(8))?.verdict !== 'common') fail('CLUSTER_PROPOSAL', 'Cluster proposals require a common diagnosis in this same output');
-        if (partition === 'understandings' && proposal.source !== 'assistant_inferred') fail('CLUSTER_INFERENCE', 'A synthesis of episodes is an inference');
-      }
-      if (proposal.origin === 'missed' && !value.missed.length) fail('MISSED_PROPOSAL', 'Missed proposal requires a recorded gap');
-    }
-    const reviewActions = [...value.operations, ...formatItems.map(f => ({ op: 'rewrite', targetId: f.id, targetVersion: f.version }))];
-    if (reviewActions.length || value.verifications.length) {
-      if (!Array.isArray(envelope.exposures) || !Array.isArray(envelope.effects) || !Array.isArray(envelope.reviewNodeIds) || !Array.isArray(envelope.trace)) fail('INPUT_CONTRACT', 'Verification requires its actual frozen exposure and effect view');
-      const exposed = (id, version) => envelope.exposures.some(e => !e.revoked && e.itemVersions.some(v => v.itemId === id && v.version === version));
-      for (const evaluation of value.verifications) {
-        if (!exposed(evaluation.methodId, evaluation.methodVersion)) fail('METHOD_NOT_EXPOSED', 'Only an active method actually in main input can be evaluated');
-        const eligible = envelope.effects.filter(e => e.itemVersions.some(v => v.itemId === evaluation.methodId && v.version === evaluation.methodVersion)).flatMap(e => e.input.map(s => s.id));
-        if (evaluation.opportunityCount > 0 && evaluation.opportunityCount !== new Set(evaluation.evidence.filter(id => eligible.includes(id))).size) fail('OPPORTUNITY_BINDING', 'Claimed opportunities must match distinct actual exposed user inputs for this method');
-      }
-      for (const op of reviewActions) {
-        const target = item(op.targetId, op.targetVersion);
-        if (!exposed(target.id, target.version)) fail('EXPOSURE_REQUIRED', 'Repair must bind an actual main exposure');
-        if (!envelope.reviewNodeIds.includes(target.nodeId) && !['support', 'demote'].includes(op.op)) fail('ANCESTOR_EVIDENCE_ONLY', 'Local feedback may only support an ancestor or demote it to a recorded origin');
-        if (op.op === 'harden' && (target.kind !== 'method' || op.stage !== 'use' || envelope.trace.find(t => t.id === target.id)?.inputMode === 'directory_only' || !op.detail.hooks.length && !op.detail.scriptRequests.length)) fail('HARDEN_EVIDENCE', 'Hardening requires actual instructions in input, a use-stage failure and a concrete component');
-      }
     }
   }
   if (role === 'script_writer') for (const file of value.files) if (!/^[^/\\]+(?:\/[^/\\]+)*\.mjs$/.test(file.name) || file.name.split('/').some(p => ['.', '..'].includes(p))) fail('OUTPUT_ARTIFACT_PATH', 'Writer files must be relative .mjs paths');
@@ -531,12 +476,6 @@ export function parseFinalOutput(role, message, envelope) {
             }
           }
         }
-        if (role === 'verification') {
-          const { proposals, ...sections } = result;
-          const issue = rejectedItems.find(i => i.code === CLUSTER_EVIDENCE);
-          if (issue && !Object.values({ ...sections, ...proposals }).some(items => items.length))
-            throw Object.assign(new DomainError(issue.code, issue.message), { rejectedItems });
-        }
         if (!rejectedItems.length) reject('$', error);
         return parsedResult(raw, result, rejectedItems, envelope);
       }
@@ -583,28 +522,30 @@ const common = `你在 Arcfold 的一个固定环节工作。输出只是建议�
 // Field-level guidance follows the generic shape, where the model chooses
 // output values. These examples explain the design boundary, not a heldout.
 const fieldGuidance = {
-  verification: `填写operations时，同一targetId最多一项。需要rewrite或harden时，把全部依据放进该修正，不另加support；formatFix也不能与操作重复处理同一条。proposals中origin=routine的理解和方法合计最多一项，其余候选不输出。
-support表示这份证据支持条目的内容，不表示“把任何证据附在这里”。用户反对受保护内容时，只填probes，operations留空；无关原文也不能用于support。来源角色由宿主给定，不因用户用第三人称、概括转述或描述合成例子，就自行把真实用户来源降为程序/非原话。
-每个方法先仅用effects.input对照situation数适用机会，再用answer和feedback判断结果。输入已提出适用任务、反馈却在谈另一件事时，机会仍在，只是结果unclear。没有评价不能把已出现的机会改成0。
-每份效果证据还须对应当前方法的实际做法和预期：同一轮、同一目标或同在窗口里，不等于关于同一方法。不能把另一个讲解/写作/操作做法的失败借给现有方法，再把现有方法改成那个新做法；当前方法缺相关效果证据就unclear。问题簇可以独立形成有依据的新方法，不需要为此先判某个现有方法失败。
-检验旧理解时先区分时间关系：用户承认原来如此、现在改变，才是mark_changed；用户否认从前有过那个意思、指出旧理解读错，是旧理解不成立，应mark_invalid并在proposals保留用户这次澄清的真实意思，或rewrite成正确意思。后一种不能写成用户曾持有旧观点。现有条目与分类标签只是待检判断，不能用它们反证用户原话；不凭标签或编号确定语义。
-clusters中category是既有分类留下的线索，不是本轮已经核实的事实。新方法的expectedEffect.category须重新按原话的反馈含义选择；用户没听懂与用户指出意思被读错是两种反馈，不因旧簇名相同就沿用。来源的role/origin、版本和实际调用记录由宿主确定；语义分类与旧推断不具有同等证明力。
-最后单独检查proposals，不因有空位就补齐。一次做法有效的反馈由verifications/support承接，不再改写成“用户偏好这种做法，因此都会有效”的理解；这同时避免重复已有方法的依据。新理解须有额外的事实、取舍或处境依据。多次经历与对照支持的有限推断仍可保留，明确其观察范围。
-当前要处理的材料、动作和交付要求已经在本轮任务与原件中；把它改写成“用户本次的目标是……”不产生新的理解，不填入proposals.understandings。包含引文的分析任务同样如此。probes只列与该条判断确有关系的未决问题；两句话一概括一具体、或谈不同对象时，不据此声称矛盾。称其矛盾须指出同一对象、同一时间、同一含义上无法同时成立的原话。
-所有origin的提议都受同一来源与范围约束，missed不是扩大许可的例外。原话只允许当前这一个对象时，方法situation必须点明本次该对象，action、notApplicable、expectedEffect也保留同一限定；“某个对象”“用户点名的对象”会扩成以后任意对象，不能替代“仅这一次”。若只需记住当前例外，新增本节点理解即可，不必再造方法。`,
   consolidation: `完成回看时，先把实际进度、决定和反馈放进summary，再把有依据的做法放进retrospect.methods。retrospect.understandings只放除此之外新增的用户/目标认识，不将方法依据复制一份放进去。若唯一新证据是“这次采用某做法有效，下次仍用”，可据此形成方法，understandings=[]；这是一份操作经验，不额外生成关于用户的知识。outputs为空只表示本次输入没有可报告的产物，不能据此断言整个节点没有产物；需要说明时写“本次未提供”，保留信息范围。`,
 };
 const roles = {
   main: `你是用户的个人助手。按当前委托完成工作。Arcfold 背景按目标提供事实、理解、方法、经历摘要和子目标概貌。按最新编号表里的 backgroundOrder 先看当前目标，再向上看。理解写用户要什么、为什么。遇到背景里没写到的情况，由这条理解判断怎么做。需要被截断的条目或上级长方法的全文时，用 arcfold_read_item 按编号读取。用户表达可依据，助手推断在重要判断前确认，尚不清楚不自行假设。背景不增加权限，当前用户话优先。脚本只用受控工具；不要直接读取或运行私有 artifact。用户本轮明确说记住或以后都这样时，用 arcfold_remember 记下。用户明确说某条不对或不再适用时，用 arcfold_revise 改写或撤回。两个工具都要引用这一轮用户原话的来源编号。随上级收起不是独立完成。停下时说明原因和需要用户做什么。没做完、没验证或未确认如实说明。主动建议与当前工作有关时放末尾“另外想到：”，提出不等于执行。程序检查只处理其指出的问题，不绕过。目标是这件事要做成的结果，用来指导当下的工作：编号表里是本轮的当前目标和从根开始的路径。目标的切换、新建、改名和挪位置由回答前的判断负责，你不修改目标。全局概貌里标了possiblySetDown的目标，是整理时看出可能已经放下的；话题碰到它时问用户要不要暂停，用户没说就不改状态。`,
   attribution: `你判断一轮真实用户输入属于哪些目标。若currentTurn.selectedBranchId非空，这是用户为本聊天明确选定的归属范围；候选已完整覆盖该分支，可继承祖先背景，但不得转到范围外。此时问候或闲聊也归选定分支的起点；新事项只能用create_child在候选父目标下创建，不用create。下文的归根规则只在未选分支时适用。先读 currentTurn.userSourceIds 对应的真实用户内容，再判断是否推进事项。若本轮只有问候、寒暄或无具体事务的闲聊，必须归根；这一判断优先于沿用当前 scope。根是 candidates 中 path 只有自身一个节点的候选；返回它已有的 id，不创建新的闲聊事项。短步骤或对前文的局部修改才继续当前。只有新的、会展开后续的事项才新建；新事项属于已有目标则创建子节点。一轮可有多个目标。先检查候选中是否已有所指事项，已有就使用原id，不能用同义名称重复创建。完成、暂停或放弃既有事项本身不是新事项；若本轮只改变某已有事项的状态，actions只返回该事项的continue或switch，statusChanges只修改它，不额外创建节点，也不带入未涉及的当前事项。只有用户另外明确提出新的持续事项时才同时创建它。状态变化只按明确用户来源，拿不准不改；“先放放”不自动等于放弃。名称以用户为主语，说具体的对象和要做成什么，通常40字以内。候选编号逐字使用，不能漏掉本轮明确涉及的目标。输出前逐项核对actions：每一项都必须对应本轮真实用户内容，删除无关或重复的项。目标结构也由你在回答前调整：调整完才给主助手放背景，主助手自己不改目标，所以会影响本轮背景的调整必须在这一轮做。依据是本轮真实用户内容和sources里上一轮的回答；上一轮回答里才说清的新结构，这一轮就调整。actions按顺序执行。move：某个候选目标其实属于另一个进行中的候选目标，例如用户把它说成另一件事的一部分，或candidates的path显示它挂错了上级；nodeId填要挪的目标，parentId填新上级，挪的是原目标，经历、条目和下级跟着走。rename：同一个结果有了更准确的说法时改写nodeId的名字；同一结果下换做法或步骤（先讨论再写、先盘点再改稿）不改名。add_parent：讨论里出现了nodeId之上更上层的目标，就在它和它原来的上级之间加一层名为name的目标，本轮挂到新上层。move和rename只调整树，不决定本轮归哪里，actions里仍须有continue、switch、create、create_child或add_parent指明本轮目标。结构调整的依据须是用户说出的结果或用户认可的内容，只是助手对下一步的理解不算，拿不准就不调整。不挪根、不改根的名字，不挪到自己或自己的下级下面，新上级须是进行中的目标；选定分支时，不对分支起点用move或add_parent。每个结构动作的reason用一句话写依据，用户会在目标面板上看到。`,
   consolidation: `整理本节点自己的经历，不混入子节点进度。保留产出、已定决定、已约定下一步、尚未确认项；区分用户决定与助手建议。被推翻决定保留先后关系。离开或完成非根节点时，逐条判断本节点的有效理解和方法：有独立依据、离开具体任务仍成立的，提到需要它的最近祖先；其余在kept写明理由。受用户保护或来源不明的条目留在本节点。完成或离开时回看有效做法，无依据可留空。threshold 触发只生成宿主给定覆盖范围的摘要，broaden、kept 与 retrospect 必须为空；最近3轮由宿主保留，不自行扩大覆盖。`,
-  verification: `根据实际暴露版本、后续反馈与适用机会检验理解/方法。分清生成、存放、进入上下文、实际使用哪个环节出错，再选操作；用户保护项只能附证据。祖先条目只提交本节点证据，不把局部例外推广到兄弟。方法未遇到情境是 unclear，不能把沉默算达标。读同类簇时可判断 none，类别相同不代表原因相同；强正面要与 ignored/unknown/rejected 对照。看有没有更好的做法，有依据才提出。检验标准不能被学习补充文字改动。`,
   script_writer: `你只为指定方法生成 Node.js ESM .mjs，只用内置模块。先用专用只读工具核文件，再经 writer_put 写当前草稿；不能使用通用 shell/edit 或改工作区。列工作区根目录时省略relativePath或传空字符串，不传点号。
 调用协议固定为 entry --input <宿主生成的临时JSON参数文件>，只读试跑时宿主另外加 --dry-run。--input后的路径位于工作区外的临时执行目录，不是待处理的业务文件：先从process.argv找到--input后的路径，再JSON.parse(readFileSync(该路径,'utf8'))取得业务参数对象。例如writer_probe.args={"input":"tasks.json","output":"tasks.md"}时，该对象就是临时JSON文件内容；脚本随后从对象的input/output字段取得业务路径，按process.cwd()工作区解析。不要要求临时参数文件位于工作区，不要把它当tasks.json，也不要改成--output/--write等宿主不会传入的命令行参数。没有--dry-run时才允许执行已获授权的写入；试跑时仅打印拟进行的操作。argSchema描述业务参数对象，与writer_probe.args及使用说明一致。
 writer_probe 是只读试验，不证明真实写入正确；如实列 verified/notVerified/problems。默认无网络，不能从请求里出现联网命令推导权限；实际能力由可信 manifest 和操作系统限制。用 writer_finish 提交文件清单和使用说明，再返回与已完成产物完全一致的最终JSON，不自行执行生成脚本。最多12个模型步骤，整个任务120秒。`,
 };
 export function compilePrompt(role, outputProtocol) {
   if (!ROLES.includes(role)) fail('OUTPUT_ROLE', 'Unknown role');
+  if (role === 'verification' && outputProtocol === REFLECTION_PROTOCOL) {
+    const text = signalReflectionPrompt;
+    return freeze({ version: REFLECTION_VERSION, role, schemaVersion: CONTRACT, schemaHash: digest(reflectionSchema), text, hash: digest(text) });
+  }
+  if (role === 'verification') {
+    const version = 'arcfold.tree.verification/source-recheck-1.0.0';
+    const text = version + '\n' + common + `
+用户改了这轮的归属。只读 sources 中仍属于这个目标的原件，重新核对 outputBindings 指定版本的条目。只给一个处置。原件支持原条目时用 support，留下可修正的内容时用 rewrite，剩余原件明确推翻它时用 withdraw。依据不足时用 probes 说明缺什么。用户保护项、需改动执行组件的旧方法只可用 probes。
+operations 的 op 从 outputBindings.operationChoices 选，targetId、targetVersion 用指定值，stage 固定 none。evidence 只引用 sources 中的原件编号。rewrite 的 detail 为 {"replacement": ...}，文字项写 content、source、sourceIds，方法保留组件不动。替换与操作引用同一批原件。不改目标和适用范围。
+只返回 JSON {"operations":[],"missed":[],"verifications":[],"formatFixes":[],"clusters":[],"proposals":{"understandings":[],"methods":[]},"probes":[]}。仅填写 operations 或 probes 的其中一项。probe 写 itemId、itemVersion、what、evidence。`;
+    return freeze({ version, role, schemaVersion: CONTRACT, schemaHash: digest(OUTPUT_SCHEMAS.verification), text, hash: digest(text) });
+  }
   if (role === 'learning' && outputProtocol === CHECKPOINT_LEARNING) {
     const prompt = checkpointLearningPrompt;
     return freeze({ version: CHECKPOINT_LEARNING_VERSION, role, schemaVersion: CONTRACT, schemaHash: digest(checkpointSchema), text: prompt, hash: digest(prompt) });
@@ -628,44 +569,34 @@ categories 判断本轮用户原话的反馈类别，仅从 ${CATEGORIES.join('�
 changes 每项为 {"targetId":"已有理解编号","targetVersion":1,"mark":"changed","scope":"local","content":"新的理解","quote":{"sourceId":"本轮用户来源编号","text":"逐字原话"}}。developments 每项为 {"targetId":"已有理解编号","targetVersion":1,"content":"推进后的理解","source":"assistant_inferred","basis":"本轮推动变化的内容","sourceIds":["本轮来源编号"]}。method 为 {"kind":"collaboration","short":{"situation":"何时适用","action":"怎么做","basis":"依据","notApplicable":"何时不适用"},"long":null,"expectedEffect":{"category":"类别","change":"gone、less或more","text":"预期反馈变化"},"sourceIds":["本轮用户来源编号"]}。没有可学的内容就输出空数组和 null。`;
     return freeze({ version, role, schemaVersion: CONTRACT, schemaHash: digest(OUTPUT_SCHEMAS.learning), text, hash: digest(text) });
   }
-  const schema = OUTPUT_SCHEMAS[role] ?? null, version = role === 'attribution' ? 'arcfold.tree.attribution/3.1.6' : role === 'verification' ? 'arcfold.tree.verification/3.1.16' : role === 'consolidation' ? 'arcfold.tree.consolidation/3.1.12' : role === 'script_writer' ? 'arcfold.tree.script_writer/3.1.7' : role === 'main' ? 'arcfold.tree.main/4.0.0' : PROMPT_VERSION;
+  const schema = OUTPUT_SCHEMAS[role] ?? null, version = role === 'attribution' ? 'arcfold.tree.attribution/3.1.6' : role === 'consolidation' ? 'arcfold.tree.consolidation/3.1.12' : role === 'script_writer' ? 'arcfold.tree.script_writer/3.1.7' : role === 'main' ? 'arcfold.tree.main/4.0.0' : PROMPT_VERSION;
   const binding = schema ? '\n编号必须按类型核对：evidence、sourceIds、sourceId只能用sources中原件的id；不能用turnId、windowId、exposureId、条目id、repairId或自编标签替代来源。targetId等条目引用只用knownItems的id和对应version；节点引用只用allowedIds.nodeIds。不能因为编号出现在输入某处，就把它放入任意引用字段。没有对应证据就不生成该项。' : '';
-  const roleChecks = role === 'consolidation' ? '\n先读trigger.reason选择本次允许的输出：threshold时只填写summary，broaden=[]，kept=[]，retrospect={"understandings":[],"methods":[]}；node_leave、leave_timeout或node_complete时填写摘要，对outputBindings.scopeReviewItemIds逐条选择broaden或kept，并回看有原话依据的新理解或方法；threshold和node_complete时setDown为null。进度、产出和本轮动作只放summary，不把它们重复存成理解。summary.next只写用户已约定的下一步；助手提议和待确认项放pending。不能从“保留草稿”推断用户决定暂停推进。' : role === 'verification' ? '\n先检查本次是否有sourceRecheck。有时用户把一条原话改归其他目标，原条目由多条原话形成，仍需按留下的证据复核；此时不是下面的常规效果检验。sources只含仍属于本目标的依据，knownItems中旧内容是待核主张，不能自己证明自己，也不能补回已移走的原文。只处理指定条目，operations或probes合计恰好一项，其余所有数组为空（proposals保留两个空数组）。证据仍完整支持原内容时support；只支持更窄的理解/纯文字方法时rewrite，替代文字只用剩余依据；已明确不再成立时withdraw；不足以判断时probe，说明缺什么。保护条目一律probe。补充做法需要改字，或带脚本方法需要改写时用probe，不能借复核增加/改动执行组件。operation.stage固定none；support会创建仅绑定所引剩余依据的新版本，不代表方法效果met；rewrite的sourceIds与evidence必须相同。不要留下空结果，也不要把归属调整自动算为模型生成错误。没有sourceRecheck时才做下面的常规检验。' : '';
-  const protocolChecks = role === 'verification' ? '\n每个新方法的expectedEffect须给出category、change、text，说明预期哪类反馈怎样变化；类别只能用固定枚举，不能以用户明确要求为由省略。只有输入trigger.directRequirement.category已由程序提供时，才可用null让宿主补齐。没有足够依据给预期效果时，不生成该方法。' + (role === 'verification' ? '\nproposals中origin表示本次提议来自哪种检查：常规检查填routine，漏做检查填missed，具体问题簇填cluster:<该簇id>；它不是节点归属，不得填nodeId。簇id只能来自输入allowedIds.clusters。输入把事件按反馈类别放在一起，只是待检查的候选，不表示此前有人已断言它们同因；不能把收到这个簇写成一次已经发生的错误或漏做。missed只列原文、实际结果或工具记录能证明已漏做的动作，没有这种证据就为空。' : '') : '';
+  const roleChecks = role === 'consolidation' ? '\n先读trigger.reason选择本次允许的输出：threshold时只填写summary，broaden=[]，kept=[]，retrospect={"understandings":[],"methods":[]}；node_leave、leave_timeout或node_complete时填写摘要，对outputBindings.scopeReviewItemIds逐条选择broaden或kept，并回看有原话依据的新理解或方法；threshold和node_complete时setDown为null。进度、产出和本轮动作只放summary，不把它们重复存成理解。summary.next只写用户已约定的下一步；助手提议和待确认项放pending。不能从“保留草稿”推断用户决定暂停推进。' : '';
   const evidenceChecks = {
     consolidation: '\n先按原文顺序区分四件事：已经发生的产出、说话人已作出的决定、仍是提议的动作、证据没有交代的部分。然后再填写摘要。decisions只收已经作出的决定；by=assistant不是收纳助手提议的许可，尚未被采纳的提议只放pending，并写明是谁提出。用户在前、助手提议在后而没有再回应时，不能虚构用户随后拒绝、推迟或同意该提议。status只说已知进度和明确状态，不补“等待批准继续”之类原文没有的控制条件。next没有已约定动作就留空，pending可以保留尚未核对的工作，不能因此宣称必须等用户批准。整理由离开或超时触发只是程序时机，不是用户暂停的决定。材料未拿到只说明尚未拿到，不推断是谁没有提供，也不转移获取材料的责任。用户明确确定以后沿用的做法属于已定约定，应保留为用户决定，不把其真实性或决定状态放回pending；实际效果只注明用户反馈，不冒充独立测得。每个带“已、仍、等待、同意、否认”的断言都检查其作者、时间和原文依据。未来行动的条件或许可顺序，只能作为约定保留，不能反推出条件目前尚未满足、相关工作尚未做过或对方已作出否定；当前事实必须另有原话或实际记录支持。',
-    verification: '\n分两步独立判断：先逐轮读effects.input，按方法的适用情境数实际机会；再读effects.answer、feedback及其他证据判断是否采用和有效。用户已经提出适用任务就是机会；没有后续效果评价时应保留该机会并判unclear，不能把“效果不明”折成机会0。反之，未提出适用任务时不因方法曾进入背景而计机会。usedTurns/exposureIds只表明输入或候选关联，不单独证明实际采用；opportunitySourceIds也须核对原文。解释与opportunityCount必须一致。处理用户纠正时逐句保留已经明确的事实：用户明确肯定另一选项时，不再把该选项写成尚待确认；未交代的更广范围仍可未知。',
   }[role] ?? '';
   const concreteBindings = schema ? '\n输入outputBindings由程序从本次输入计算，是下列通用格式在本次调用允许的具体选择；生成前先读它。空的编号列表表示该类输出必须为空，不能挪用别种对象。' : '';
-  const domainChecks = role === 'verification' ? '\nverifications只评估kind=method的条目，理解不能填进methodId。每个方法只用与它自己适用场景和预期直接相关的反馈，别的讲解方法成功不能证明当前方法met。当前节点未受保护的方法not_met时必须同时给出明确修正操作；单独报失败不完成检验。正常观点变化用mark_changed并按需新增当前事实，不用rewrite冒充旧推断错误；同一条不重复改写又新建。簇综合得到的理解必须标assistant_inferred、origin=cluster:<id>，不得把综合结论标成直接原话。只有本次clusters中同一簇被判为common时才能从它产生提议；verdict=none时不得有该簇origin的提议，也不得换成routine绕过。proposals始终是含understandings与methods两个数组的对象，不能为null；无提议用两个空数组。保护内容不改：可用probes记具体待核问题；support附证据只用于支持该条的证据，不能把反对写成支持。格式修正须确实看到原内容并证明不合规；未提供名称不能当名称缺失而重命名。' : role === 'script_writer' ? '\n请求里的业务目的不改变宿主固定协议；不要将作者私有脚本写到业务工作区，也不要自行添加apply/write等开关作为正常执行的额外前提。宿主加--dry-run时不写；正常调用按已授权业务参数执行。writer_finish的argSchema只支持工具说明列出的有限子集，不是任意JSON Schema；writePaths列真实业务输出文件，不列私有.mjs脚本。保存之后留出一次模型步骤返回最终JSON。' : '';
-  const claimChecks = ['consolidation', 'verification'].includes(role) ? '\n逐条区分三种依据：原件明确说已发生/未发生；原件明确要求以后怎样做；本次输入没有交代。第三种只能写“本次未提供，未知”，不能写“尚未取得、尚未核对、没有保存”等当前否定事实；要求以后避免某事也不证明它已经发生。这个区分同样适用于pending、diagnosis和reason，不只正文。user_expressed只能复述用户原话的意思，不能夹带因此建议用户怎样做、这次任务应该覆盖什么；建议与推断不得伪装用户已表达。' : '';
-  const actionChecks = role === 'verification' ? '\n本次outputBindings逐项给出不可变更的条目和失败后必须修复的方法。保护包括正文、适用范围、有效/变化/作废状态，不存在“只标记、不改正文”的例外；operations对这些条目只能support且证据须确实支持，不同意或矛盾仅记probes，不作mark_changed/mark_invalid/rewrite/withdraw或formatFix。verifications中若result=not_met且methodId在repairRequiredWhenNotMet内，必须在operations中引用同一方法的targetId/targetVersion并给修正。proposals.methods是新增方法，不能替代修正；另建同义方法会让旧方法继续生效。已有方法仍适用但执行不稳时，可用rewrite改写该方法的行动说明；有本工具确实能检查的条件才可harden增加有限组件，不能凭空造条件或将助手的检查责任交给用户。没有两次实际反馈就不能在basis中写“用户两次指出”。不要为了凑修正操作随意撤回用户仍需要的方法。' : '';
+  const domainChecks = role === 'script_writer' ? '\n请求里的业务目的不改变宿主固定协议；不要将作者私有脚本写到业务工作区，也不要自行添加apply/write等开关作为正常执行的额外前提。宿主加--dry-run时不写；正常调用按已授权业务参数执行。writer_finish的argSchema只支持工具说明列出的有限子集，不是任意JSON Schema；writePaths列真实业务输出文件，不列私有.mjs脚本。保存之后留出一次模型步骤返回最终JSON。' : '';
+  const claimChecks = role === 'consolidation' ? '\n逐条区分三种依据：原件明确说已发生/未发生；原件明确要求以后怎样做；本次输入没有交代。第三种只能写“本次未提供，未知”，不能写“尚未取得、尚未核对、没有保存”等当前否定事实；要求以后避免某事也不证明它已经发生。这个区分同样适用于pending、diagnosis和reason，不只正文。user_expressed只能复述用户原话的意思，不能夹带因此建议用户怎样做、这次任务应该覆盖什么；建议与推断不得伪装用户已表达。' : '';
   // Design 8.2/8.8 and prompt draft 0.1 apply to every role producing a
   // method or understanding, including completion retrospectives.
-  const knowledgeMeaning = ['consolidation', 'verification'].includes(role) ? '\n理解记录关于用户和这个目标的事实、取舍、看法、处境或分工，不记录当前动作、进度事件和AI操作经验。某个做法本次有效的反馈放摘要或方法依据，不单独复制成关于用户的理解。方法描述一类情境中的做法；短/长文字的适用范围和预期效果须一致，不把同一次许可扩成其他任务也通用，不把notApplicable里的情境当作预期改善对象。依据最多支持用户反馈的效果，不能宣称独立验证了因果。' : '';
-  const feedbackMeaning = ['consolidation', 'verification'].includes(role) ? '\n预期效果是在方法自己的适用情境里，希望哪种用户反馈怎样变化；category与change、text必须说同一件事。类别不是字面近似标签：not_understood=用户没听懂、要求换解释；misread=用户指出意思被读错；restart=用户要求回头梳理或换框架；repeated=用户再次交代已说过的背景或要求；overdone=用户指出多做；omitted=用户指出漏做；misreported=用户指出汇报与事实不符；redo=用户不接受成果并要求重做/撤回；proceeded=用户使用成果接着推进（弱支持）；approved=用户明确认可；adopted_proposal=用户采纳助手主动建议；confirmed_inference=用户证实既有助手推断。次数变化是该类反馈的减少/消失/增加，不是随便用一个带“确认”的类别表达已反馈效果。没有可对应的类别就不新建方法；摘要仍保留原事实与约定。' : '';
+  const knowledgeMeaning = role === 'consolidation' ? '\n理解记录关于用户和这个目标的事实、取舍、看法、处境或分工，不记录当前动作、进度事件和AI操作经验。某个做法本次有效的反馈放摘要或方法依据，不单独复制成关于用户的理解。方法描述一类情境中的做法；短/长文字的适用范围和预期效果须一致，不把同一次许可扩成其他任务也通用，不把notApplicable里的情境当作预期改善对象。依据最多支持用户反馈的效果，不能宣称独立验证了因果。' : '';
+  const feedbackMeaning = role === 'consolidation' ? '\n预期效果是在方法自己的适用情境里，希望哪种用户反馈怎样变化；category与change、text必须说同一件事。类别不是字面近似标签：not_understood=用户没听懂、要求换解释；misread=用户指出意思被读错；restart=用户要求回头梳理或换框架；repeated=用户再次交代已说过的背景或要求；overdone=用户指出多做；omitted=用户指出漏做；misreported=用户指出汇报与事实不符；redo=用户不接受成果并要求重做/撤回；proceeded=用户使用成果接着推进（弱支持）；approved=用户明确认可；adopted_proposal=用户采纳助手主动建议；confirmed_inference=用户证实既有助手推断。次数变化是该类反馈的减少/消失/增加，不是随便用一个带“确认”的类别表达已反馈效果。没有可对应的类别就不新建方法；摘要仍保留原事实与约定。' : '';
   const compact = {
     consolidation: `整理本节点自身经历，保留实际产出、用户已作决定、已约定的下一步和未确定事项，按发生顺序区分用户决定与助手建议。未被采纳的建议不是决定；未提供的内容保持未知。summary.oneLine是60字以内的一句话。
 先看summaryPlan.reason：threshold时只更新摘要，broaden、kept和retrospect为空。node_leave、leave_timeout或node_complete时，对outputBindings.scopeReviewItemIds里本节点自己的每条有效理解或方法各做一次判断：去掉这项具体任务后仍成立的，放进broaden，提到需要它的最近祖先；原来写的适用场景窄，不能单凭这点判定内容只在本节点成立。只在此处成立、缺乏推广依据、受用户保护或来源不明的，放进kept，用一句话说明留在此处的原因。根节点没有上级，不要求逐条判断。node_complete、node_leave或leave_timeout时回看这件事到目前为止是怎样推进的，把以后做类似的事值得沿用、且有原话依据的新认识或做法写进retrospect；进度和本轮动作不算认识。它会放到outputBindings.retrospectTarget指定的节点：完成时是上一级，离开时是本节点自己；isRoot为true时那里是所有事项共用的根节点，只写与具体任务无关的认识；没有就留空。node_leave或leave_timeout时，如果对话已经离开这个目标、它也没有用户约定的下一步，在setDown里写明理由和依据，表示可能已经放下；这只是提醒，不改状态；还有约定的下一步或拿不准时setDown为null。broaden的toNodeId只从outputBindings.broadenTargets中选。`,
-    verification: `检验已学内容在实际协作中的效果并就地修正。effects逐轮给出本轮输入放了哪些条目（itemVersions）、用户原话、助手回答和用户下一句；trace给出每个条目被用到的轮次、预期效果和进入输入的方式。先找信号：负面反馈类别、明确认可、采纳建议、确认推断；接受并推进只是弱支持；没回应既不是认可也不是反对。
-再判断出错环节，用operations修正：内容本身错了用rewrite并给新内容；原来就不成立用mark_invalid；以前成立、现在变了用mark_changed；放错节点用move，应给更多节点用promote，只适用于更小范围用demote；与另一条重复用merge；不该再进入输入用withdraw；方法进了输入却没做到，用harden在user_message时add_context，让助手收到用户消息时看到自查提醒。只有工具或文件条件能判断本轮漏做时，才用带条件的turn_end + continue；需要用户亲自处理的事才用remind_user；证据显示确实有用用support。stage写出错环节generate、store、enter或use，support写none。
-方法逐条写verifications：有适用机会且做到为met，有机会没做到为not_met，没有机会为unclear；opportunityCount只数evidence里真实的机会。repairTargets中的方法not_met时，必须在operations里给出修正它的操作。protectedItems是用户确认或修改过的，只能support，有冲突时用probes请用户确认。上级节点的条目只凭本节点证据只能support。
-应记住却没记下的认识写进missed。clusters中的共同问题判断common或none；common时可在proposals提出一条理解或方法，origin写cluster:簇编号；routine提案每次最多一条。如果输入有sourceRecheck，只对指定条目在operationChoices或probe中选一个处置。没有依据就留空，不为凑数而改。`,
   }[role];
   // Keep the emitted compact instructions versioned independently per role.
-  const effectiveVersion = compact ? `arcfold.tree.${role}/${role === 'consolidation' ? '5.1.0' : '5.0.1'}` : version;
+  const effectiveVersion = compact ? 'arcfold.tree.consolidation/5.1.0' : version;
   const conciseFormat = {
     consolidation: `JSON格式：{"summary":{"oneLine":"一句概况，60字以内","status":"当前进展","outputs":[],"decisions":[],"next":"已约定的下一步","pending":[]},"broaden":[],"kept":[],"retrospect":{"understandings":[],"methods":[]},"setDown":null}。setDown不为null时为{"reason":"为什么看起来已经放下","sourceIds":["来源编号"]}。decisions每项为 {"what":"已作决定","by":"user或assistant","when":"时间或本轮","sourceIds":["来源编号"]}；用户决定须引用用户原话。没有已约定下一步时next为空字符串。broaden每项为{"kind":"understanding","id":"条目编号","version":1,"toNodeId":"上级节点编号","reason":"为什么别处也需要","sourceIds":["来源编号"]}。kept每项为{"id":"条目编号","version":1,"reason":"只留在本节点的理由"}。retrospect的理解为{"content":"一句话","source":"assistant_inferred","sourceIds":["来源编号"]}；方法为{"kind":"collaboration","short":{"situation":"何时适用","action":"怎么做","basis":"依据","notApplicable":"何时不适用"},"long":null,"hooks":[],"scriptRequests":[],"expectedEffect":{"category":"类别","change":"less","text":"预期反馈变化"},"sourceIds":["来源编号"]}。`,
-    verification: `JSON格式：{"operations":[],"missed":[],"verifications":[],"formatFixes":[],"clusters":[],"proposals":{"understandings":[],"methods":[]},"probes":[]}。operation为 {"op":"rewrite","targetId":"条目编号","targetVersion":1,"stage":"generate","reason":"理由","evidence":["来源编号"],"detail":{"replacement":{"content":"新理解","source":"assistant_inferred","sourceIds":["来源编号"]}}}；方法的replacement与方法同格式。support、mark_invalid、mark_changed、withdraw的detail为{}；move、promote、demote为{"toNodeId":"节点编号"}；merge为{"targetId":"保留的条目编号","targetVersion":1}；harden为{"hooks":[{"moment":"user_message","conditions":[],"action":"add_context","message":"交付前核对结果"}],"scriptRequests":[]}。verification为{"methodId":"方法编号","methodVersion":1,"result":"met","observed":"看到的情况","opportunityCount":1,"evidence":["来源编号"]}。missed为{"what":"漏记的认识","evidence":["来源编号"]}；probe为{"itemId":"条目编号","itemVersion":1,"what":"待用户确认的事","evidence":["来源编号"]}；cluster为{"clusterId":"簇编号","clusterVersion":1,"verdict":"common","commonality":"共同点","evidence":["来源编号"]}。`,
   }[role];
-  const text = compact ? `${effectiveVersion}\n${common}${binding}\n${compact}\n\n${conciseFormat}` : `${version}\n${common}${binding}\n\n${roles[role]}${roleChecks}${protocolChecks}${evidenceChecks}${concreteBindings}${domainChecks}${claimChecks}${actionChecks}${knowledgeMeaning}${feedbackMeaning}${schema ? `\n\n只返回完整最终 JSON，不放在思考里。顶层只能有这些字段：${Object.keys(schema.properties).join('、')}。每个对象字段严格遵守以下同源校验规格：\n${role === 'verification' ? '规格中的$ref引用同一份$defs定义，按引用读取完整字段；最终结果不能包含$ref或$defs。\n' : ''}${canonicalJson(promptOutputSchema(role))}` : ''}${fieldGuidance[role] ? `\n\n${fieldGuidance[role]}` : ''}`;
+  const text = compact ? `${effectiveVersion}\n${common}${binding}\n${compact}\n\n${conciseFormat}` : `${version}\n${common}${binding}\n\n${roles[role]}${roleChecks}${evidenceChecks}${concreteBindings}${domainChecks}${claimChecks}${knowledgeMeaning}${feedbackMeaning}${schema ? `\n\n只返回完整最终 JSON，不放在思考里。顶层只能有这些字段：${Object.keys(schema.properties).join('、')}。每个对象字段严格遵守以下同源校验规格：\n${canonicalJson(promptOutputSchema(role))}` : ''}${fieldGuidance[role] ? `\n\n${fieldGuidance[role]}` : ''}`;
   return freeze({ version: effectiveVersion, role, schemaVersion: CONTRACT, schemaHash: digest(schema), text, hash: digest(text) });
 }
 
-function requiresMethodRepair(envelope, item) {
-  return item.kind === 'method' && !item.userProtected && (envelope.reviewNodeIds ?? envelope.scope.nodeIds).includes(item.nodeId);
-}
 export function outputBindings(envelope) {
+  if (envelope.role === 'verification' && envelope.outputProtocol === REFLECTION_PROTOCOL) return {};
   if (envelope.role === 'learning' && envelope.outputProtocol === CHECKPOINT_LEARNING) return {};
   const current = new Set(envelope.currentTurn?.sourceIds ?? []);
   const typed = role => envelope.sources.filter(s => current.has(s.id) && s.role === role && s.origin === (role === 'user' ? 'user' : 'model')).map(s => s.id);
@@ -691,15 +622,6 @@ export function outputBindings(envelope) {
     operationChoices: envelope.knownItems[0].userProtected ? [] : envelope.knownItems[0].kind === 'supplement' ? envelope.sourceRecheck.universalStopgap || envelope.sourceRecheck.retainedTraitSourceIds?.length ? ['support', 'withdraw'] : ['withdraw'] : envelope.knownItems[0].method?.scripts.length ? ['support', 'withdraw'] : ['support', 'rewrite', 'withdraw'],
     probeAllowed: true, exactlyOneDisposition: true, stage: 'none', methodIds: [], proposalOrigins: [],
     fixedFields: { missed: [], verifications: [], formatFixes: [], clusters: [], proposals: { understandings: [], methods: [] } },
-  };
-  if (envelope.role === 'verification') return {
-    methodIds: envelope.knownItems.filter(i => i.kind === 'method').map(i => i.id),
-    understandingIds: envelope.knownItems.filter(i => i.kind === 'understanding').map(i => i.id),
-    proposalOrigins: ['routine', 'missed', ...(envelope.allowedIds.clusters ?? []).map(c => 'cluster:' + c.id)],
-    protectedItemIds: envelope.knownItems.filter(i => i.userProtected).map(i => i.id),
-    protectedItems: envelope.knownItems.filter(i => i.userProtected).map(i => ({ id: i.id, version: i.version, operationChoices: ['support'], formatFixAllowed: false, contradictionAction: 'probes only; content, scope and status stay unchanged' })),
-    repairRequiredWhenNotMet: envelope.knownItems.filter(i => requiresMethodRepair(envelope, i)).map(i => i.id),
-    repairTargets: envelope.knownItems.filter(i => requiresMethodRepair(envelope, i)).map(i => ({ targetId: i.id, targetVersion: i.version, ifNotMet: { requiredResultField: 'operations', newProposalIsNotRepair: true } })),
   };
   return {};
 }

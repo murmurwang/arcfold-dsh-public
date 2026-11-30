@@ -1,42 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { learningFixture, emptyLearning } from './fixtures/tree-learning/helpers.mjs';
-import { VerificationService, ConsolidationReflection } from '../src/tree/verification.mjs';
+import { learningFixture } from './fixtures/tree-learning/helpers.mjs';
+import { ConsolidationReflection } from '../src/tree/verification.mjs';
 import { method } from './fixtures/tree-domain/helpers.mjs';
-import { emptyVerification } from './fixtures/tree-learning/helpers.mjs';
 import { digest } from '../src/tree/contracts.mjs';
-
-test('an empty verification result changes nothing and writes no report', async t => {
-  const f = learningFixture(t), node = f.create('合成检验');
-  await f.turn(node, '请检查这个结果');
-  const verification = new VerificationService({ repository: f.repo, experience: f.experience, contextBuilder: f.builder, jobs: f.jobs, modelConfig: f.config, clusters: f.clusters });
-  const job = verification.enqueue(node, { reason: 'stagnation' });
-  const output = emptyVerification();
-  const before = f.repo.list('tree_items');
-  f.jobs.prepare(job.id); f.jobs.submit(job.id);
-  f.jobs.receive(job.id, { message: { role: 'assistant', content: [{ type: 'text', text: JSON.stringify(output) }] }, nativeLogRef: 'synthetic-review#1', eventsHash: digest(output) });
-  assert.equal(f.jobs.validate(job.id).status, 'validated');
-  const done = f.jobs.commit(job.id, (result, context) => verification.applyResult(result, context));
-  assert.equal(done.status, 'committed');
-  assert.equal(done.resultRef.reportOnly, undefined);
-  assert.deepEqual(f.repo.list('tree_items'), before);
-  assert.deepEqual(f.repo.list('tree_reports'), []);
-});
-
-test('one invalid finding does not discard a separate source-bound finding', async t => {
-  // A valid missed finding becomes a learning repair; the invalid one is listed as rejected.
-  const f = learningFixture(t), node = f.create('合成检验'); await f.turn(node, '请检查这个结果');
-  const verification = new VerificationService({ repository: f.repo, experience: f.experience, contextBuilder: f.builder, jobs: f.jobs, modelConfig: f.config, clusters: f.clusters });
-  const job = verification.enqueue(node, { reason: 'stagnation' }), source = job.input.sources.find(s => s.role === 'user');
-  const output = { ...emptyVerification(), missed: [{ what: '无效引用', evidence: ['invented'] }, { what: '需要复核', evidence: [source.id] }] };
-  f.jobs.prepare(job.id); f.jobs.submit(job.id);
-  f.jobs.receive(job.id, { message: { role: 'assistant', content: [{ type: 'text', text: JSON.stringify(output) }] }, nativeLogRef: 'synthetic-review#2', eventsHash: digest(output) });
-  assert.equal(f.jobs.validate(job.id).status, 'validated');
-  const done = f.jobs.commit(job.id, (result, context) => verification.applyResult(result, context));
-  assert.equal(done.status, 'committed'); assert.equal(done.rejectedItems.length, 1);
-  assert.deepEqual(done.resultRef.missed, [{ what: '需要复核', evidence: [source.id] }]);
-  assert.equal(f.repo.list('tree_repairs', r => r.type === 'missed').length, 1);
-});
 
 // Jobs queued before the upgrade carry the report-only prompt they were frozen with.
 function frozenAsBefore(f, job, version) {
@@ -52,17 +19,6 @@ function finish(f, job, output, apply) {
   assert.equal(f.jobs.validate(job.id).status, 'validated');
   return f.jobs.commit(job.id, apply);
 }
-
-test('a verification job frozen before the upgrade still only reports', async t => {
-  const f = learningFixture(t), node = f.create('合成检验'); f.asModel('learning', [node]);
-  const [id] = f.propose(node, { methods: [method([f.ref])] }).methods.itemIds; await f.turn(node, '请检查这个结果');
-  const verification = new VerificationService({ repository: f.repo, experience: f.experience, contextBuilder: f.builder, jobs: f.jobs, modelConfig: f.config, clusters: f.clusters });
-  const job = frozenAsBefore(f, verification.enqueue(node, { reason: 'stagnation' }), 'arcfold.tree.verification/4.0.0'), source = job.input.sources.find(s => s.role === 'user');
-  const output = { ...emptyVerification(), operations: [{ op: 'withdraw', targetId: id, targetVersion: 1, stage: 'use', reason: '合成理由', evidence: [source.id], detail: {} }] };
-  const done = finish(f, job, output, (result, context) => verification.applyResult(result, context));
-  assert.equal(done.status, 'committed'); assert.equal(done.resultRef.reportOnly, true);
-  assert.equal(f.repo.get('tree_items', id).lifecycle, 'active'); assert.ok(f.repo.get('tree_reports', done.resultRef.reportId));
-});
 
 test('a consolidation job frozen before the upgrade only updates the summary', async t => {
   const f = learningFixture(t), parent = f.create('合成上级'), node = f.create('合成整理', parent); await f.turn(node, '请继续');

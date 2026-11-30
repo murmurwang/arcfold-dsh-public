@@ -183,7 +183,7 @@ export function validateRecord(kind, record) {
         if (!/^[a-f0-9]{64}$/.test(component.textHash)) fail('INVALID_RECORD', 'A background component requires a SHA-256 fingerprint');
       }
     }
-    for (const field of ['itemVersions', 'itemReadVersions', 'methodInstructions']) {
+    for (const field of ['itemVersions', 'itemReadVersions', 'truncatedItemVersions', 'methodInstructions']) {
       if (record[field] === undefined) continue;
       for (const ref of array(record[field], field, 100000)) {
         shape(ref, field === 'methodInstructions' ? ['itemId', 'version', 'kind'] : ['itemId', 'version']);

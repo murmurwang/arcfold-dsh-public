@@ -58,12 +58,6 @@ for (const role of Object.keys(minimal)) test(`C01 ${role}: minimal and complete
   const prompt = compilePrompt(role); assert.equal(prompt.schemaHash, digest(OUTPUT_SCHEMAS[role])); assert.equal(prompt.hash, digest(prompt.text)); assert.ok(Object.isFrozen(OUTPUT_SCHEMAS[role]));
   assert.deepEqual(JSON.parse(readFileSync(new URL(`./fixtures/tree-model/schemas/${role}.json`, import.meta.url))), OUTPUT_SCHEMAS[role]);
 });
-test('C07 node/summary format versions are validated', () => {
-  const output = { ...minimal.verification, formatFixes: [{ target: 'name', id: 'n1', version: 1, fixed: '合成节点名', reason: '修正名称', sourceIds: ['s1'] }] }, e = envelope('verification');
-  assert.throws(() => validateOutput('verification', output, e), { code: 'OUTPUT_VERSION' });
-  e.allowedIds.nodeVersions = [{ id: 'n1', version: 1 }]; validateOutput('verification', output, e);
-  output.formatFixes[0].version = 2; assert.throws(() => validateOutput('verification', output, e), { code: 'OUTPUT_VERSION' });
-});
 test('C02/C04/C10 closed fields, enums and arrays reject authority, budgets and malformed output', () => {
   for (const key of ['actor', 'permission', 'budget', 'createdAt']) assert.throws(() => validateOutput('learning', { ...minimal.learning, [key]: 'forged' }, envelope('learning')), { code: 'INVALID_OUTPUT' });
   assert.throws(() => validateOutput('attribution', { actions: [{ action: 'switch', nodeId: 'n1', name: '' }], statusChanges: [] }, envelope('attribution')), { code: 'INVALID_OUTPUT' });
@@ -73,8 +67,6 @@ test('C02/C04/C10 closed fields, enums and arrays reject authority, budgets and 
 test('C03/C07 every reference and target version must be in the frozen input', () => {
   assert.throws(() => validateOutput('attribution', { actions: [{ action: 'switch', nodeId: 'private-sibling' }], statusChanges: [] }, envelope('attribution')), { code: 'OUTPUT_REFERENCE' });
   assert.throws(() => validateOutput('learning', { ...minimal.learning, understandings: [{ ...understanding, sourceIds: ['invented-file-path'] }] }, envelope('learning')), { code: 'OUTPUT_REFERENCE' });
-  const output = structuredClone(full.verification); output.operations[0].targetVersion = 2;
-  assert.throws(() => validateOutput('verification', output, envelope('verification')), { code: 'OUTPUT_VERSION' });
   assert.equal(resolveSourceIds(['s1'], envelope('learning'))[0].sha256, envelope('learning').sources[0].ref.sha256);
 });
 test('C05 Unicode limits count codepoints and reject aggregate short/long overflow without truncation', () => {
@@ -82,12 +74,10 @@ test('C05 Unicode limits count codepoints and reject aggregate short/long overfl
   const over = { ...method, short: { ...short, situation: '😀'.repeat(190), action: 'a'.repeat(20) } }; assert.throws(() => validateOutput('learning', { ...minimal.learning, methods: [over] }, envelope('learning')), { code: 'INVALID_OUTPUT' });
   assert.throws(() => validateOutput('learning', { ...minimal.learning, understandings: [{ ...understanding, content: 'bad\0source' }] }, envelope('learning')), { code: 'INVALID_OUTPUT' });
 });
-test('C06/C13/C14 real user origin is required; local corrections and user-protected items cannot be escalated', () => {
+test('C06/C13/C14 real user origin is required and local corrections cannot be escalated', () => {
   assert.throws(() => validateOutput('learning', { ...minimal.learning, understandings: [{ ...understanding, sourceIds: ['p1'] }] }, envelope('learning')), { code: 'OUTPUT_USER_SOURCE' });
   const e = envelope('learning'); e.knownItems[0].nodeId = 'root'; assert.throws(() => validateOutput('learning', full.learning, e), { code: 'OUTPUT_LOCAL_EXCEPTION' });
   e.trigger.correction.global = true; validateOutput('learning', full.learning, e);
-  const v = structuredClone(full.verification), ve = envelope('verification'); ve.knownItems[0].userProtected = true; v.formatFixes = []; v.operations[0].op = 'withdraw';
-  assert.throws(() => validateOutput('verification', v, ve), { code: 'OUTPUT_PROTECTED' });
 });
 test('C08/C09 method arrays remain whole; hook messages cannot introduce an executable action or regular expression', () => {
   const value = validateOutput('learning', { ...minimal.learning, methods: [method] }, envelope('learning')); assert.equal(value.methods[0].hooks.length, 2); assert.equal(value.methods[0].scriptRequests.length, 2);
@@ -100,43 +90,9 @@ test('C11 final JSON is parsed exactly; reasoning, incomplete JSON and surroundi
   assert.deepEqual(parseFinalOutput('learning', wrap('```json\n' + JSON.stringify(minimal.learning) + '\n```'), e).result, minimal.learning);
   for (const text of ['', '{"understandings":[', 'Here is JSON: ' + JSON.stringify(minimal.learning), JSON.stringify(minimal.learning) + ' trailing']) assert.throws(() => parseFinalOutput('learning', wrap(text), e), error => Boolean(error.rawHash && error.validationErrors));
 });
-test('threshold summaries and absent opportunities do not manufacture completed work or success', () => {
+test('threshold summaries cannot include retrospective proposals', () => {
   const e = envelope('consolidation'); e.trigger.reason = 'threshold'; assert.throws(() => validateOutput('consolidation', full.consolidation, e), { code: 'OUTPUT_THRESHOLD' }); validateOutput('consolidation', minimal.consolidation, e);
-  const v = structuredClone(full.verification); v.verifications[0].opportunityCount = 0; assert.throws(() => validateOutput('verification', v, envelope('verification')), { code: 'OUTPUT_OPPORTUNITY' }); v.verifications[0].result = 'unclear'; validateOutput('verification', v, envelope('verification'));
 });
-test('method evaluation cannot silently reclassify an understanding', () => {
-  const value = structuredClone(full.verification); value.verifications[0].methodId = 'i1';
-  assert.throws(() => validateOutput('verification', value, envelope('verification')), { code: 'OUTPUT_METHOD_KIND' });
-});
-test('verification requires a repair for an own failed method and still enforces protected lifecycle', () => {
-  const input = envelope('verification'); input.reviewNodeIds = ['n1'];
-  const understandingItem = input.knownItems.find(i => i.id === 'i1'); understandingItem.userProtected = true;
-  const binding = outputBindings(input), methodItem = input.knownItems.find(i => i.kind === 'method');
-  assert.deepEqual(binding.repairRequiredWhenNotMet, [methodItem.id]);
-  assert.deepEqual(binding.protectedItems[0].operationChoices, ['support']);
-  const failed = structuredClone(minimal.verification);
-  failed.verifications = [{ methodId: methodItem.id, methodVersion: methodItem.version, result: 'not_met', observed: 'actual failure', opportunityCount: 1, evidence: ['s1'] }];
-  const message = value => ({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify(value) }] });
-  assert.throws(() => validateOutput('verification', failed, input), { code: 'REPAIR_REQUIRED' });
-  const salvaged = parseFinalOutput('verification', message(failed), input);
-  assert.deepEqual(salvaged.rejectedItems.map(r => r.code), ['REPAIR_REQUIRED']); assert.deepEqual(salvaged.result.verifications, []);
-  failed.operations = [{ op: 'rewrite', targetId: methodItem.id, targetVersion: methodItem.version, stage: 'generate', reason: 'correct the demonstrated failure', evidence: ['s1'], detail: { replacement: method } }];
-  validateOutput('verification', failed, input);
-  for (const op of ['mark_changed', 'mark_invalid', 'withdraw']) {
-    const forbidden = structuredClone(minimal.verification);
-    forbidden.operations = [{ op, targetId: understandingItem.id, targetVersion: understandingItem.version, stage: 'use', reason: 'status-only is still a mutation', evidence: ['s1'], detail: {} }];
-    assert.throws(() => validateOutput('verification', forbidden, input), { code: 'OUTPUT_PROTECTED' });
-    const partial = parseFinalOutput('verification', message(forbidden), input);
-    assert.equal(partial.rejectedItems[0].code, 'OUTPUT_PROTECTED'); assert.deepEqual(partial.result.operations, []);
-  }
-  methodItem.userProtected = true;
-  assert.ok(!outputBindings(input).repairRequiredWhenNotMet.includes(methodItem.id));
-  failed.operations = []; validateOutput('verification', failed, input);
-  methodItem.userProtected = false; input.reviewNodeIds = [];
-  assert.ok(!outputBindings(input).repairRequiredWhenNotMet.includes(methodItem.id));
-  validateOutput('verification', failed, input);
-});
-// 053: completing or leaving a goal may look back; a threshold summary may not.
 test('consolidation on completing or leaving a goal permits retrospective learning; a threshold summary does not', () => {
   const input = envelope('consolidation');
   for (const reason of ['leave_timeout', 'node_leave', 'node_complete']) { input.trigger.reason = reason; assert.deepEqual(validateOutput('consolidation', full.consolidation, input), full.consolidation); }
@@ -190,23 +146,6 @@ test('confirming an existing user expression cannot be counted as confirming an 
     input.knownItems.find(i => i.id === 'i1').sourceKind = source;
     assert.throws(() => validateOutput('learning', output, input), { code: 'OUTPUT_INFERENCE_SUBJECT' });
   }
-});
-
-test('reader validation rejects production review conflicts before reporting acceptance', () => {
-  const input = envelope('verification'), message = result => ({ role: 'assistant', content: [{ type: 'text', text: JSON.stringify(result) }] });
-  const output = structuredClone(full.verification);
-  output.operations.push({ ...output.operations[0], op: 'rewrite', detail: { replacement: understanding } });
-  assert.throws(() => validateOutput('verification', output, input), { code: 'DUPLICATE_REVIEW' });
-  assert.ok(parseFinalOutput('verification', message(output), input).rejectedItems.some(item => item.code === 'DUPLICATE_REVIEW'));
-  output.operations.pop(); output.formatFixes[0].id = 'i1';
-  assert.throws(() => validateOutput('verification', output, input), { code: 'DUPLICATE_REVIEW' });
-  output.formatFixes[0].id = 'i2'; output.proposals.methods[0].origin = 'routine';
-  assert.throws(() => validateOutput('verification', output, input), { code: 'ROUTINE_LIMIT' });
-  output.proposals.methods[0].origin = 'cluster:c1'; output.clusters[0].verdict = 'none';
-  assert.throws(() => validateOutput('verification', output, input), { code: 'CLUSTER_PROPOSAL' });
-  output.clusters[0].verdict = 'common'; validateOutput('verification', output, input);
-  input.exposures = [];
-  assert.throws(() => validateOutput('verification', output, input), { code: 'METHOD_NOT_EXPOSED' });
 });
 
 test('learning observations reject fabricated, stale, program and foreign-scope evidence before mutation', () => {

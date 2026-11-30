@@ -25,8 +25,9 @@ import { CheckpointLearningService, LEARNING_CHECKPOINT_TURNS } from './checkpoi
 import { CHECKPOINT_LEARNING } from './checkpoint-prompt.mjs';
 import { VerificationService, ConsolidationReflection } from './verification.mjs';
 import { EpisodeSignals, evidenceResolver } from './signals.mjs';
-import { ClusterService } from './clusters.mjs';
-import { MetricsService, ReflectionTriggers } from './metrics.mjs';
+import { MetricsService } from './metrics.mjs';
+import { SignalReflectionService } from './signal-reflection.mjs';
+import { REFLECTION_PROTOCOL } from './reflection-prompt.mjs';
 import { LocalReports } from './reports.mjs';
 import { HookService, mountHookContext } from './hooks.mjs';
 import { TreeUIService, bindTurnSnapshot } from './ui.mjs';
@@ -148,14 +149,13 @@ export class TreeRuntime {
     this.writers = new WriterRouter({ repository, jobs: this.jobs, modelConfig: this.backgroundModelConfig, artifacts, createWriterOptions, defineTool });
     this.owner.mountWriterTools = (ctx, job) => this.writers.mount(ctx, job);
     this.signals = new EpisodeSignals({ repository, resolveSource: this.resolveSource, experience: this.experience, readScope: this.readScope });
-    this.clusters = new ClusterService({ repository, signals: this.signals });
     const common = { repository, jobs: this.jobs, modelConfig: this.backgroundModelConfig, experience: this.experience, contextBuilder: this.builder, writerRouter: this.writers };
     this.learning = new CheckpointLearningService({ ...common, signals: this.signals });
-    this.verification = new VerificationService({ ...common, clusters: this.clusters });
+    this.verification = new VerificationService(common);
+    this.signalReflection = new SignalReflectionService({ ...common, learning: this.learning });
     this.reflection = new ConsolidationReflection({ repository, consolidation: this.consolidation, resolveSource: this.resolveSource, writerRouter: this.writers });
     this.reports = new LocalReports({ repository, resolveSource: this.resolveSource });
     this.metrics = new MetricsService({ repository, experience: this.experience, signals: this.signals, readScope: this.readScope });
-    this.triggers = new ReflectionTriggers({ repository, metrics: this.metrics, clusters: this.clusters, verification: this.verification, readScope: this.readScope });
     this.attribution = new AttributionService({ repository, sources: this.sources, contextBuilder: this.builder, jobs: this.jobs, modelOwner: this.owner,
       modelConfig: (agent, selection) => this.backgroundModelConfig('attribution', { agent, selection }), cancelJob: id => this.owner.handles.get(id)?.agent.cancel({ kind: 'user', message: 'Attribution cancelled' }, { keepInbox: false }) });
     this.ui = new TreeUIService({ repository, resolveSource: this.resolveSource, metrics: this.metrics, reports: this.reports,
@@ -200,6 +200,10 @@ export class TreeRuntime {
     const recovered = await timing.step('recover-model-owner', () => this.owner.recover(job =>
       job.role !== 'learning' || job.input.outputProtocol === CHECKPOINT_LEARNING || ['submitted', 'unknown'].includes(job.status)));
     timing.step('recover-cancel-prepared', () => {
+      for (const job of this.repo.list('tree_jobs', j => j.role === 'verification' && !j.input.sourceRecheck &&
+          j.input.outputProtocol !== REFLECTION_PROTOCOL && ['queued', 'prepared', 'result_received', 'validated'].includes(j.status))) {
+        this.jobs.transition(job.id, 'stale', { error: { code: 'VERIFICATION_PROTOCOL_RETIRED', message: 'Earlier routine verification is retained as history' } });
+      }
       for (const job of this.repo.list('tree_jobs', j => j.role === 'learning' &&
           j.input.outputProtocol !== CHECKPOINT_LEARNING && ['queued', 'prepared', 'result_received', 'validated'].includes(j.status))) {
         this.jobs.transition(job.id, 'stale', { error: { code: 'LEARNING_PROTOCOL_RETIRED', message: 'Original learning evidence retained after the switch to checkpoints' } });
@@ -235,7 +239,7 @@ export class TreeRuntime {
     }
     if (job.role === 'learning' && job.input.outputProtocol !== CHECKPOINT_LEARNING)
       fail('JOB_STALE', 'Legacy learning output is retained for review after upgrading');
-    const services = { learning: this.learning, consolidation: this.reflection, verification: this.verification, script_writer: this.writers };
+    const services = { learning: this.learning, consolidation: this.reflection, verification: job.input.outputProtocol === REFLECTION_PROTOCOL ? this.signalReflection : this.verification, script_writer: this.writers };
     return services[job.role].applyResult(result, context);
   }
   mainJob(sessionId, nativeTurn) { return this.repo.list('tree_jobs', j => j.role === 'main' && j.trigger.nativeSessionId === sessionId && j.trigger.nativeTurn === nativeTurn)[0]; }
@@ -601,11 +605,13 @@ export class TreeRuntime {
     if (job?.status !== 'committed') return;
     if (job.trigger.nativeCompaction) return;
     if (job.role === 'script_writer') this.writers.activateReady(job.input.binding.methodId, job.input.binding.draftVersion);
-    if (job.role === 'consolidation') {
-      const summary = this.repo.list('tree_summaries', s => s.jobId === job.id)[0];
-      if (summary && summary.reason !== 'threshold') this.triggers.scan(summary.nodeId, { summaryId: summary.id, parentJobId: job.id });
+    if (job.role === 'learning' && job.input.outputProtocol === CHECKPOINT_LEARNING ||
+        job.role === 'verification' && job.input.outputProtocol === REFLECTION_PROTOCOL) {
+      for (const nodeId of job.nodeIds) {
+        try { this.signalReflection.enqueue(nodeId); }
+        catch (error) { this.diagnostic('signal_reflection', error, { nodeId, jobId: job.id }); }
+      }
     }
-    if (job.role === 'learning' && job.input.outputProtocol === CHECKPOINT_LEARNING) for (const nodeId of job.nodeIds) this.triggers.scan(nodeId, { parentJobId: job.id });
   }
   async summarizeNative(input, agent, signal) {
     signal?.throwIfAborted();
@@ -679,13 +685,26 @@ export class TreeRuntime {
     // too, so the queued jobs below are always started.
     try { this.planScan(); } catch (error) { if (!this.closed) this.diagnostic('scan_planning', error); }
     const ready = [...this.repo.list('tree_jobs', j => j.status === 'prepared' && j.role), ...this.jobs.queued()]
-      .filter(job => (job.role !== 'learning' || job.input.outputProtocol === CHECKPOINT_LEARNING) && !job.trigger?.nativeCompaction);
+      .filter(job => (job.role !== 'learning' || job.input.outputProtocol === CHECKPOINT_LEARNING) &&
+        (job.role !== 'verification' || job.input.outputProtocol === REFLECTION_PROTOCOL || job.input.sourceRecheck) && !job.trigger?.nativeCompaction);
     let started = false;
     for (const job of ready.filter(j => !['main', 'attribution'].includes(j.role))) {
       if (this.workers.size >= 2 || this.workers.has(job.id)) continue;
       if (job.role === 'script_writer' && [...this.workers.keys()].some(id => this.jobs.get(id).role === 'script_writer')) continue;
       try { this.jobs.prepare(job.id); }
-      catch (error) { if (!busy.has(error.code)) { this.jobs.transition(job.id, 'stale', { error: { code: error.code, message: error.message } }); this.diagnostic('job_preparation', error, { jobId: job.id }); } continue; }
+      catch (error) {
+        if (!busy.has(error.code)) {
+          this.jobs.transition(job.id, 'stale', { error: { code: error.code, message: error.message } });
+          this.diagnostic('job_preparation', error, { jobId: job.id });
+          if (job.input.outputProtocol === REFLECTION_PROTOCOL && !job.submittedAt) {
+            try {
+              const updated = this.signalReflection.enqueue(job.nodeIds[0]);
+              if (updated?.status === 'queued') started = true;
+            } catch (problem) { this.diagnostic('signal_reflection', problem, { jobId: job.id, nodeId: job.nodeIds[0] }); }
+          }
+        }
+        continue;
+      }
       const promise = this.runWorker(job.id).catch(error => { if (!this.closed && !busy.has(error.code)) this.diagnostic('job_worker', error, { jobId: job.id }); })
         .finally(() => { this.workers.delete(job.id); if (!this.closed) this.kick(); });
       this.workers.set(job.id, promise);
@@ -706,6 +725,7 @@ export class TreeRuntime {
         if (pending.length && reason) {
           this.learning.enqueue(node.id, reason, pending);
         } else if (!pending.length && (completed || departure)) {
+          if (this.signalReflection.active(node.id)) continue;
           diagnosticKind = 'summary_plan';
           reason = completed ? 'node_complete' : departure;
           const plan = this.consolidation.plan(node.id, reason);
@@ -722,6 +742,10 @@ export class TreeRuntime {
         if (result?.role === 'learning' && result.error)
           this.diagnostic('learning_checkpoint', result.error, { jobId: result.id, nodeId: result.nodeIds[0] });
         this.afterCommit(result);
+        if (result?.input?.outputProtocol === REFLECTION_PROTOCOL && result.status === 'stale' && !result.submittedAt) {
+          try { this.signalReflection.enqueue(result.nodeIds[0]); }
+          catch (error) { this.diagnostic('signal_reflection', error, { nodeId: result.nodeIds[0], jobId: result.id }); }
+        }
       } finally { release(); }
     } finally { slot(); }
   }

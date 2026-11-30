@@ -1,8 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { learningFixture, emptyLearning } from './fixtures/tree-learning/helpers.mjs';
-import { MetricsService, ReflectionTriggers, METRIC_VERSION } from '../src/tree/metrics.mjs';
-import { VerificationService } from '../src/tree/verification.mjs';
+import { MetricsService, METRIC_VERSION } from '../src/tree/metrics.mjs';
 import { SignalService } from '../src/tree/tree.mjs';
 import { digest } from '../src/tree/contracts.mjs';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -122,14 +121,6 @@ test('only adjacent comparable windows with at least ten settled turns expose a 
   assert.equal(m.compare(first, { ...second, observations: { ...second.observations, logicalTurns: 9 } }).comparable, false);
 });
 
-test('stagnation is only a review candidate with actual per-turn refs, never a change to node status', async t => {
-  const f = learningFixture(t), a = f.create('我深入一个复杂问题'), m = metric(f);
-  for (let i = 0; i < 10; i++) await f.feedback(a, 'proceeded', '继续推敲' + i);
-  const candidate = m.stagnation(a); assert.equal(candidate.status, 'candidate_only'); assert.equal(candidate.progress.length, 10); assert.ok(candidate.progress.every(p => p.sourceRefs.length)); assert.equal(f.repo.get('tree_nodes', a).status, 'active');
-  const turnId = candidate.turnIds.at(-1); f.repo.command('fixtureConfirmedOutput', f.cmd({ turnId }), { kind: 'program', id: 'fixture' }, () => { const meta = f.repo.meta(); meta.progressEvidence = { ...meta.progressEvidence, [turnId]: { ...candidate.progress.at(-1), confirmedOutputs: ['synthetic-output'] } }; f.repo.save('tree_meta', meta, meta.revision); return {}; });
-  assert.equal(m.stagnation(a), null);
-});
-
 test('tree growth shows raw changes but excludes cascading and reversed status changes', t => {
   const f = learningFixture(t), a = f.create('我完成父目标'), b = f.create('我完成子目标', a), m = metric(f), before = f.repo.list('tree_nodes');
   f.asUser(); const completed = f.tree.setStatus(f.cmd({ nodeId: a, status: 'completed', sourceRefs: [] }, f.expected('tree_nodes', a))); m.observeTree(completed, before);
@@ -143,20 +134,4 @@ test('unretracted attribution creation remains explicitly weak after a later rea
   const receipt = f.tree.applyAttribution(f.cmd({ sessionId: 'creation-fixture', nativeTurn: 1, sourceRefs: [f.ref], userSourceRefs: [f.ref], actions: [{ action: 'create', name: '我开始合成新事项' }], statusChanges: [] })); m.observeTree(receipt, before); const node = receipt.result.nodeIds[0];
   assert.equal(m.growth().weakUnretractedCreations, 0); await f.turn(node);
   const growth = m.growth(); assert.equal(growth.weakUnretractedCreations, 1); assert.equal(growth.confirmedUserChanges, 0); assert.equal(growth.valueJudgment, null);
-});
-
-test('stagnation judges whole blocks of ten turns, so later turns do not create new candidates', async t => {
-  const f = learningFixture(t), a = f.create('我持续推进一件事'), m = metric(f);
-  for (let i = 0; i < 10; i++) await f.feedback(a, 'proceeded', '推进' + i);
-  const first = m.stagnation(a).turnIds;
-  for (let i = 10; i < 19; i++) { await f.feedback(a, 'proceeded', '推进' + i); assert.deepEqual(m.stagnation(a).turnIds, first, 'turn ' + (i + 1)); }
-  await f.feedback(a, 'proceeded', '推进19'); const second = m.stagnation(a).turnIds;
-  assert.equal(second.length, 10); assert.equal(second.some(id => first.includes(id)), false);
-});
-test('cluster and stagnation trigger scans keep durable identities instead of duplicating jobs', async t => {
-  const f = learningFixture(t), a = f.create('我反复解释'), m = metric(f);
-  for (let i = 0; i < 10; i++) await f.feedback(a, i < 3 ? 'not_understood' : 'proceeded', '合成经历' + i);
-  const verification = new VerificationService({ repository: f.repo, experience: f.experience, contextBuilder: f.builder, jobs: f.jobs, modelConfig: f.config, clusters: f.clusters });
-  const triggers = new ReflectionTriggers({ repository: f.repo, metrics: m, clusters: f.clusters, verification });
-  const first = triggers.scan(a), second = triggers.scan(a); assert.equal(first.length, 2); assert.deepEqual(second.map(j => j.id), first.map(j => j.id)); assert.equal(f.repo.list('tree_jobs', j => j.role === 'verification').length, 2);
 });

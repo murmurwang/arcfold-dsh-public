@@ -1,7 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setup } from '../tree-context/helpers.mjs';
 import { EpisodeSignals } from '../../../src/tree/signals.mjs';
-import { ClusterService } from '../../../src/tree/clusters.mjs';
 import { CheckpointLearningService } from '../../../src/tree/checkpoint-learning.mjs';
 import { digest } from '../../../src/tree/contracts.mjs';
 
@@ -17,7 +16,6 @@ export function mainItemRows(f, nodeId) {
 }
 export function learningFixture(t, options = {}) {
   const f = setup(t), signals = new EpisodeSignals({ repository: f.repo, resolveSource: f.resolveSource, experience: f.experience });
-  const clusters = new ClusterService({ repository: f.repo, signals });
   const checkpoints = new CheckpointLearningService({ repository: f.repo, experience: f.experience, contextBuilder: f.builder, jobs: f.jobs, modelConfig: f.config, signals, ...options });
   // These observers still test historical categories and their old evidence.
   // Seed those records separately from the current checkpoint result.
@@ -66,5 +64,5 @@ export function learningFixture(t, options = {}) {
     const output = { ...emptyLearning(), categories: [{ category, note: '合成分类，非真实语义判分', sourceId: source.id, subjectIds: [] }] };
     return { turn: experience, job: complete(job, output), source, output };
   }
-  return { ...f, signals, clusters, learning, seedGoal, turn, complete, feedback };
+  return { ...f, signals, checkpoints, learning, seedGoal, turn, complete, feedback };
 }

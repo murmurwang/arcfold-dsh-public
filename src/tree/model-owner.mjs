@@ -1,5 +1,5 @@
 import { canonicalJson, digest, fail } from './contracts.mjs';
-import { WRITER_TOOLS, TERMINAL_JOBS, CONTEXT_REJECTED, retiredJob, needsClusterEvidenceRecheck } from './jobs.mjs';
+import { WRITER_TOOLS, TERMINAL_JOBS, CONTEXT_REJECTED, retiredJob } from './jobs.mjs';
 import { directoryContext, contextMatches } from '../learning-runner.mjs';
 import { compilePrompt } from './prompts.mjs';
 import { modelView, projectJobMessage } from './model-view.mjs';
@@ -183,10 +183,6 @@ export class TreeModelOwner {
   }
   consume(id, events) {
     const job = this.jobs.get(id);
-    if (needsClusterEvidenceRecheck(job)) {
-      if (this.host.sessions.get(job.nativeSessionId)) fail('LIVE_SESSION', 'Cannot recover another live native owner');
-      return this.#finishReceived(id);
-    }
     const result = events && this.#resultsFromEvents(job, events);
     if (!result && events && job.role !== 'main' && !job.invocationIds.length) {
       const own = events.filter(e => e.type === 'user/message' && e.data.source?.jobId === job.id);
@@ -249,7 +245,6 @@ export class TreeModelOwner {
       if (this.closed) fail('OWNER_CLOSED', 'Owner is closed'); let job = this.jobs.get(id);
       if (job.role === 'main') fail('MAIN_HOST_OWNED', 'Main stays in its existing native user Agent; use attachMain and consume');
       if (job.status === 'committed' || ['invalid_output', 'stale', 'cancelled', 'failed'].includes(job.status)) return job;
-      if (needsClusterEvidenceRecheck(job)) return this.host.sessions.get(job.nativeSessionId) ? job : this.consume(id);
       if (job.status === 'queued') job = this.jobs.prepare(id);
       if (job.status === 'prepared' && !job.nativeMessage) job = this.jobs.bindMessage(id, this.createUserMessage({ source: { kind: 'arcfold/tree-job', jobId: job.id, role: job.role, inputHash: job.inputHash, origin: 'program' }, content: [{ type: 'text', text: canonicalJson(modelView(job.input)) }] }));
       const existing = await this.readEvents(job.nativeSessionId);
@@ -302,7 +297,7 @@ export class TreeModelOwner {
     for (const job of this.jobs.repo.list('tree_jobs', j => ['submitted', 'unknown', 'result_received', 'validated'].includes(j.status) && j.role && !retiredJob(j) && allowed(j))) {
       let events;
       try {
-        if (!needsClusterEvidenceRecheck(job)) events = await this.readEvents(job.nativeSessionId);
+        events = await this.readEvents(job.nativeSessionId);
         results.push(this.consume(job.id, events));
       }
       catch (e) {

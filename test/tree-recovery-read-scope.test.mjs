@@ -2,14 +2,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { copyFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { learningFixture } from './fixtures/tree-learning/helpers.mjs';
+import { checkpointResult, learningFixture } from './fixtures/tree-learning/helpers.mjs';
 import { TreeRuntime } from '../src/tree/runtime.mjs';
 import { TreeRepository } from '../src/tree/repository.mjs';
 import { TreeJobs } from '../src/tree/jobs.mjs';
 import { StartupTiming } from '../src/startup-timing.mjs';
 
 // Only the native model/worker boundary is replaced. Recovery, afterCommit,
-// source validation, episode/cluster construction and enqueue all stay real.
+// source validation, signal-based reflection and enqueue all stay real.
 function runtimeFor(f, repo = f.repo, optimized = true) {
   const jobs = new TreeJobs({ repository: repo, assertSources: () => true });
   const host = { sessions: { get: () => undefined }, sessionPersistence: { open: async id => ({ read: async () => ({ events: f.logs.get(id) ?? [] }), close: async () => {} }) } };
@@ -17,24 +17,28 @@ function runtimeFor(f, repo = f.repo, optimized = true) {
     owner: { recover: async () => [], close: async () => {} } });
   // Keep any new jobs durably queued for comparison, without starting a model.
   runtime.scanPending = true;
-  if (!optimized) for (const object of [runtime, runtime.signals, runtime.metrics, runtime.triggers]) object.readScope = null;
+  if (!optimized) for (const object of [runtime, runtime.signals, runtime.metrics]) object.readScope = null;
   return runtime;
 }
 async function history(t, count) {
   const f = learningFixture(t), node = f.repo.rootId();
-  for (let i = 0; i < count; i++) await f.feedback(node, 'misread', `合成原文${i}：` + '保持原文边界。'.repeat(20));
+  for (let i = 0; i < count; i++) {
+    const turn = await f.turn(node, `合成原文${i}：` + '保持原文边界。'.repeat(20)), job = f.learning.enqueue(turn.id, node);
+    const user = job.input.sources.find(source => source.role === 'user');
+    assert.equal(f.complete(job, checkpointResult({ signals: [{ type: 'misread', sourceId: user.id, turnId: turn.id }] })).status, 'committed');
+  }
   return f;
 }
 
-test('real recovery keeps the same jobs, cluster decisions and trigger ownership as uncached recovery', async t => {
+test('real recovery keeps the same frozen signal reflection as uncached recovery', async t => {
   const f = await history(t, 10), filename = join(f.dir, 'uncached.sqlite'); copyFileSync(f.repo.filename, filename);
   const other = new TreeRepository({ treeFilename: filename, userId: f.repo.userId }); t.after(() => other.close());
   const clock = () => '2026-11-25T00:00:00.000Z'; f.repo.now = clock; other.now = clock;
   const cached = runtimeFor(f), reference = runtimeFor(f, other, false);
   await cached.recover(); await reference.recover();
   assert.deepEqual(f.repo.list('tree_jobs'), other.list('tree_jobs'));
-  assert.deepEqual(f.repo.list('tree_clusters'), other.list('tree_clusters'));
-  assert.deepEqual(f.repo.meta().reflectionTriggers, other.meta().reflectionTriggers);
+  assert.deepEqual(f.repo.list('tree_clusters'), []);
+  assert.equal(f.repo.list('tree_jobs', j => j.trigger?.kind === 'signal_reflection').length, 1);
   assert.ok(f.repo.list('tree_jobs', j => j.role === 'verification').length > 0, 'real reflection enqueues work');
   const before = f.repo.list('tree_jobs'); await cached.recover();
   assert.deepEqual(f.repo.list('tree_jobs'), before, 'a second recovery does not duplicate jobs');
@@ -60,7 +64,7 @@ test('420 jobs and 7000 history events exercise the complete recovery callback w
   const timing = new StartupTiming({ directory: f.dir });
   const start = performance.now(); await runtime.recover(timing); const elapsed = performance.now() - start; timing.finish();
   assert.equal(afterCommitCalls, expectedCallbacks, 'all original callbacks run');
-  assert.ok(episodeBuilds < 30, `episodes rebuilt ${episodeBuilds} times instead of once per category/job`);
+  assert.equal(episodeBuilds, 0, 'job recovery does not rebuild archived feedback episodes');
   assert.ok(elapsed < 5000, `full recovery took ${elapsed.toFixed(1)} ms`);
   assert.ok(repo.list('tree_jobs', j => j.role === 'verification').length > 0);
   const scope = { nodeIds: [repo.rootId()] }, nodeStart = performance.now();
