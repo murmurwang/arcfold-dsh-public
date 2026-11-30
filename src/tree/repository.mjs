@@ -224,7 +224,8 @@ export class TreeRepository {
     const immutableFields = {
       tree_turns: ['sessionId', 'nativeTurn', 'logicalTurnId', 'sourceRefs', 'userSourceRefs', 'startedAt'],
       tree_links: ['turnId', 'nodeId', 'assignmentRevision', 'sourceRefs'],
-      tree_signals: ['eventId', 'subjectRefs', 'dimension', 'subitem', 'category', 'polarity', 'evidenceKind', 'sourceRefs', 'confidence', 'correctionOf'],
+      tree_exposures: ['backgroundNodeIds'],
+      tree_signals: ['format', 'eventId', 'subjectRefs', 'dimension', 'subitem', 'category', 'assessment', 'polarity', 'evidenceKind', 'sourceRefs', 'nodeId', 'turnId', 'confidence', 'correctionOf'],
       tree_script_artifacts: ['scriptId', 'methodId', 'version', 'language', 'entry', 'files', 'argSchema', 'dryRunSupport', 'buildRunId'],
       tree_hooks: ['hookId', 'methodId', 'version', 'moment', 'conditions', 'action', 'message'],
       tree_nodes: ['sourceRefs'],

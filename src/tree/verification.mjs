@@ -2,7 +2,7 @@ import { CONTRACT, canonicalJson, digest, fail, jsonClone } from './contracts.mj
 import { ItemService } from './items.mjs';
 import { retiredJob } from './jobs.mjs';
 import { validateOutput, resolveSourceIds, consolidationReason, RETROSPECT_REASONS } from './prompts.mjs';
-import { effectiveSignals, EpisodeSignals } from './signals.mjs';
+import { effectiveSignals, EpisodeSignals, mainExposureInvocation } from './signals.mjs';
 import { itemInput, proposalInput } from './learning.mjs';
 
 const unique = values => [...new Map(values.map(v => [canonicalJson(v), v])).values()];
@@ -16,8 +16,8 @@ export class VerificationService {
     Object.assign(this, { repo: repository, experience, builder: contextBuilder, jobs, config: modelConfig, clusters, writers: writerRouter }); this.resolveSource = contextBuilder.resolveSource;
   }
   exposureTurn(exposure) {
-    const invocation = this.repo.get('tree_invocations', exposure.invocationId) ?? this.repo.list('tree_invocations', i => i.ledgerRequestId === exposure.invocationId)[0];
-    if (!invocation || invocation.role !== 'main' || invocation.nativeSessionId !== exposure.modelSessionId) return null;
+    const invocation = mainExposureInvocation(this.repo, exposure);
+    if (!invocation) return null;
     return this.repo.list('tree_turns', t => t.sessionId === invocation.nativeSessionId && t.nativeTurn === invocation.nativeTurn && t.status === 'settled')[0] ?? null;
   }
   freeze(nodeId, { reason = 'window', summaryId = null, clusterIds = [], afterTurnId = null } = {}) {
@@ -293,7 +293,7 @@ export class VerificationService {
         // A finding shared by several goals becomes visible on all of them together.
         const written = this.repo.transaction(() => pending.map(nodeId => {
           const key = digest([requestId, 'missed-understanding', index, nodeId]);
-          const result = service.commitProposal({ requestId: key, expected: {}, input: { ...input, nodeId } }).result;
+          const result = service.commitLegacyProposal({ requestId: key, expected: {}, input: { ...input, nodeId } }).result;
           const outcome = result.understandings;
           if (outcome.status === 'rejected') {
             rejection = { kind: 'missed_understanding', jobId: job.id, index, nodeId, code: outcome.code, message: outcome.reason };
@@ -320,7 +320,7 @@ export class VerificationService {
     const items = new ItemService({ repository: this.repo, resolveSource: this.resolveSource, context: () => ({ actor: { kind: 'model', id: job.id, role: 'verification' }, nodeIds: job.nodeIds }) });
     const idsByOrigin = new Map(), proposals = [];
     for (const [partition, values] of Object.entries(output.proposals)) for (const [index, value] of values.entries()) {
-      const result = items.commitProposal({ requestId: digest([requestId, 'proposal', partition, index]), expected: {}, input: proposalInput({ [partition]: [value] }, job.input) }).result;
+      const result = items.commitLegacyProposal({ requestId: digest([requestId, 'proposal', partition, index]), expected: {}, input: proposalInput({ [partition]: [value] }, job.input) }).result;
       const ids = result[partition].itemIds ?? []; proposals.push({ origin: value.origin, partition, result }); idsByOrigin.set(value.origin, [...(idsByOrigin.get(value.origin) ?? []), ...ids]);
       recordOrigins(this.repo, ids, job, digest([requestId, 'proposal-origin', partition, index]));
       if (partition === 'methods') for (const id of ids) { if (this.repo.get('tree_items', id).lifecycle === 'draft' && !this.writers) fail('WRITER_ROUTER_REQUIRED', 'Generated scripts need owned jobs'); this.writers?.enqueueDraft(id, job); }
@@ -386,7 +386,7 @@ export class ConsolidationReflection {
       // A goal that was only left may be resumed, so it keeps what it taught.
       const targetId = reason === 'node_complete' ? this.repo.get('tree_nodes', nodeId).parentId ?? nodeId : nodeId;
       const service = new ItemService({ repository: this.repo, resolveSource: this.resolveSource, context: () => ({ actor: { kind: 'model', id: job.id, role: 'consolidation' }, nodeIds: [...new Set([nodeId, targetId])] }) });
-      const proposals = service.commitProposal({ requestId: digest([requestId, 'retrospect']), expected: {}, input: { ...proposalInput(output.retrospect, job.input), nodeId: targetId } }).result;
+      const proposals = service.commitLegacyProposal({ requestId: digest([requestId, 'retrospect']), expected: {}, input: { ...proposalInput(output.retrospect, job.input), nodeId: targetId } }).result;
       recordOrigins(this.repo, [...(proposals.understandings.itemIds ?? []), ...(proposals.methods.itemIds ?? [])], job, digest([requestId, 'retrospect-origin']));
       for (const id of proposals.methods.itemIds ?? []) { if (this.repo.get('tree_items', id).lifecycle === 'draft' && !this.writers) fail('WRITER_ROUTER_REQUIRED', 'Retrospective scripts require owned jobs'); this.writers?.enqueueDraft(id, job); }
       return { ...summary.result, moved, retrospect: proposals };

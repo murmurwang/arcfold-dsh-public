@@ -19,7 +19,7 @@ test('a verified harden reminder reaches the next main request only in its metho
   const items = new ItemService({ repository: f.repo, resolveSource: f.runtime.resolveSource,
     context: () => ({ actor: { kind: 'model', role: 'learning', id: 'fixture-learning' }, nodeIds: [nodeId] }) });
   const proposal = { ...method(first.userSourceRefs), hooks: [] };
-  const [id] = items.commitProposal({ requestId: 'fixture-method', expected: {},
+  const [id] = items.commitLegacyProposal({ requestId: 'fixture-method', expected: {},
     input: { nodeId, understandings: [], methods: [proposal], supplements: [] } }).result.methods.itemIds;
   createGoal = null;
   await f.turn(agent, '修改草稿，请核对清单。');

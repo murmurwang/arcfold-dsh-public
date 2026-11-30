@@ -1,4 +1,5 @@
-import { canonicalJson, digest, fail, oneOf, sourceRefs } from './contracts.mjs';
+import { array, ASSESSMENT_SIGNAL_FORMAT, canonicalJson, CATEGORIES, digest, fail, oneOf, PULL_BACK_ASSESSMENTS, shape, sourceRefs, text } from './contracts.mjs';
+import { recordKey } from './repository.mjs';
 import { SignalService } from './tree.mjs';
 
 export const signalPolarity = category => category === 'proceeded' ? 'weak' : ['approved', 'adopted_proposal', 'confirmed_inference'].includes(category) ? 'strong' : 'negative';
@@ -13,14 +14,21 @@ export function evidenceResolver(repo, nativeResolve) {
     return { id: digest(['ui-source', ref]), role: 'user', origin: 'ui', text: canonicalJson({ operation: event.commandType, entityIds: event.entityIds, result: receipt.result }), ref, sha256: ref.sha256 };
   };
 }
+export function mainExposureInvocation(repo, exposure) {
+  const invocation = repo.get('tree_invocations', exposure.invocationId) ?? repo.list('tree_invocations', i => i.ledgerRequestId === exposure.invocationId)[0];
+  return invocation?.role === 'main' && invocation.nativeSessionId === exposure.modelSessionId ? invocation : null;
+}
 
 /** Corrections replace an observation in derived views, never its audit row. */
 export function effectiveSignals(repo, resolveSource = () => true) {
-  const rows = repo.list('tree_signals'), byId = new Map(rows.map(r => [r.id, r]));
+  const rows = repo.list('tree_signals', r => !Object.hasOwn(r, 'format')), byId = new Map(rows.map(r => [r.id, r]));
   const ordinals = new Map();
   // Only events that created a signal matter; a filtered list avoids parsing
   // every change event on each call (F56: 83 full reads during one startup).
-  for (const event of repo.list('tree_change_events', e => e.entityIds.some(key => key.startsWith('tree_signals:')))) for (const [index, key] of event.entityIds.entries()) if (key.startsWith('tree_signals:') && event.beforeVersions[index] === 0) ordinals.set(key.slice('tree_signals:'.length), event.ordinal);
+  for (const event of repo.list('tree_change_events', e => e.entityIds.some(key => key.startsWith('tree_signals:')))) for (const [index, key] of event.entityIds.entries()) if (key.startsWith('tree_signals:') && event.beforeVersions[index] === 0) {
+    const id = key.slice('tree_signals:'.length);
+    if (byId.has(id)) ordinals.set(id, event.ordinal);
+  }
   const root = row => { const seen = new Set(); while (row.correctionOf) { if (seen.has(row.id) || !byId.has(row.correctionOf)) fail('SIGNAL_HISTORY', 'Broken correction chain'); seen.add(row.id); row = byId.get(row.correctionOf); } return row.id; };
   const latest = new Map();
   for (const row of rows) { const key = root(row), old = latest.get(key); if (!old || (ordinals.get(row.id) ?? 0) > (ordinals.get(old.id) ?? 0)) latest.set(key, row); }
@@ -31,6 +39,68 @@ export function effectiveSignals(repo, resolveSource = () => true) {
 export class EpisodeSignals {
   constructor({ repository, resolveSource, experience, readScope }) { Object.assign(this, { repo: repository, resolveSource, experience, readScope }); }
   recordCategories(categories, { job, requestId }) {
+    text(requestId, 'requestId', 512);
+    if (job.role !== 'learning' || job.nodeIds?.length !== 1) fail('SIGNAL_SCOPE', 'Assessment signals require one learning goal');
+    const [nodeId] = job.nodeIds, actor = { kind: 'model', id: job.id, role: job.role };
+    const observations = array(categories, 'categories').map(selection => {
+      shape(selection, ['category', 'sourceId', 'turnId']);
+      const { category, sourceId, turnId } = selection;
+      oneOf(category, Object.keys(CATEGORIES), 'category');
+      text(sourceId, 'sourceId', 512);
+      text(turnId, 'turnId', 512);
+      const source = job.input.turns?.find(t => t.turnId === turnId)?.sources?.find(s => s.id === sourceId);
+      if (!source?.ref || source.role !== 'user' || source.origin !== 'user') fail('SIGNAL_USER_REQUIRED', 'The signal must cite a human message from the supplied turn');
+      return { category, turnId, ref: source.ref };
+    });
+    const expected = {};
+    for (const { turnId } of observations) {
+      const key = recordKey('tree_turns', turnId);
+      if (!Object.hasOwn(job.inputRevisionSet ?? {}, key)) fail('EXPECTED_REQUIRED', 'The signal must cite a frozen turn revision');
+      expected[key] = job.inputRevisionSet[key];
+    }
+    return this.repo.command('recordAssessmentSignals', {
+      requestId: digest([requestId, 'assessment-signals']),
+      expected,
+      input: { nodeId, observations, sourceRefs: unique(observations.map(o => o.ref)) },
+    }, actor, () => {
+      const node = this.repo.get('tree_nodes', nodeId);
+      if (!node || node.deleted) fail('SIGNAL_SCOPE', 'The learning goal is unavailable');
+      const signals = observations.map(({ category, turnId, ref }) => {
+        const turn = this.repo.get('tree_turns', turnId);
+        if (turn?.status !== 'settled' || !turn.nodeIds.includes(nodeId)) fail('SIGNAL_SCOPE', 'The cited turn must be settled in this goal');
+        if (ref.sessionId !== turn.sessionId || !turn.userSourceRefs.some(r => canonicalJson(r) === canonicalJson(ref))) fail('SIGNAL_USER_REQUIRED', 'The source must be an original human message in that turn');
+        sourceRefs([ref], this.resolveSource, { user: true });
+        const id = digest([ASSESSMENT_SIGNAL_FORMAT, category, nodeId, turnId, ref]);
+        if (this.repo.get('tree_signals', id)) return { signalId: id, duplicate: true };
+        const { assessment, polarity } = CATEGORIES[category];
+        this.repo.save('tree_signals', { id, format: ASSESSMENT_SIGNAL_FORMAT, category,
+          assessment: category === 'pull_back' ? this.#pullBackAssessment(turn, nodeId) : assessment,
+          polarity, sourceRefs: [ref], nodeId, turnId });
+        return { signalId: id, duplicate: false };
+      });
+      return { signals };
+    }).result.signals;
+  }
+  #pullBackAssessment(turn, nodeId) {
+    const exposures = this.repo.list('tree_exposures', e => e.role === 'main' && e.modelSessionId === turn.sessionId)
+      .map(exposure => ({ exposure, invocation: mainExposureInvocation(this.repo, exposure) }))
+      .filter(({ invocation }) => invocation?.nativeTurn === turn.nativeTurn && invocation.state === 'result_received');
+    if (!exposures.length) fail('SIGNAL_EXPOSURE_REQUIRED', 'Pull-back assessment requires an original main exposure for the turn');
+    const presence = exposures.map(({ exposure, invocation }) => {
+      if (exposure.nodeIds.includes(nodeId)) return true;
+      if (exposure.backgroundNodeIds) return exposure.backgroundNodeIds.includes(nodeId);
+      // Earlier exposures kept the selected goals but not their full paths.
+      // Use the path frozen by that invocation, never the current tree.
+      const main = this.repo.get('tree_jobs', invocation.jobId);
+      const paths = main?.inputHash === invocation.inputHash && main.input?.scope?.ancestorPaths;
+      if (!paths || !exposure.nodeIds.every(id => paths.some(path => path.at(-1) === id))) return null;
+      return paths.some(path => exposure.nodeIds.includes(path.at(-1)) && path.includes(nodeId));
+    });
+    if (presence.includes(true)) return PULL_BACK_ASSESSMENTS.alignment;
+    if (presence.includes(null)) fail('SIGNAL_EXPOSURE_REQUIRED', 'The original exposure lacks enough goal background to classify the pull-back');
+    return PULL_BACK_ASSESSMENTS.tracking;
+  }
+  recordLegacyCategories(categories, { job, requestId }) {
     const actor = { kind: 'model', id: job.id, role: job.role }, nodeIds = job.nodeIds;
     const signalService = new SignalService({ repository: this.repo, resolveSource: this.resolveSource, context: () => ({ actor, nodeIds }) });
     return this.repo.transaction(() => categories.map((category, index) => {

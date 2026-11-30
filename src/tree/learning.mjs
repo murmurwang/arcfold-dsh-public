@@ -99,7 +99,7 @@ export class LearningService {
       const c = annotations.correction;
       if (!Array.isArray(c.itemIds) || !Array.isArray(c.sourceIds) || !c.sourceIds.length || c.sourceIds.some(id => !material.sources.some(s => s.id === id && s.role === 'user' && s.origin === 'user'))) fail('CORRECTION_REQUIRED', 'Correction must be bound to the current actual user input');
     }
-    const scopedItems = this.repo.list('tree_items', i => i.kind !== 'supplement' && context.ancestorPaths.flat().includes(i.nodeId));
+    const scopedItems = this.repo.list('tree_items', i => ['understanding', 'method'].includes(i.kind) && context.ancestorPaths.flat().includes(i.nodeId));
     const historicalIds = (session?.history ?? []).flatMap(h => ['understandings', 'methods'].flatMap(k => h.receipt?.[k]?.itemIds ?? []));
     const observedIds = new Set([...scopedItems.map(i => i.id), ...historicalIds]);
     const receipts = this.repo.list('tree_change_events', e => e.ordinal > (session?.appliedChangeOrdinal ?? 0) && e.entityIds.some(key => key.startsWith('tree_items:') && observedIds.has(key.slice(11)) || key === 'tree_nodes:' + nodeId || key === 'tree_turns:' + turnId));
@@ -185,13 +185,13 @@ export class LearningService {
     const { ownSelected, groups, issues } = this.placements(selected, job);
     return this.repo.transaction(() => {
       const items = itemServiceFor(this.repo, this.resolveSource, job, learningCorrections(ownSelected, job.input)), input = proposalInput(ownSelected, job.input);
-      const receipt = items.commitProposal({ requestId: digest([requestId, 'items']), expected: job.inputRevisionSet, input }).result;
+      const receipt = items.commitLegacyProposal({ requestId: digest([requestId, 'items']), expected: job.inputRevisionSet, input }).result;
       const placed = [...groups].map(([goalId, group]) => {
         const service = new ItemService({ repository: this.repo, resolveSource: this.resolveSource, context: () => ({ actor: { kind: 'model', id: job.id, role: job.role }, nodeIds: [goalId] }) });
         const proposal = { ...proposalInput({ understandings: group.understandings, methods: group.methods, supplements: [], revisions: [] }, job.input), nodeId: goalId };
-        return { goalId, reasons: group.reasons, receipt: service.commitProposal({ requestId: digest([requestId, 'placed', goalId]), expected: {}, input: proposal }).result };
+        return { goalId, reasons: group.reasons, receipt: service.commitLegacyProposal({ requestId: digest([requestId, 'placed', goalId]), expected: {}, input: proposal }).result };
       });
-      const categories = this.signals.recordCategories(output.categories, { job, requestId });
+      const categories = this.signals.recordLegacyCategories(output.categories, { job, requestId });
       // Per-turn learning is limited to corrections and feedback categories.
       // Do not promote model-extracted proposals, results or decisions into
       // additional observation records; old records remain available to read.
@@ -248,7 +248,7 @@ export class WriterRouter {
       } else {
         const proposed = { kind: 'technique', short: null, long: { name: '当前明确请求的脚本', description: '按当前委托制作并提供调用说明', whenToUse: '', steps: input.purpose, pitfalls: '', verify: '' }, hooks: [], scriptRequests: [scriptRequest],
           expectedEffect: { category: 'omitted', change: 'less', text: '当前明确要求的脚本可供调用' }, sourceRefs };
-        const receipt = service.commitProposal({ requestId: digest([requestId, 'draft']), expected: {}, input: { nodeId, understandings: [], methods: [proposed], supplements: [] } }).result;
+        const receipt = service.commitLegacyProposal({ requestId: digest([requestId, 'draft']), expected: {}, input: { nodeId, understandings: [], methods: [proposed], supplements: [] } }).result;
         if (receipt.methods.status !== 'applied') fail('SCRIPT_REQUEST_INVALID', receipt.methods.reason); methodId = receipt.methods.itemIds[0];
       }
       const jobs = this.enqueueDraft(methodId, job, { explicit: true });

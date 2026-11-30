@@ -24,7 +24,38 @@ export function shape(value, required, optional = []) {
   return value;
 }
 export const STATUSES = ['active', 'paused', 'completed', 'abandoned'];
-export const CATEGORIES = ['not_understood', 'misread', 'restart', 'repeated', 'overdone', 'omitted', 'misreported', 'redo', 'proceeded', 'approved', 'adopted_proposal', 'confirmed_inference'];
+// The current model roles still write the original signal format.
+export const LEGACY_CATEGORIES = ['not_understood', 'misread', 'restart', 'repeated', 'overdone', 'omitted', 'misreported', 'redo', 'proceeded', 'approved', 'adopted_proposal', 'confirmed_inference'];
+export const ASSESSMENT_SIGNAL_FORMAT = 'assessment-v1';
+export const PULL_BACK_ASSESSMENTS = Object.freeze({ tracking: '目标追踪', alignment: '目标对齐' });
+export const CATEGORIES = Object.freeze(Object.fromEntries([
+  ['misread', '指出理解错', '指令理解', 'negative'],
+  ['restart', '要求回头重来', '指令理解', 'negative'],
+  ['clarify_meaning', '补充解释同一句话', '指令理解', 'negative'],
+  ['restate_goal', '重复交代在做哪件事', '目标追踪', 'negative'],
+  ['pull_back', '把助手拉回正题', null, 'negative'],
+  ['useless_step', '指出这一步对大事没用', '目标对齐', 'negative'],
+  ['restate_progress', '重复交代做到了哪', '经历回忆', 'negative'],
+  ['redo_done', '指出重做了做过的', '经历回忆', 'negative'],
+  ['restate_decision', '重复交代已定的事', '决策沿用', 'negative'],
+  ['outdated', '指出用了过时的', '决策沿用', 'negative'],
+  ['restate_preference', '重复交代偏好', '偏好沿用', 'negative'],
+  ['misapplied', '指出用错了地方', '范围控制', 'negative'],
+  ['overdone', '指出多做了', '范围控制', 'negative'],
+  ['inference_rejected', '推断被推翻', '意图推断', 'negative'],
+  ['guessed', '没问就猜着做', '意图澄清', 'negative'],
+  ['asked_known', '问了已经说过的', '意图澄清', 'negative'],
+  ['remind_method', '提醒用上已有的做法', '做法遵循', 'negative'],
+  ['reteach', '把教过的再教一遍', '做法遵循', 'negative'],
+  ['general_fix', '没教过的通用纠正', null, 'negative'],
+  ['preference_confirmed', '确认推断的偏好', '偏好沿用', 'positive'],
+  ['inference_confirmed', '证实推断', '意图推断', 'positive'],
+  ['answered_question', '回答问题并推进', '意图澄清', 'positive'],
+  ['proposal_adopted', '采纳主动建议', '主动建议', 'positive'],
+  ['bigger_delegation', '交出更大的事', '托付程度', 'positive'],
+  ['approved', '明确认可', '质量提升', 'positive'],
+  ['proceeded', '接受并推进', '弱正向', 'positive'],
+].map(([id, label, assessment, polarity]) => [id, Object.freeze({ label, assessment, polarity })])));
 export const ROLES = ['main', 'attribution', 'learning', 'consolidation', 'verification', 'script_writer'];
 // Keep old exposure and call records readable after removing a runtime role.
 const RECORDED_ROLES = [...ROLES, 'improvement'];
@@ -78,8 +109,29 @@ export function sourceRefs(refs, resolveSource, { user = false, required = true 
   if (user && !human) fail('USER_SOURCE_REQUIRED', 'User-expressed content requires an actual human source, not a program message');
   return jsonClone(refs);
 }
+export function validateMethodLink(record) {
+  if (!Object.hasOwn(record, 'servesItemId')) fail('METHOD_TARGET_REQUIRED', 'Method requires servesItemId for the fact or understanding it serves');
+  if (!Object.hasOwn(record, 'extra')) fail('METHOD_EXTRA_REQUIRED', 'Method requires extra to describe the added steps, format, tool or timing');
+  text(record.servesItemId, 'servesItemId', 512);
+  shape(record.extra, ['kind', 'text']);
+  oneOf(record.extra.kind, ['steps', 'format', 'tool', 'timing'], 'extra.kind');
+  text(record.extra.text, 'extra.text', 200);
+}
+function validateAssessmentSignal(record) {
+  shape(record, ['id', 'format', 'category', 'assessment', 'polarity', 'sourceRefs', 'nodeId', 'turnId'], ['revision', 'createdAt', 'updatedAt']);
+  oneOf(record.format, [ASSESSMENT_SIGNAL_FORMAT], 'signal format');
+  oneOf(record.category, Object.keys(CATEGORIES), 'category');
+  const { assessment, polarity } = CATEGORIES[record.category];
+  oneOf(record.assessment, record.category === 'pull_back' ? Object.values(PULL_BACK_ASSESSMENTS) : [assessment], 'assessment');
+  oneOf(record.polarity, [polarity], 'polarity');
+  if (array(record.sourceRefs, 'sourceRefs', 1).length !== 1) fail('SOURCE_REQUIRED', 'An assessment signal needs exactly one user message');
+  validateRef(record.sourceRefs[0]);
+  for (const field of ['id', 'nodeId', 'turnId']) text(record[field], field, 512);
+  return record;
+}
 export function validateRecord(kind, record) {
   if (!Object.hasOwn(RECORD_FIELDS, kind)) fail('UNKNOWN_KIND', `Unknown tree record kind ${kind}`);
+  if (kind === 'tree_signals' && Object.hasOwn(record, 'format')) return validateAssessmentSignal(record);
   if (RECORD_FIELDS[kind].split(' ').some(k => !Object.hasOwn(record, k))) fail('INVALID_RECORD', `Incomplete ${kind}`);
   text(record.id, 'id', 512);
   const lists = {
@@ -90,11 +142,16 @@ export function validateRecord(kind, record) {
     tree_script_artifacts: ['files'], tree_reports: ['evidenceRefs', 'stopgapIds', 'exportAudit'], tree_receipts: ['eventIds'],
   }[kind] ?? [];
   lists.forEach(k => array(record[k], k, 100000));
+  const linkedMethod = kind === 'tree_methods' && (Object.hasOwn(record, 'servesItemId') || Object.hasOwn(record, 'extra'));
+  if (linkedMethod) validateMethodLink(record);
   const objects = {
     tree_summaries: ['body'], tree_methods: ['expectation', 'evaluation'], tree_parameters: ['actor'], tree_jobs: ['inputRevisionSet'],
     tree_change_events: ['actor'], tree_script_artifacts: ['argSchema'], tree_snapshots: ['coverage'], tree_metric_windows: ['numerators', 'denominators'], tree_receipts: ['result', 'revisions'],
   }[kind] ?? [];
-  for (const k of objects) if (!record[k] || typeof record[k] !== 'object' || Array.isArray(record[k])) fail('INVALID_RECORD', `Invalid ${kind}.${k}`);
+  for (const k of objects) {
+    if (linkedMethod && k === 'expectation' && record[k] === null) continue;
+    if (!record[k] || typeof record[k] !== 'object' || Array.isArray(record[k])) fail('INVALID_RECORD', `Invalid ${kind}.${k}`);
+  }
   const identities = {
     tree_meta: ['userId', 'rootNodeId'], tree_turns: ['sessionId', 'logicalTurnId'], tree_links: ['turnId', 'nodeId'], tree_summaries: ['nodeId'],
     tree_items: ['nodeId', 'originNodeId'], tree_item_versions: ['itemId', 'reason'], tree_methods: ['itemId'], tree_supplements: ['itemId', 'scopeNodeId'],
@@ -113,6 +170,7 @@ export function validateRecord(kind, record) {
   if (kind === 'tree_jobs') oneOf(record.status, ['queued', 'prepared', 'submitted', 'result_received', 'validated', 'committed', 'failed', 'unknown', 'invalid_output', 'stale', 'cancelled'], 'job status');
   if (kind === 'tree_exposures') {
     oneOf(record.role, RECORDED_ROLES, 'role'); integer(record.treeRevision, 'treeRevision'); integer(record.boundaryIndex, 'boundaryIndex', 0);
+    if (record.backgroundNodeIds !== undefined) array(record.backgroundNodeIds, 'backgroundNodeIds', 100000).forEach(id => text(id, 'background node id', 512));
     for (const ref of record.itemVersions) { shape(ref, ['itemId', 'version']); text(ref.itemId, 'itemId', 512); integer(ref.version, 'item version'); }
     for (const ref of record.summaryVersions) { shape(ref, ['nodeId', 'version']); text(ref.nodeId, 'nodeId', 512); integer(ref.version, 'summary version'); }
   }
@@ -122,11 +180,22 @@ export function validateRecord(kind, record) {
   if (kind === 'tree_change_events') integer(record.ordinal, 'ordinal');
   for (const field of ['sourceRefs', 'userSourceRefs']) if (record[field] !== undefined) array(record[field], field).forEach(validateRef);
   if (kind === 'tree_nodes') { text(record.name, 'name', 200); oneOf(record.status, STATUSES, 'status'); oneOf(record.statusOrigin, ['user', 'model', 'cascade'], 'statusOrigin'); }
-  if (kind === 'tree_items') { oneOf(record.kind, ['understanding', 'method', 'supplement'], 'item kind'); oneOf(record.lifecycle, ['draft', 'active', 'withdrawn', 'changed', 'invalid'], 'lifecycle'); oneOf(record.validation, ['unverified', 'supported', 'refuted'], 'validation'); if (typeof record.userProtected !== 'boolean') fail('INVALID_RECORD', 'User protection must be boolean'); if (record.activeVersion !== null) integer(record.activeVersion, 'activeVersion'); if (record.lifecycle === 'active' && record.activeVersion === null) fail('INVALID_RECORD', 'Active items need a version'); }
+  if (kind === 'tree_items') {
+    oneOf(record.kind, ['fact', 'understanding', 'method', 'supplement'], 'item kind');
+    oneOf(record.lifecycle, ['draft', 'active', 'subsumed', 'withdrawn', 'changed', 'invalid'], 'lifecycle');
+    oneOf(record.validation, ['unverified', 'supported', 'refuted'], 'validation');
+    if (typeof record.userProtected !== 'boolean') fail('INVALID_RECORD', 'User protection must be boolean');
+    if (record.activeVersion !== null) integer(record.activeVersion, 'activeVersion');
+    if (['active', 'subsumed'].includes(record.lifecycle) && record.activeVersion === null) fail('INVALID_RECORD', 'Active or subsumed items need a version');
+    if (record.lifecycle === 'subsumed') {
+      text(record.subsumedBy, 'subsumedBy', 512);
+      if (record.id === record.subsumedBy) fail('INVALID_RECORD', 'An item cannot subsume itself');
+    } else if (record.subsumedBy != null) fail('INVALID_RECORD', 'Only a subsumed item has a subsuming item');
+  }
   if (kind === 'tree_item_versions') oneOf(record.sourceKind, ['user_expressed', 'assistant_inferred', 'unknown'], 'sourceKind');
   if (kind === 'tree_supplements') oneOf(record.target, ['learning', 'attribution', 'consolidation'], 'supplement target');
   if (kind === 'tree_parameters') { oneOf(record.name, ['retentionDays', 'leaveTimeoutHours'], 'parameter'); integer(record.value, record.name, 1, record.name === 'retentionDays' ? 365 : 168); }
-  if (kind === 'tree_signals') { oneOf(record.category, CATEGORIES, 'category'); oneOf(record.polarity, ['negative', 'weak', 'strong'], 'polarity'); oneOf(record.evidenceKind, ['language', 'ui', 'program'], 'evidenceKind'); }
+  if (kind === 'tree_signals') { oneOf(record.category, LEGACY_CATEGORIES, 'category'); oneOf(record.polarity, ['negative', 'weak', 'strong'], 'polarity'); oneOf(record.evidenceKind, ['language', 'ui', 'program'], 'evidenceKind'); }
   if (record.version !== undefined) integer(record.version, 'version');
   return record;
 }

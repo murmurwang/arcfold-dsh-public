@@ -4,7 +4,7 @@ import { integratedFixture } from './fixtures/tree-integration/native.mjs';
 import { emptyLearning, emptyVerification } from './fixtures/tree-learning/helpers.mjs';
 import { bootstrapFixture } from './fixtures/tree-integration/bootstrap.mjs';
 import { ItemService } from '../src/tree/items.mjs';
-import { method } from './fixtures/tree-domain/helpers.mjs';
+import { historicalSupplement, method } from './fixtures/tree-domain/helpers.mjs';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -49,7 +49,7 @@ test('E01 owner can remove a duplicate target and move the turn back through act
 });
 function addHooks(f, turn, hooks) {
   const items = new ItemService({ repository: f.repo, resolveSource: f.runtime.resolveSource, context: () => ({ actor: { kind: 'program', id: 'fixture' } }) });
-  return items.commitProposal({ requestId: 'fixture-hooks-' + f.repo.meta().lastEventOrdinal, expected: {}, input: { nodeId: turn.nodeIds[0], understandings: [], supplements: [], methods: [{ ...method(turn.userSourceRefs), hooks }] } }).result;
+  return items.commitLegacyProposal({ requestId: 'fixture-hooks-' + f.repo.meta().lastEventOrdinal, expected: {}, input: { nodeId: turn.nodeIds[0], understandings: [], supplements: [], methods: [{ ...method(turn.userSourceRefs), hooks }] } }).result;
 }
 
 test('a deleted target in a mixed old scope does not hide surviving leave hooks or block the next turn', async t => {
@@ -472,15 +472,7 @@ test('B7 E01/E05 thirty logical turns, three goals, two native sessions and real
   const first = await f.main('scope-main-one'), second = await f.main('scope-main-two');
   const rootId = f.repo.rootId(), retiredDirective = '合成旧补充指令哨兵';
   const opening = await f.turn(first, '事项A：我纠正之前的要求，合成材料' + '原文保留。'.repeat(80));
-  const oldSource = opening.userSourceRefs[0], sourceRefs = [oldSource];
-  const itemService = new ItemService({ repository: f.repo, resolveSource: f.runtime.resolveSource,
-    context: () => ({ actor: { kind: 'program', id: 'fixture' } }) });
-  const old = itemService.commitProposal({ requestId: 'fixture-legacy-supplement', expected: {},
-    input: { nodeId: rootId, understandings: [], methods: [],
-      supplements: [{ target: 'learning', text: { situation: '合成', action: retiredDirective, basis: '', notApplicable: '' },
-        sourceRefs, traitEvidence: sourceRefs, universalStopgap: false }] } });
-  assert.equal(old.result.supplements.status, 'applied');
-  const [supplementId] = old.result.supplements.itemIds;
+  const supplementId = historicalSupplement(f.repo, rootId, opening.userSourceRefs, { situation: '合成', action: retiredDirective, basis: '', notApplicable: '' });
   for (let n = 1; n < 3; n++) await f.turn(first, `事项${'ABC'[n]}：我纠正之前的要求，合成材料${'原文保留。'.repeat(80)}`);
   for (let n = 3; n < 29; n += 2) await Promise.all([
     f.turn(first, `事项${'ABC'[n % 3]}：第${n + 1}条合成材料，仍在进行。`),

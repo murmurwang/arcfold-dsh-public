@@ -45,7 +45,7 @@ const protectedRoots = [storageRoot, f.repo.filename], context = { actor: { kind
 const ref = { sessionId: 'synthetic-user', seq: 0, sha256: contentHash('synthetic request') };
 const resolveSource = value => digest(value) === digest(ref) ? { role: 'user', origin: 'user', text: '把任务整理成 Markdown', sha256: ref.sha256 } : null;
 const items = new ItemService({ repository: f.repo, context: () => context, resolveSource });
-const methodId = items.commitProposal({ requestId: 'synthetic-method-request', expected: {}, input: { nodeId: f.repo.rootId(), understandings: [], supplements: [], methods: [{ ...method([ref]), scriptRequests: [{ purpose: '任务清单生成', evidence: ['synthetic-request'], files: ['tasks.json', 'tasks.md'] }] }] } }).result.methods.itemIds[0];
+const methodId = items.commitLegacyProposal({ requestId: 'synthetic-method-request', expected: {}, input: { nodeId: f.repo.rootId(), understandings: [], supplements: [], methods: [{ ...method([ref]), scriptRequests: [{ purpose: '任务清单生成', evidence: ['synthetic-request'], files: ['tasks.json', 'tasks.md'] }] }] } }).result.methods.itemIds[0];
 const artifacts = new ScriptArtifacts({ repository: f.repo, directory: join(storageRoot, 'artifacts'), resolveSource });
 const io = new ConfinedWorkspaceIO({ workspace, runtimeRoot, protectedRoots }), runner = new ConfinedScriptRunner();
 const snapshots = new SnapshotService({ repository: f.repo, workspace, storageRoot, runtimeRoot, protectedRoots, context: () => context, io });
