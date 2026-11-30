@@ -68,6 +68,14 @@ test('an uncertain learning whose input reached the native session keeps the unk
   assert.equal(resolved.status, 'unknown'); assert.equal(resolved.interrupted, undefined);
 });
 
+// A native log whose only turn carrying this job ended with `ending`.
+const turnLog = (jobId, ending) => [
+  { type: 'turn/start', seq: 1, data: { turn: 1 } },
+  { type: 'user/message', seq: 2, data: { source: { kind: 'arcfold/tree-job', jobId } } },
+  { type: 'request/header', seq: 3, data: {} },
+  { type: 'turn/end', seq: 4, data: { turn: 1, reason: ending } }];
+const disposed = { kind: 'aborted', reason: { kind: 'disposed' } };
+
 test('a sent learning whose turn the host disposed without an answer is lost and never resent', async t => {
   const f = await nativeFixture(t, ({ role }) => minimal[role], { nativeModels: true });
   const job = await stopAfterRequest(f, false);
