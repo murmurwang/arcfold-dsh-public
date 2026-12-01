@@ -15,7 +15,7 @@ function reply({ role, input }) {
   if (role === 'attribution') return { actions: [{ action: 'continue', nodeId: input.scope.nodeIds[0] }], statusChanges: [] };
   if (role === 'learning') return checkpointResult();
   if (role === 'verification') return emptyVerification();
-  if (role === 'consolidation') return input.outputProtocol === INDUCTION_PROTOCOL ? inductionResult() : minimal.consolidation;
+  if (role === 'consolidation') return input.outputProtocol === INDUCTION_PROTOCOL ? inductionResult(input) : minimal.consolidation;
   return '合成回复';
 }
 

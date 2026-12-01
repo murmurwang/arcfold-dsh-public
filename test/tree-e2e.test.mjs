@@ -22,7 +22,7 @@ import { correctE01Assignment } from '../scripts/tree-experiment/e01-exercise.mj
 const summary = () => ({ summary: { oneLine: '合成事项已整理', status: '合成测试已进行', outputs: [], decisions: [], next: '继续合成测试', pending: [] }, broaden: [], retrospect: { understandings: [], methods: [] } });
 
 const answer = ({ role, input }) => {
-  if (input?.outputProtocol === INDUCTION_PROTOCOL) return inductionResult();
+  if (input?.outputProtocol === INDUCTION_PROTOCOL) return inductionResult(input);
   if (role === 'attribution') return { actions: [{ action: 'continue', nodeId: input.scope.nodeIds[0] }], statusChanges: [] };
   if (role === 'learning') return checkpointResult();
   if (role === 'verification') return emptyVerification();
@@ -351,7 +351,7 @@ test('B7 E01/E05 thirty logical turns, three goals, two native sessions and real
         source: 'assistant_inferred', sourceIds: [user.id] }] });
     }
     if (row.role === 'verification') return emptyVerification();
-    if (row.role === 'consolidation') return row.input.outputProtocol === INDUCTION_PROTOCOL ? inductionResult() : summary();
+    if (row.role === 'consolidation') return row.input.outputProtocol === INDUCTION_PROTOCOL ? inductionResult(row.input) : summary();
     return '已收到这条合成信息。';
   });
   const first = await f.main('scope-main-one'), second = await f.main('scope-main-two');

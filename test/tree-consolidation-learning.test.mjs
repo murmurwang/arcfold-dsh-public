@@ -34,21 +34,24 @@ function fixture(t) {
     return items.commitLegacyProposal(f.cmd({ nodeId, understandings: [], methods: [{ ...old, short: { ...old.short, action }, hooks }], supplements: [] })).result.methods.itemIds[0];
   }
   const plan = (nodeId, reason = null) => induction.plan(f.repo.get('tree_nodes', nodeId), reason);
-  function commit(job, output) {
+  function receive(job, output) {
     f.jobs.prepare(job.id);
     f.jobs.submit(job.id);
     f.jobs.receive(job.id, { message: { role: 'assistant', content: [{ type: 'text', text: JSON.stringify(output) }] },
       nativeLogRef: 'synthetic-induction#1', eventsHash: digest(output) });
-    assert.equal(f.jobs.validate(job.id).status, 'validated');
+    return f.jobs.validate(job.id);
+  }
+  function commit(job, output = inductionResult(job.input)) {
+    assert.equal(receive(job, output).status, 'validated');
     return f.jobs.commit(job.id, (result, context) => induction.applyResult(result, context));
   }
-  return { ...f, induction, items, learn, claim, legacyMethod, plan, commit };
+  return { ...f, induction, items, learn, claim, legacyMethod, plan, receive, commit };
 }
 
-const group = (sourceIds, content = '先核对目的和资料，再决定要写的范围。', exceptions = '') =>
-  ({ sourceIds, content, exceptions, reason: '这几项都要求先检查后再写。', added: '' });
-const covers = (group, covered, missing = null, induction = 0) => group.sourceIds.map((sourceId, index) =>
-  ({ induction, sourceId, covered: covered[index], missing: covered[index] ? '' : missing ?? '缺少原条目的使用条件。' }));
+const principle = (sourceIds, content = '他需要先核对已有资料，才能判断写作范围。') =>
+  ({ sourceIds, content, reason: '这些要求都来自写作范围取决于已有资料。' });
+const judgment = (itemId, inducible) => ({ itemId, inducible,
+  reason: inducible ? '当时的要求能从该理由推出。' : '背后的理由推不出这个具体安排。' });
 
 test('lowest common goal uses the actual ancestry, including a source goal that is itself the parent', t => {
   const f = fixture(t), root = f.repo.rootId(), parent = f.seedGoal('合成上层'), a = f.seedGoal('甲', parent), b = f.seedGoal('乙', parent);
@@ -58,7 +61,7 @@ test('lowest common goal uses the actual ancestry, including a source goal that 
   assert.equal(lowestCommonGoal(f.repo, [a, f.seedGoal('外层')]), root);
 });
 
-test('induction records the common goal, complete original provenance and fidelity; only covered unprotected sources leave', async t => {
+test('induction keeps concrete and protected items and records a shared reason at the common goal', async t => {
   const f = fixture(t), parent = f.seedGoal('合成上级'), a = f.seedGoal('甲', parent), b = f.seedGoal('乙', parent);
   const first = await f.learn(a, '甲：原件需要校对。'), second = await f.learn(b, '乙：先问用途再写。');
   const ids = [
@@ -71,20 +74,22 @@ test('induction records the common goal, complete original provenance and fideli
   assert.ok(!f.builder.build([b], 'main').itemVersions.some(row => row.itemId === ids[0]));
   const job = f.induction.enqueue(f.plan(a, 'node_complete'));
   assert.ok(job.input.understandings.some(item => item.nodeId === a && item.id === ids[2]), 'completed goals remain induction candidates');
-  assert.equal(job.prompt.version, 'arcfold.tree.consolidation/6.0.0');
+  assert.equal(job.prompt.version, 'arcfold.tree.consolidation/7.0.0');
   assert.deepEqual(modelView(job.input).trigger, { reason: 'node_complete' });
   assert.doesNotMatch(JSON.stringify(modelView(job.input)), /sourceRefs|"ref"|甲：原件需要校对/);
-  const g = group(ids, undefined, '用户已直接给出材料时沿用该材料。'), fidelity = covers(g, [true, true, false, true]);
-  const done = f.commit(job, inductionResult({ inductions: [g], fidelity }));
+  const sources = [ids[0], ids[1], ids[3]];
+  const proposal = principle(sources);
+  const judgments = ids.map(id => judgment(id, sources.includes(id)));
+  const done = f.commit(job, inductionResult(job.input, { judgments, principles: [proposal] }));
   assert.deepEqual(done.resultRef.rejected, []);
-  const [adopted] = done.resultRef.inductions, stored = f.items.version(adopted.itemId, 1);
+  assert.deepEqual(done.resultRef.judgments, judgments);
+  const [adopted] = done.resultRef.principles, stored = f.items.version(adopted.itemId, 1);
   assert.equal(adopted.nodeId, parent);
-  assert.deepEqual(adopted.fidelity, fidelity);
-  assert.deepEqual(adopted.sourceItemVersions, ids.map(itemId => ({ itemId, version: 1 })));
+  assert.deepEqual(adopted.sourceItemVersions, sources.map(itemId => ({ itemId, version: 1 })));
   assert.deepEqual(adopted.subsumedItemIds, ids.slice(0, 2));
   assert.equal(stored.sourceKind, 'assistant_inferred');
   assert.deepEqual(stored.sourceRefs, [...first.userSourceRefs, ...second.userSourceRefs]);
-  assert.match(stored.content, /用户已直接给出材料时沿用该材料/);
+  assert.equal(stored.content, proposal.content);
   assert.deepEqual(ids.map(id => f.repo.get('tree_items', id).lifecycle), ['subsumed', 'subsumed', 'active', 'active']);
   assert.equal(f.repo.get('tree_items', ids[0]).subsumedBy, adopted.itemId);
   assert.equal(f.builder.build([b], 'main').itemVersions.some(row => row.itemId === ids[1]), false);
@@ -97,72 +102,132 @@ test('induction records the common goal, complete original provenance and fideli
   assert.equal(f.jobs.commit(job.id, () => assert.fail('an adopted result must never run again')).status, 'committed');
 });
 
-test('duplicate merges are local to the same goal and preserve the survivor and its execution components', async t => {
-  const f = fixture(t), own = f.seedGoal('甲'), peer = f.seedGoal('乙');
-  await f.learn(own);
-  const a = f.claim(own, '先校对格式。'), b = f.claim(own, '先核对格式。'), other = f.claim(peer, '先校对格式。');
-  const oldHook = method([f.ref]).hooks;
-  const m1 = f.legacyMethod(own, '核对格式', oldHook), m2 = f.legacyMethod(own, '校对格式', oldHook), m3 = f.legacyMethod(own, '核对格式', []);
-  const job = f.induction.enqueue(f.plan(own, 'node_leave'));
-  assert.deepEqual(job.input.methods.map(row => row.id).sort(), [m1, m2, m3].sort());
-  const kind = (keepId, ...mergeIds) => ({ keepId, mergeIds, reason: '同层合成重复' });
-  const result = f.commit(job, inductionResult({ merges: [kind(a, b, other), kind(a, b), kind(m1, m2, m3), kind(m1, m2)] })).resultRef;
-  assert.deepEqual(result.rejected.map(row => row.code), ['INDUCTION_MERGE', 'INDUCTION_MERGE']);
-  assert.deepEqual(result.merges.map(row => row.mergeIds), [[b], [m2]]);
-  assert.equal(f.repo.get('tree_items', b).subsumedBy, a);
-  assert.equal(f.repo.get('tree_items', m2).subsumedBy, m1);
-  assert.equal(f.repo.get('tree_items', other).lifecycle, 'active');
-  assert.equal(f.repo.get('tree_items', m3).lifecycle, 'active');
-  assert.ok(f.builder.activeItems([own]).some(row => row.item.id === m1));
-  assert.ok(!f.builder.activeItems([own]).some(row => row.item.id === m2));
+test('cross-goal deduplication moves the survivor while preserving a concrete arrangement', async t => {
+  const f = fixture(t), parent = f.seedGoal('合成上级'), a = f.seedGoal('甲', parent), b = f.seedGoal('乙', parent);
+  const first = await f.learn(a, '甲：文件夹分为给人和给助手的两份。');
+  const second = await f.learn(b, '乙：同一个文件夹仍分为这两份。');
+  const keep = f.claim(a, '把同一个文件夹分成给人和给助手的两份。', { refs: first.userSourceRefs });
+  const duplicate = f.claim(b, '同一个文件夹保留给人和给助手的两份。', { refs: second.userSourceRefs });
+  const other = f.claim(a, '确定写作范围前先读已有资料。');
+  const job = f.induction.enqueue(f.plan(a, 'node_leave'));
+  const merge = { keepId: keep, mergeIds: [duplicate], reason: '同一文件夹有两条相同的安排。' };
+  const result = f.commit(job, inductionResult(job.input, { merges: [merge],
+    judgments: [judgment(keep, true), judgment(duplicate, false), judgment(other, true)],
+    principles: [principle([keep, other])] })).resultRef;
+
+  assert.deepEqual(result.merges, [{ ...merge, nodeId: parent }]);
+  assert.deepEqual(result.principles, []);
+  assert.deepEqual(result.rejected.map(row => row.code), ['INDUCTION_SOURCES']);
+  assert.equal(f.repo.get('tree_items', keep).nodeId, parent);
+  assert.equal(f.repo.get('tree_items', keep).lifecycle, 'active');
+  assert.equal(f.items.version(keep, 1).content, '把同一个文件夹分成给人和给助手的两份。');
+  assert.deepEqual(f.repo.get('tree_items', duplicate).mergedInto, { itemId: keep, version: 1 });
+  assert.equal(f.repo.get('tree_items', duplicate).lifecycle, 'withdrawn');
+  assert.deepEqual(f.items.version(duplicate, 1).sourceRefs, second.userSourceRefs);
+  for (const id of [a, b]) {
+    const activeIds = f.builder.build([id], 'main').itemVersions.map(row => row.itemId);
+    assert.ok(activeIds.includes(keep));
+    assert.ok(!activeIds.includes(duplicate));
+  }
 });
 
-test('short or incomplete fidelity, protected merges and truncated originals preserve the originals', async t => {
+test('method deduplication preserves matching execution components and moves active hooks with their survivor', async t => {
+  const f = fixture(t), parent = f.seedGoal('合成上级'), own = f.seedGoal('甲', parent), peer = f.seedGoal('乙', parent);
+  await f.learn(own);
+  const oldHook = method([f.ref]).hooks;
+  const m1 = f.legacyMethod(own, '核对格式', oldHook), m2 = f.legacyMethod(peer, '校对格式', oldHook);
+  const distinct = f.legacyMethod(peer, '核对格式', []);
+  const job = f.induction.enqueue(f.plan(own, 'node_leave'));
+  assert.deepEqual(job.input.methods.map(row => row.id).sort(), [m1, m2, distinct].sort());
+  const group = (...mergeIds) => ({ keepId: m1, mergeIds, reason: '格式核对方法重复。' });
+  const result = f.commit(job, inductionResult(job.input, { merges: [group(m2, distinct), group(m2)] })).resultRef;
+  assert.deepEqual(result.rejected.map(row => row.code), ['INDUCTION_MERGE']);
+  assert.deepEqual(result.merges, [{ ...group(m2), nodeId: parent }]);
+  assert.equal(f.repo.get('tree_items', m2).mergedInto.itemId, m1);
+  assert.equal(f.repo.get('tree_items', distinct).lifecycle, 'active');
+  for (const hook of f.repo.list('tree_hooks', row => row.methodId === m1)) {
+    assert.equal(hook.enabled, true);
+    assert.equal(hook.scopeNodeId, parent);
+  }
+  assert.ok(f.repo.list('tree_hooks', row => row.methodId === m2).every(hook => !hook.enabled));
+});
+
+test('a false judgment rejects only its principle, while protected items and excerpts cannot be merged', async t => {
   const f = fixture(t), own = f.seedGoal('合成目标');
   await f.learn(own);
-  const a = f.claim(own, '原句甲。'), b = f.claim(own, '原句乙。');
-  const protectedId = f.claim(own, '受保护的原句。', { protectedItem: true });
-  const long = f.claim(own, '合'.repeat(610) + '尾部有重要例外。');
+  const a = f.claim(own, '甲流程先说明写作用途。'), b = f.claim(own, '乙流程先说明写作范围。');
+  const concrete = f.claim(own, '把素材文件夹分成给人和给助手的两份。');
+  const protectedId = f.claim(own, '用户手写的安排。', { protectedItem: true });
+  const long = f.claim(own, '合'.repeat(610) + '末尾还有重要条件。');
   const job = f.induction.enqueue(f.plan(own, 'node_leave'));
   const draft = modelView(job.input).understandings.find(row => row.id === long);
   assert.equal(count(draft.content), 600);
   assert.equal(draft.truncated, true);
-  const groups = [group([a, b]), group([a, b]), group([a, long])];
-  const result = f.commit(job, inductionResult({ merges: [{ keepId: a, mergeIds: [protectedId], reason: '合成提议' }],
-    inductions: groups, fidelity: [...covers(groups[0], [true, false]), ...covers(groups[1], [true, true], null, 1).slice(0, 1),
-      ...covers(groups[2], [true, true], null, 2)] })).resultRef;
-  assert.deepEqual(result.inductions, []);
-  assert.deepEqual(result.rejected.map(row => row.code), ['USER_PROTECTED', 'INDUCTION_FIDELITY', 'INDUCTION_FIDELITY', 'INDUCTION_SOURCES']);
-  assert.ok(f.repo.list('tree_items').every(item => item.lifecycle === 'active'));
+
+  const result = f.commit(job, inductionResult(job.input, {
+    merges: [protectedId, long].map(id => ({ keepId: a, mergeIds: [id], reason: '合成提议' })),
+    judgments: [a, b, concrete, protectedId, long].map(id => judgment(id, id === a || id === b)),
+    principles: [principle([a, concrete]), principle([a]), principle([a, b])],
+  })).resultRef;
+  assert.deepEqual(result.merges, []);
+  assert.deepEqual(result.principles.map(row => row.subsumedItemIds), [[a, b]]);
+  assert.deepEqual(result.rejected.map(({ partition, index, code }) => ({ partition, index, code })), [
+    { partition: 'merges', index: 0, code: 'USER_PROTECTED' },
+    { partition: 'merges', index: 1, code: 'INDUCTION_MERGE' },
+    { partition: 'principles', index: 0, code: 'INDUCTION_SOURCES' },
+    { partition: 'principles', index: 1, code: 'INDUCTION_SOURCES' },
+  ]);
+  assert.deepEqual([concrete, protectedId, long].map(id => f.repo.get('tree_items', id).lifecycle), ['active', 'active', 'active']);
+  assert.ok(f.builder.build([own], 'main').itemVersions.some(row => row.itemId === concrete));
 });
 
-test('unsupported claims and missing added results reject only their groups', async t => {
+test('invalid judgments and retired output fields reject the whole output before writing', async t => {
   const f = fixture(t), own = f.seedGoal('合成目标');
   await f.learn(own);
-  const alignment = ['文章', '说明', '图解'].map(kind => f.claim(own, `写${kind}时概念和结构要对齐。`));
-  const location = ['卡片', '清单'].map(kind => f.claim(own, `${kind}开头注明适用对象。`));
-  const review = ['标题', '小结'].map(kind => f.claim(own, `${kind}写完后校对。`));
-  const added = '只有概念和结构对齐，才可能形成连贯表达。';
-  const unsupported = { ...group(alignment, added), added };
-  const supported = group(location, '开头注明适用对象。');
-  const malformed = group(review, '写完后校对。');
-  delete malformed.added;
+  const a = f.claim(own, '原句甲。'), b = f.claim(own, '原句乙。');
+  const excerpt = f.claim(own, '合'.repeat(610));
+  const old = f.claim(own, '已归纳的旧条目。');
+  f.asModel('consolidation', [own]);
+  f.items.subsume(f.cmd({ itemId: old, version: 1, subsumedBy: a, sourceRefs: [f.ref] },
+    { ...f.expected('tree_items', old), ...f.expected('tree_items', a) }));
   const job = f.induction.enqueue(f.plan(own, 'node_leave'));
-  const result = f.commit(job, inductionResult({
-    inductions: [unsupported, supported, malformed],
-    fidelity: [...covers(unsupported, [true, true, true]), ...covers(supported, [true, true], null, 1),
-      ...covers(malformed, [true, true], null, 2)],
-  })).resultRef;
+  const output = inductionResult(job.input, {
+    judgments: [judgment(a, true), judgment(b, true), judgment(excerpt, false)],
+    principles: [principle([a, b])],
+  });
+  assert.deepEqual(validateOutput('consolidation', output, job.input), output);
+  for (const invalid of [
+    { ...output, judgments: output.judgments.slice(1) },
+    { ...output, judgments: [...output.judgments, judgment(a, true)] },
+    { ...output, judgments: [...output.judgments, judgment(old, false)] },
+    { ...output, judgments: [...output.judgments.slice(0, 2), judgment(excerpt, true)] },
+    { ...output, judgments: [...output.judgments.slice(0, 2), judgment('unknown', false)] },
+    { ...output, fidelity: [] },
+    { ...output, principles: [{ ...output.principles[0], exceptions: '旧例外' }] },
+    { ...output, principles: [{ ...output.principles[0], added: '' }] },
+  ]) assert.throws(() => validateOutput('consolidation', invalid, job.input), { code: 'INVALID_OUTPUT' });
+  const done = f.receive(job, { ...output, judgments: output.judgments.slice(1) });
+  assert.equal(done.status, 'invalid_output');
+  assert.equal(done.error.code, 'INVALID_OUTPUT');
+  assert.equal(f.repo.get('tree_items', a).lifecycle, 'active');
+  assert.equal(f.repo.get('tree_items', b).lifecycle, 'active');
+  assert.ok(!f.repo.get('tree_nodes', own).inductionThroughTurnId);
+});
 
-  assert.equal(result.inductions.length, 1);
-  assert.deepEqual(result.inductions[0].subsumedItemIds, location);
-  assert.deepEqual(result.rejected.map(({ partition, index, code }) => ({ partition, index, code })), [
-    { partition: 'inductions', index: 0, code: 'INDUCTION_ADDED' },
-    { partition: 'inductions', index: 2, code: 'INVALID_SHAPE' },
-  ]);
-  assert.equal(result.rejected[0].added, added);
-  const active = f.builder.activeItems([own]).map(({ item }) => item.id);
-  assert.deepEqual(new Set(active), new Set([...alignment, ...review, result.inductions[0].itemId]));
+test('legacy frozen induction cannot write with the new rules, and unsent work can be refrozen', async t => {
+  const f = fixture(t), own = f.seedGoal('合成目标');
+  await f.learn(own);
+  const plan = f.plan(own, 'node_leave'), job = f.induction.enqueue(plan);
+  const version = 'arcfold.tree.consolidation/6.0.0', promptHash = digest(version);
+  f.repo.transaction(() => f.repo.save('tree_jobs',
+    { ...job, prompt: { ...job.prompt, version, text: version, hash: promptHash }, promptHash, specificationHash: digest('old') },
+    job.revision));
+  assert.throws(() => f.jobs.prepare(job.id), { code: 'JOB_STALE' });
+  f.jobs.transition(job.id, 'stale', { error: { code: 'JOB_STALE' } });
+  const updated = f.induction.enqueue(plan);
+  assert.equal(updated.id, job.id);
+  assert.equal(updated.prompt.version, 'arcfold.tree.consolidation/7.0.0');
+  assert.equal(f.commit(updated).status, 'committed');
 });
 
 test('a frozen induction cannot alter a changed item or turn; only unsent work may use the same stable job key', async t => {
@@ -198,7 +263,7 @@ test('budget requires over six thousand mounted characters and tracks one-fifth 
   const job = f.induction.enqueue(plan);
   assert.equal(f.induction.active(own), true);
   assert.equal(f.induction.active(parent), true);
-  f.commit(job, inductionResult());
+  f.commit(job);
   assert.equal(f.repo.get('tree_nodes', own).inductionBudget[plan.pathKey], 6600);
   for (let i = 0; i < 2; i++) f.claim(own, String(i) + '新'.repeat(650));
   await f.learn(own);
@@ -214,9 +279,9 @@ test('the native 0.8.1 compaction prompt and output path stay separate', () => {
   const old = compilePrompt('consolidation'), next = compilePrompt('consolidation', INDUCTION_PROTOCOL);
   assert.equal(old.hash, '5ca530ba25b821e49e9e3f8808198014bb34076d9995c09683e70feab5c7aa1f');
   assert.notEqual(next.hash, old.hash);
-  const input = { ...envelope('consolidation'), outputProtocol: INDUCTION_PROTOCOL };
+  const input = { ...envelope('consolidation'), outputProtocol: INDUCTION_PROTOCOL, understandings: [] };
   assert.throws(() => validateOutput('consolidation', minimal.consolidation, input), { code: 'INVALID_OUTPUT' });
-  assert.deepEqual(validateOutput('consolidation', inductionResult(), input), inductionResult());
+  assert.deepEqual(validateOutput('consolidation', inductionResult(input), input), inductionResult(input));
 });
 
 test('native departure runs checkpoint learning, its signal reflection, then induction', async t => {
@@ -231,7 +296,7 @@ test('native departure runs checkpoint learning, its signal reflection, then ind
     if (input?.outputProtocol === REFLECTION_PROTOCOL) return {
       attributions: input.signals.map(signal => ({ signalId: signal.id, itemId: null, followed: null, reason: '合成场景中没有对应条目' })), fixes: [], notes: [],
     };
-    if (input?.outputProtocol === INDUCTION_PROTOCOL) return inductionResult();
+    if (input?.outputProtocol === INDUCTION_PROTOCOL) return inductionResult(input);
     return '合成答复。';
   }, { requestTimeoutMs: 15000 });
   f.runtime.attribution.timers = { setTimeout: callback => setTimeout(callback, 30000), clearTimeout };

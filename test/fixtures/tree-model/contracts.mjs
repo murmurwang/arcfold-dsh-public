@@ -1,5 +1,11 @@
 import { CHECKPOINT_LEARNING } from '../../../src/tree/checkpoint-prompt.mjs';
-export const inductionResult = (overrides = {}) => ({ merges: [], inductions: [], fidelity: [], ...overrides });
+export const inductionResult = ({ understandings }, overrides = {}) => ({
+  merges: [],
+  judgments: understandings.filter(item => !item.subsumed).map(({ id }) =>
+    ({ itemId: id, inducible: false, reason: '合成条目保留其具体安排。' })),
+  principles: [],
+  ...overrides,
+});
 
 import { digest } from '../../../src/tree/contracts.mjs';
 export const short = { situation: '开始写入前', action: '核对已有内容', basis: '曾被覆盖', notApplicable: '全新文件' };

@@ -22,7 +22,7 @@ test('a verified harden reminder reaches the next main request only in its metho
         fixes: [{ op: 'harden', itemId: methodId, itemVersion: 1, signalIds: [signal.id], reason: '合成答复漏做核对',
           sourceIds: [signal.sourceId], detail: { hooks: [{ moment: 'user_message', action: 'add_context', conditions: [], message: reminder }] } }], notes: [] };
     }
-    if (input?.outputProtocol === INDUCTION_PROTOCOL) return inductionResult();
+    if (input?.outputProtocol === INDUCTION_PROTOCOL) return inductionResult(input);
     if (role !== 'main') return minimal[role];
     if (readNext) {
       readNext = false;

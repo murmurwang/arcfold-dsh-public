@@ -15,7 +15,7 @@ test('native provider receives the other session’s same-goal answer without si
     }
     if (row.role === 'learning') return checkpointResult();
     if (row.role === 'verification') return emptyVerification();
-    if (row.role === 'consolidation') return inductionResult();
+    if (row.role === 'consolidation') return inductionResult(row.input);
     return JSON.stringify(row.body.messages).includes('相册私有') ? '相册独有答复' : '集合、慢行观察、结束收尾';
   });
   // This fixture checks context selection. The attribution deadline has its
@@ -42,7 +42,7 @@ test('a new session leaving a goal schedules exactly one induction per completed
     }
     if (row.role === 'learning') return checkpointResult();
     if (row.role === 'verification') return emptyVerification();
-    if (row.role === 'consolidation') return inductionResult();
+    if (row.role === 'consolidation') return inductionResult(row.input);
     return '合成答复';
   });
   f.runtime.attribution.timers = { setTimeout: callback => setTimeout(callback, 60_000), clearTimeout };

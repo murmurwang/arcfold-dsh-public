@@ -6,7 +6,7 @@ import { modelView } from './model-view.mjs';
 import { MOVE_INVALIDATIONS } from './tree.mjs';
 import { CHECKPOINT_LEARNING } from './checkpoint-prompt.mjs';
 import { REFLECTION_PROTOCOL } from './reflection-prompt.mjs';
-import { INDUCTION_PROTOCOL } from './induction-prompt.mjs';
+import { INDUCTION_PROTOCOL, INDUCTION_VERSION } from './induction-prompt.mjs';
 
 export const ROLE_LIMITS = Object.freeze({ main: 8192, attribution: 2048, learning: 8192, consolidation: 8192, verification: 8192, script_writer: 8192 });
 export const WRITER_TOOLS = Object.freeze(['writer_read', 'writer_list', 'writer_search', 'writer_put', 'writer_probe', 'writer_finish']);
@@ -106,6 +106,8 @@ export class TreeJobs {
           this.repo.meta().treeRevision !== job.input.scope.treeRevision) fail('JOB_STALE', 'Reflection order or scope changed');
     }
     if (job.role === 'consolidation' && job.input.outputProtocol === INDUCTION_PROTOCOL) {
+      if (job.prompt.version !== INDUCTION_VERSION)
+        fail('JOB_STALE', 'Legacy induction output is retained as history');
       const { pathNodeId, turnId, pathKey } = job.input.induction, node = this.repo.get('tree_nodes', pathNodeId);
       if (!node || node.deleted || node.learnedThroughTurnId !== turnId ||
           job.input.scope.treeRevision !== this.repo.meta().treeRevision ||
