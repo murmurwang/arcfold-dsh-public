@@ -20,7 +20,7 @@ async function conversation(t, attribution) {
     if (row.role === 'attribution') return { actions: attribution(turnNo, ids, repo, row), statusChanges: [] };
     if (row.role === 'learning') return checkpointResult();
     if (row.role === 'verification') return emptyVerification();
-    if (row.role === 'consolidation') return inductionResult();
+    if (row.role === 'consolidation') return inductionResult(row.input);
     if (row.role === 'main') mains.push({ turnNo, body: row.body });
     return '合成答复。';
   });

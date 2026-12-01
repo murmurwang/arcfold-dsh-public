@@ -269,9 +269,12 @@ export class ItemService extends DomainService {
       this.#copyBundle(item, old.version, version); this.replace('tree_items', item, { activeVersion: version, userProtected: true, validation: 'supported' }); return { itemId: item.id, version };
     });
   }
-  #withdraw(item, reason, lifecycle = 'withdrawn') {
+  #disableExecution(item, reason) {
     for (const hook of this.repo.list('tree_hooks', h => h.methodId === item.id && h.enabled)) this.replace('tree_hooks', hook, { enabled: false });
     for (const run of this.repo.list('tree_script_runs', r => r.methodVersion?.itemId === item.id && !['succeeded', 'failed', 'revoked'].includes(r.state))) this.replace('tree_script_runs', run, { state: 'revoked', denial: reason });
+  }
+  #withdraw(item, reason, lifecycle = 'withdrawn') {
+    this.#disableExecution(item, reason);
     for (const e of this.repo.list('tree_exposures', e => !e.revoked && e.itemVersions.some(v => v.itemId === item.id))) this.replace('tree_exposures', e, { revoked: true, invalidationReason: reason });
     this.replace('tree_items', item, { lifecycle, ...(item.subsumedBy ? { subsumedBy: null } : {}) });
   }
@@ -303,6 +306,33 @@ export class ItemService extends DomainService {
       this.refs(this.version(target.id, target.activeVersion).sourceRefs);
       this.replace('tree_items', item, { lifecycle: 'subsumed', subsumedBy: target.id });
       return { itemId: item.id, version: item.activeVersion, lifecycle: 'subsumed', subsumedBy: target.id };
+    });
+  }
+  mergeDuplicate(command) {
+    return this.repo.command('mergeDuplicateItem', command, this.actor(['consolidation']), () => {
+      const { keepId, nodeId } = command.input;
+      shape(command.input, ['itemId', 'version', 'keepId', 'nodeId', 'sourceRefs']);
+      const duplicate = this.#subsumptionItem(command, 'active');
+      const keep = this.#writableItem(keepId);
+      this.repo.requireExpected(command, 'tree_items', keep.id);
+      this.scoped(keep.nodeId);
+      this.scoped(nodeId);
+      if (keep.id === duplicate.id || keep.kind !== duplicate.kind || keep.lifecycle !== 'active' || keep.stale)
+        fail('INDUCTION_MERGE', 'Duplicate requires a different current item of the same kind');
+      this.refs(this.version(keep.id, keep.activeVersion).sourceRefs);
+      if (![keep.nodeId, duplicate.nodeId].every(id => this.repo.ancestors(id).some(node => node.id === nodeId)))
+        fail('OUT_OF_SCOPE', 'Duplicate items must merge into a common goal');
+      if (keep.nodeId !== nodeId) {
+        if (keep.userProtected) fail('USER_PROTECTED', 'A merge cannot move a protected item');
+        this.replace('tree_items', keep, { nodeId, validation: 'unverified',
+          originChain: [...new Set([...(keep.originChain ?? [keep.originNodeId]), nodeId])] });
+        for (const hook of this.repo.list('tree_hooks', hook => hook.methodId === keep.id && hook.enabled))
+          this.replace('tree_hooks', hook, { scopeNodeId: nodeId });
+      }
+      this.#disableExecution(duplicate, 'merged_into_version');
+      const mergedInto = { itemId: keep.id, version: keep.activeVersion };
+      this.replace('tree_items', duplicate, { lifecycle: 'withdrawn', mergedInto });
+      return { itemId: duplicate.id, mergedInto, nodeId };
     });
   }
   restore(command) {

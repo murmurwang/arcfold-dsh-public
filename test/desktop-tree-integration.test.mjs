@@ -70,7 +70,7 @@ test('two conversations do not exchange their background model choices', async t
     if (role === 'attribution') return { actions: [{ action: 'create', name: input.sources.find(source => source.role === 'user').text }], statusChanges: [] };
     if (role === 'learning') return checkpointResult();
     if (role === 'verification') return emptyVerification();
-    if (role === 'consolidation') return input.outputProtocol === INDUCTION_PROTOCOL ? inductionResult() : minimal.consolidation;
+    if (role === 'consolidation') return input.outputProtocol === INDUCTION_PROTOCOL ? inductionResult(input) : minimal.consolidation;
     return '合成回复';
   };
   const fixture = await bootstrapFixture(t, answer, { webOnly: true, desktop: true, webMainModel: 'deepseek-v4-pro' });
