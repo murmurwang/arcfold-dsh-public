@@ -141,6 +141,7 @@ function ItemCard({ source, item, relatedItems = [], onDone }) {
 function NodeDetail({ source, detail, onDone, navigate = id => source.select(id) }) {
   const { node, summary } = detail, [name, setName] = useState(node.name), [nameRevision, setNameRevision] = useState(node.revision);
   const items = detail.items.filter(item => item.lifecycle !== 'withdrawn');
+  const decisions = summary?.body.decisions ?? [];
   return h('section', { className: 'tree-detail' },
     h('nav', { className: 'tree-breadcrumbs', 'aria-label': '目标路径' }, detail.path.slice(0, -1).map(n => h(React.Fragment, { key: n.id }, button(n.name, () => navigate(n.id), { title: n.name }), h('span', { 'aria-hidden': true }, '›')))),
     h('details', { className: 'tree-node-title' }, h('summary', { onClick: e => { if (!e.currentTarget.parentElement.open) { setName(node.name); setNameRevision(node.revision); } } }, h('h2', null, node.name)),
@@ -150,7 +151,7 @@ function NodeDetail({ source, detail, onDone, navigate = id => source.select(id)
       h('p', null, summary.oneLine), summary.body.status && summary.body.status !== summary.oneLine && h('p', null, summary.body.status),
       h('details', { className: 'tree-summary-more' }, h('summary', null, '展开完整摘要'),
         summary.body.outputs.length > 0 && h(React.Fragment, null, h('h4', null, '已有产出'), h('ul', null, summary.body.outputs.map((text, i) => h('li', { key: i }, text)))),
-        summary.body.decisions.length > 0 && h(React.Fragment, null, h('h4', null, '已作出的决定'), h('ul', null, summary.body.decisions.map((decision, i) => h('li', { key: i }, decision.what)))),
+        decisions.length > 0 && h(React.Fragment, null, h('h4', null, '已作出的决定'), h('ul', null, decisions.map((decision, i) => h('li', { key: i }, decision.what)))),
         summary.body.next && h('p', null, '下一步：' + summary.body.next), summary.body.pending.length > 0 && h(React.Fragment, null, h('h4', null, '待确认'), h('ul', null, summary.body.pending.map((text, i) => h('li', { key: i }, text)))))) : h('p', { className: 'tree-empty' }, '还没有整理出的摘要。')),
     h('div', { className: 'tree-detail-grid' },
       ...[['理解', items.filter(item => item.kind === 'understanding')], ['方法', items.filter(item => item.kind !== 'understanding')]].map(([label, entries]) => h('section', { className: 'tree-panel', key: label }, h('h3', null, label, h('small', null, entries.length + ' 条')), entries.length ? entries.map(item => h(ItemCard, { key: item.id, source, item, relatedItems: detail.items, onDone })) : h('p', { className: 'tree-empty' }, label === '理解' ? '还没有理解。' : '还没有方法。'))),

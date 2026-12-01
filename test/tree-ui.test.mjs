@@ -205,6 +205,42 @@ test('jsdom through official RPC renders empty metrics, edits a node and preserv
   assert.equal(dom.calls.filter(c => c.endpoint.endsWith('/item.confirm')).length, 1);
 });
 
+test('the goal details render summaries with and without a historical decisions list', async t => {
+  const f = uiFixture(t);
+  const legacy = f.seedGoal('已有历史决定的目标');
+  const current = f.seedGoal('新格式摘要的目标');
+  const summary = {
+    status: '合成进度', outputs: ['合成产出'], next: '合成下一步', pending: ['合成待确认项'],
+  };
+  f.repo.transaction(() => {
+    for (const [nodeId, body] of [
+      [legacy, { ...summary, decisions: [{ what: '合成历史决定', by: 'user' }] }],
+      [current, summary],
+    ]) {
+      const node = f.repo.get('tree_nodes', nodeId);
+      const id = digest(['summary', nodeId, 1]);
+      f.repo.save('tree_summaries', { id, nodeId, version: 1, oneLine: '合成概要', body,
+        throughTurnIds: [], sourceRefs: [f.ref], previousVersion: null });
+      f.repo.save('tree_nodes', { ...node, currentSummaryId: id }, node.revision);
+    }
+  });
+
+  const dom = await domFixture(t, f);
+  await dom.render(React.createElement(TreeView, { source: dom.source }));
+  await dom.click('已有历史决定的目标');
+  const legacySummary = document.querySelector('.tree-summary');
+  assert.match(legacySummary.textContent, /已作出的决定/);
+  assert.match(legacySummary.textContent, /合成历史决定/);
+
+  await dom.click('新格式摘要的目标');
+  const currentSummary = document.querySelector('.tree-summary');
+  assert.ok(currentSummary);
+  assert.doesNotMatch(currentSummary.textContent, /已作出的决定|合成历史决定/);
+  for (const text of ['合成概要', '合成进度', '合成产出', '合成下一步', '合成待确认项']) {
+    assert.ok(currentSummary.textContent.includes(text), text);
+  }
+});
+
 test('G6 browser shows the full overflow reason and original, and submits an explicit branch without retry', async t => {
   const f = uiFixture(t), branch = f.create('我继续这一支'); let selected = null, mutations = 0;
   f.service.attribution = { capacity: () => ({ limit: 2000, count: selected ? 1 : 2001, totalCount: 2001, blocked: !selected,
