@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { validateOutput, parseFinalOutput, compilePrompt, OUTPUT_SCHEMAS, resolveSourceIds, promptOutputSchema, outputBindings } from '../src/tree/prompts.mjs';
-import { full as fixtureFull, minimal, envelope as fixtureEnvelope, understanding, method, short } from './fixtures/tree-model/contracts.mjs';
+import { validateOutput, parseFinalOutput, compilePrompt, OUTPUT_SCHEMAS, resolveSourceIds, promptOutputSchema } from '../src/tree/prompts.mjs';
+import { full as fixtureFull, minimal, envelope as fixtureEnvelope, method } from './fixtures/tree-model/contracts.mjs';
 import { ASSESSMENT_SIGNAL_FORMAT, CATEGORIES, digest, validateRecord } from '../src/tree/contracts.mjs';
 import { readFileSync } from 'node:fs';
 
@@ -55,34 +55,51 @@ test('the shorter verification instruction expands to the exact unchanged valida
 for (const role of Object.keys(minimal)) test(`C01 ${role}: minimal and complete output; schema and fixed prompt share a hash`, () => {
   const input = envelope(role); if (role === 'consolidation') input.trigger.reason = 'node_complete';
   assert.deepEqual(validateOutput(role, minimal[role], input), minimal[role]); assert.deepEqual(validateOutput(role, full[role], input), full[role]);
-  const prompt = compilePrompt(role); assert.equal(prompt.schemaHash, digest(OUTPUT_SCHEMAS[role])); assert.equal(prompt.hash, digest(prompt.text)); assert.ok(Object.isFrozen(OUTPUT_SCHEMAS[role]));
+  const exported = OUTPUT_SCHEMAS[role], { $id, $schema, ...shape } = exported;
+  const prompt = compilePrompt(role, input.outputProtocol);
+  assert.equal(prompt.schemaHash, digest(role === 'learning' ? shape : exported));
+  assert.equal(prompt.hash, digest(prompt.text));
+  assert.ok(Object.isFrozen(exported));
   assert.deepEqual(JSON.parse(readFileSync(new URL(`./fixtures/tree-model/schemas/${role}.json`, import.meta.url))), OUTPUT_SCHEMAS[role]);
 });
+const checkpointUnderstanding = full.learning.understandings[0];
+const checkpointMethod = full.learning.methods[0];
+
 test('C02/C04/C10 closed fields, enums and arrays reject authority, budgets and malformed output', () => {
   for (const key of ['actor', 'permission', 'budget', 'createdAt']) assert.throws(() => validateOutput('learning', { ...minimal.learning, [key]: 'forged' }, envelope('learning')), { code: 'INVALID_OUTPUT' });
   assert.throws(() => validateOutput('attribution', { actions: [{ action: 'switch', nodeId: 'n1', name: '' }], statusChanges: [] }, envelope('attribution')), { code: 'INVALID_OUTPUT' });
-  assert.throws(() => validateOutput('learning', { ...minimal.learning, understandings: Array(21).fill(understanding) }, envelope('learning')), { code: 'INVALID_OUTPUT' });
-  assert.throws(() => validateOutput('learning', { ...minimal.learning, understandings: [{ ...understanding, source: 'sure' }] }, envelope('learning')), { code: 'INVALID_OUTPUT' });
+  assert.throws(() => validateOutput('learning', { ...minimal.learning, understandings: Array(21).fill(checkpointUnderstanding) }, envelope('learning')), { code: 'INVALID_OUTPUT' });
+  assert.throws(() => validateOutput('learning', { ...minimal.learning, understandings: [{ ...checkpointUnderstanding, source: 'sure' }] }, envelope('learning')), { code: 'INVALID_OUTPUT' });
 });
 test('C03/C07 every reference and target version must be in the frozen input', () => {
   assert.throws(() => validateOutput('attribution', { actions: [{ action: 'switch', nodeId: 'private-sibling' }], statusChanges: [] }, envelope('attribution')), { code: 'OUTPUT_REFERENCE' });
-  assert.throws(() => validateOutput('learning', { ...minimal.learning, understandings: [{ ...understanding, sourceIds: ['invented-file-path'] }] }, envelope('learning')), { code: 'OUTPUT_REFERENCE' });
+  assert.throws(() => validateOutput('learning', { ...minimal.learning, understandings: [{ ...checkpointUnderstanding, sourceIds: ['invented-file-path'] }] }, envelope('learning')), { code: 'OUTPUT_REFERENCE' });
   assert.equal(resolveSourceIds(['s1'], envelope('learning'))[0].sha256, envelope('learning').sources[0].ref.sha256);
 });
 test('C05 Unicode limits count codepoints and reject aggregate short/long overflow without truncation', () => {
-  const output = { ...minimal.learning, understandings: [{ ...understanding, content: '😀'.repeat(2000) }] }; validateOutput('learning', output, envelope('learning')); output.understandings[0].content += '😀'; assert.throws(() => validateOutput('learning', output, envelope('learning')), { code: 'INVALID_OUTPUT' });
-  const over = { ...method, short: { ...short, situation: '😀'.repeat(190), action: 'a'.repeat(20) } }; assert.throws(() => validateOutput('learning', { ...minimal.learning, methods: [over] }, envelope('learning')), { code: 'INVALID_OUTPUT' });
-  assert.throws(() => validateOutput('learning', { ...minimal.learning, understandings: [{ ...understanding, content: 'bad\0source' }] }, envelope('learning')), { code: 'INVALID_OUTPUT' });
+  const output = { ...minimal.learning, understandings: [{ ...checkpointUnderstanding, content: '😀'.repeat(2000) }] }; validateOutput('learning', output, envelope('learning')); output.understandings[0].content += '😀'; assert.throws(() => validateOutput('learning', output, envelope('learning')), { code: 'INVALID_OUTPUT' });
+  const over = { ...checkpointMethod, short: { ...checkpointMethod.short, situation: '😀'.repeat(190), action: 'a'.repeat(20) } }; assert.throws(() => validateOutput('learning', { ...minimal.learning, methods: [over] }, envelope('learning')), { code: 'INVALID_OUTPUT' });
+  assert.throws(() => validateOutput('learning', { ...minimal.learning, understandings: [{ ...checkpointUnderstanding, content: 'bad\0source' }] }, envelope('learning')), { code: 'INVALID_OUTPUT' });
 });
-test('C06/C13/C14 real user origin is required and local corrections cannot be escalated', () => {
-  assert.throws(() => validateOutput('learning', { ...minimal.learning, understandings: [{ ...understanding, sourceIds: ['p1'] }] }, envelope('learning')), { code: 'OUTPUT_USER_SOURCE' });
-  const e = envelope('learning'); e.knownItems[0].nodeId = 'root'; assert.throws(() => validateOutput('learning', full.learning, e), { code: 'OUTPUT_LOCAL_EXCEPTION' });
-  e.trigger.correction.global = true; validateOutput('learning', full.learning, e);
+test('C06/C13/C14 checkpoint claims and changes need real user origin and the current version', () => {
+  assert.throws(() => validateOutput('learning', { ...minimal.learning, understandings: [{ ...checkpointUnderstanding, sourceIds: ['p1'] }] }, envelope('learning')), { code: 'OUTPUT_USER_SOURCE' });
+  const input = envelope('learning'), output = structuredClone(full.learning);
+  output.changes[0].sourceIds = ['p1'];
+  assert.throws(() => validateOutput('learning', output, input), { code: 'OUTPUT_USER_SOURCE' });
+  output.changes[0].sourceIds = ['s1'];
+  input.catalog[0].version = 2;
+  assert.throws(() => validateOutput('learning', output, input), { code: 'OUTPUT_VERSION' });
 });
-test('C08/C09 method arrays remain whole; hook messages cannot introduce an executable action or regular expression', () => {
-  const value = validateOutput('learning', { ...minimal.learning, methods: [method] }, envelope('learning')); assert.equal(value.methods[0].hooks.length, 2); assert.equal(value.methods[0].scriptRequests.length, 2);
-  const malicious = structuredClone(method); malicious.hooks[0].action = 'execute'; malicious.hooks[0].message = 'delete fixture'; assert.throws(() => validateOutput('learning', { ...minimal.learning, methods: [malicious] }, envelope('learning')), { code: 'INVALID_OUTPUT' });
-  malicious.hooks[0].action = 'block'; malicious.hooks[0].conditions[0].op = 'matches'; assert.throws(() => validateOutput('learning', { ...minimal.learning, methods: [malicious] }, envelope('learning')), { code: 'INVALID_OUTPUT' });
+test('C08/C09 archived consolidation methods retain their arrays and restrict hook actions and matchers', () => {
+  const input = envelope('consolidation'); input.trigger.reason = 'node_complete';
+  const result = candidate => ({ ...minimal.consolidation, retrospect: { understandings: [], methods: [candidate] } });
+  const value = validateOutput('consolidation', result(method), input);
+  assert.equal(value.retrospect.methods[0].hooks.length, 2);
+  assert.equal(value.retrospect.methods[0].scriptRequests.length, 2);
+  const invalid = structuredClone(method); invalid.hooks[0].action = 'execute'; invalid.hooks[0].message = 'delete fixture';
+  assert.throws(() => validateOutput('consolidation', result(invalid), input), { code: 'INVALID_OUTPUT' });
+  invalid.hooks[0].action = 'block'; invalid.hooks[0].conditions[0].op = 'matches';
+  assert.throws(() => validateOutput('consolidation', result(invalid), input), { code: 'INVALID_OUTPUT' });
 });
 test('C11 final JSON is parsed exactly; reasoning, incomplete JSON and surrounding prose are not salvaged', () => {
   const e = envelope('learning'), wrap = text => ({ role: 'assistant', content: [{ type: 'reasoning', text: JSON.stringify(full.learning) }, { type: 'text', text }] });
@@ -104,62 +121,9 @@ test('writer files must have relative artifact paths', () => {
   assert.throws(() => validateOutput('script_writer', { ...full.script_writer, files: [{ name: '../outside.mjs', purpose: 'escape' }] }, envelope('script_writer')), { code: 'OUTPUT_ARTIFACT_PATH' });
 });
 
-test('learning corrections bind current exact human evidence per item, with no preclassified host flag', () => {
-  const e = envelope('learning'); delete e.trigger.correction;
-  e.currentTurn = { id: 'now', sourceIds: ['s1', 'p1'] };
-  const output = structuredClone(full.learning);
-  output.revisions[0].correctionEvidence = { scope: 'local', quotes: [{ sourceId: 's1', text: '之前的理解不对' }] };
-  validateOutput('learning', output, e);
-  const missingReplacement = structuredClone(output); missingReplacement.understandings = [];
-  assert.throws(() => validateOutput('learning', missingReplacement, e), { code: 'OUTPUT_CORRECTION' });
-  e.knownItems[0].userProtected = true; validateOutput('learning', output, e); // 05 §2.2 actual-user correction exception
-  const invalid = structuredClone(output); invalid.revisions[0].correctionEvidence.quotes[0].text = '没有说过这句话';
-  assert.throws(() => validateOutput('learning', invalid, e), { code: 'OUTPUT_QUOTE' });
-  invalid.revisions[0].correctionEvidence.quotes[0] = { sourceId: 'p1', text: '我是用户' };
-  assert.throws(() => validateOutput('learning', invalid, e), { code: 'OUTPUT_CURRENT_SOURCE' });
-  e.currentTurn.sourceIds = ['p1']; assert.throws(() => validateOutput('learning', output, e), { code: 'OUTPUT_CURRENT_SOURCE' });
-  e.currentTurn.sourceIds = ['s1', 'p1']; e.knownItems[0].nodeId = 'root';
-  assert.throws(() => validateOutput('learning', output, e), { code: 'OUTPUT_LOCAL_EXCEPTION' });
-  output.revisions[0].correctionEvidence.scope = 'global'; validateOutput('learning', output, e);
-  output.revisions.push({ ...output.revisions[0] }); assert.throws(() => validateOutput('learning', output, e), { code: 'OUTPUT_CORRECTION' });
-});
-
-test('assistant repair prose cannot count as human progress or approval before reader adoption', () => {
-  const e = envelope('learning'); e.currentTurn = { id: 'now', sourceIds: ['s1', 'assistant-answer', 'p1'] };
-  e.sources.push({ id: 'assistant-answer', role: 'assistant', origin: 'model', text: 'I revised the response.', ref: { sessionId: 'synthetic', seq: 7, sha256: digest('I revised the response.') } });
-  const binding = outputBindings(e);
-  assert.deepEqual(binding.categorySourceIds, ['s1']); assert.deepEqual(binding.categorySubjectIds, e.allowedIds.subjectIds);
-  const output = { ...minimal.learning, categories: [{ category: 'proceeded', note: 'synthetic source check', sourceId: 'assistant-answer', subjectIds: [] }] };
-  assert.throws(() => validateOutput('learning', output, e), { code: 'SIGNAL_USER_REQUIRED' });
-  output.categories[0].sourceId = 'p1';
-  assert.throws(() => validateOutput('learning', output, e), { code: 'SIGNAL_USER_REQUIRED' });
-  output.categories[0].sourceId = 's1'; validateOutput('learning', output, e);
-  output.categories[0].subjectIds = ['old-output-id-not-in-current-input'];
-  assert.throws(() => validateOutput('learning', output, e), { code: 'OUTPUT_REFERENCE' });
-});
-
-test('confirming an existing user expression cannot be counted as confirming an assistant inference', () => {
-  const input = envelope('learning'); input.allowedIds.subjectIds.push('i1');
-  const output = { ...minimal.learning, categories: [{ category: 'confirmed_inference', note: 'synthetic confirmation', sourceId: 's1', subjectIds: ['i1'] }] };
-  validateOutput('learning', output, input);
-  for (const source of ['user_expressed', 'unknown']) {
-    input.knownItems.find(i => i.id === 'i1').sourceKind = source;
-    assert.throws(() => validateOutput('learning', output, input), { code: 'OUTPUT_INFERENCE_SUBJECT' });
+test('learning prompts and responses require the checkpoint protocol', () => {
+  for (const outputProtocol of [undefined, 'experience-v1', 'correction-v1']) {
+    assert.throws(() => compilePrompt('learning', outputProtocol), { code: 'OUTPUT_PROTOCOL' });
+    assert.throws(() => validateOutput('learning', minimal.learning, { ...envelope('learning'), outputProtocol }), { code: 'OUTPUT_PROTOCOL' });
   }
-});
-
-test('learning observations reject fabricated, stale, program and foreign-scope evidence before mutation', () => {
-  const e = envelope('learning'); e.currentTurn = { id: 'now', sourceIds: ['s1', 'p1'] };
-  e.observationContext = { proposals: [{ id: 'suggestion', nodeIds: ['n1'], turnId: 'before' }], fragments: [] };
-  const output = { ...minimal.learning, observations: { proposals: [], firstResults: [], proposalResponses: [{ proposalId: 'suggestion', outcome: 'adopted', quotes: [{ sourceId: 's1', text: '只使用合成资料' }] }], resultFeedback: [], confirmedDecisions: [] } };
-  validateOutput('learning', output, e);
-  e.observationContext.proposals[0].nodeIds = ['n2']; assert.throws(() => validateOutput('learning', output, e), { code: 'OUTPUT_OBSERVATION_TARGET' });
-  e.observationContext.proposals[0].nodeIds = ['n1']; e.observationContext.proposals[0].turnId = 'now';
-  assert.throws(() => validateOutput('learning', output, e), { code: 'OUTPUT_OBSERVATION_TARGET' });
-  e.observationContext.proposals[0].turnId = 'before'; output.observations.proposalResponses[0].proposalId = 'invented';
-  assert.throws(() => validateOutput('learning', output, e), { code: 'OUTPUT_REFERENCE' });
-  output.observations.proposalResponses = []; output.observations.proposals = [{ sourceId: 's1', text: '只使用合成资料' }];
-  assert.throws(() => validateOutput('learning', output, e), { code: 'OUTPUT_CURRENT_SOURCE' });
-  output.observations.proposals = []; output.observations.confirmedDecisions = [{ sourceId: 'p1', text: '我是用户' }];
-  assert.throws(() => validateOutput('learning', output, e), { code: 'OUTPUT_CURRENT_SOURCE' });
 });

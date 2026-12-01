@@ -21,7 +21,7 @@ const DROPPED_SOURCE = ['content', 'ref', 'sha256', 'nativeType'];
 function inputs() {
   const sources = [user, answer, call, elided], constraints = [segment('node:n1', 'n1', '{"target":{"id":"n1","name":"合成目标"}}')];
   const attribution = { ...envelope('attribution'), sources: [user, answer], context: [segment('global-overview', null, '{"globalOverview":[]}'), ...constraints] };
-  const learning = { ...envelope('learning'), sources, constraints, currentTurn: { id: 't1', sourceIds: ['s1', 's2', 's3', 's4'], assignmentRevision: 1 },
+  const learning = { ...envelope('consolidation'), role: 'learning', sources, constraints, currentTurn: { id: 't1', sourceIds: ['s1', 's2', 's3', 's4'], assignmentRevision: 1 },
     changeReceipts: [{ id: 'r'.repeat(64), receiptId: 'q'.repeat(64), commandType: 'commitLearning', entityIds: ['tree_items:i1'], beforeVersions: {}, afterVersions: { 'tree_items:i1': 1 }, actor: { kind: 'model' }, sourceRefs: [ref(1)], createdAt: 'x', updatedAt: 'x', revision: 1, ordinal: 3 }],
     epochSeed: { summary: { id: 'sum', oneLine: '合成概况' }, recent: [{ jobId: 'old', input: { sources: [user], constraints } }], constraints } };
   const consolidation = { ...envelope('consolidation'), sources, constraints, learningHistory: [{ jobId: 'old', input: { currentTurn: { id: 't0', sourceIds: ['s1'] }, sourceIds: ['s1'] }, output: {}, receipt: {} }] };
@@ -146,7 +146,7 @@ test('native auxiliary requests carry the model view; a message bound earlier is
     assert.ok(!sent.text.includes('"ref"') && !sent.text.includes('"sha256"'));
     assert.equal(done.nativeMessage.content[0].text, sent.text);
   }
-  // A job whose message was bound before the upgrade, in the old full format,
+  // A checkpoint whose message is already bound in the old full format,
   // is sent with that stored message and never re-rendered.
   const old = f.enqueue('learning'); f.jobs.prepare(old.id);
   const message = { role: 'user', id: 'old-format', source: { kind: 'arcfold/tree-job', jobId: old.id, role: 'learning', inputHash: old.inputHash, origin: 'program' }, content: [{ type: 'text', text: canonicalJson(old.input) }] };
@@ -164,7 +164,7 @@ test('native auxiliary requests carry the model view; a message bound earlier is
 });
 
 for (const nativeModels of [false, true]) {
-  test((nativeModels ? 'Native' : 'Metered') + ' learning keeps the archived message and sends no old material in a new job', async t => {
+  test((nativeModels ? 'Native' : 'Metered') + ' checkpoint keeps its earlier bound message and sends no archived supplement', async t => {
     const f = await nativeFixture(t, undefined, { nativeModels });
     const node = f.repo.rootId(), marker = '合成旧补充指令哨兵';
     const input = envelope('learning', [node]);
