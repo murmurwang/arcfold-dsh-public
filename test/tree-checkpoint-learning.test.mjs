@@ -42,7 +42,9 @@ test('a checkpoint freezes completed turns and applies signals, linked items and
   const f = learningFixture(t), first = await f.settle(), second = await f.settle('第二条合成经历。');
   const job = f.reading.enqueue(f.root, 'node_leave');
   assert.equal(job.input.outputProtocol, CHECKPOINT_LEARNING);
-  assert.equal(job.prompt.version, 'arcfold.tree.learning/7.2.0');
+  assert.equal(job.prompt.version, 'arcfold.tree.learning/7.3.0');
+  assert.equal(job.prompt.text.split('\n')[0], job.prompt.version);
+  assert.match(job.prompt.text, /先逐点分辨用户定下的要求和这次要推进的动作[^\n]+\n分三类：/);
   assert.deepEqual(job.input.turns.map(turn => turn.turnId), [first.id, second.id]);
   assert.equal(job.id, digest(['model_job', 'learning', digest(['checkpoint-learning', f.root, second.id])]));
   const third = await f.settle('排队以后的原话。');
