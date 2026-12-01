@@ -103,6 +103,24 @@ test('original versions outside the current candidate cannot be repaired as that
   assert.equal(f.repo.get('tree_items', item).activeVersion, 1);
 });
 
+test('the same item is learned later for an earlier signal and omitted for a later signal', async t => {
+  const f = setup(t);
+  f.service.appearances = () => ({ pathNodeIds: [f.node], exposureIds: [], visibleItemVersions: [],
+    fullItemVersions: [], truncatedItemVersions: [], readItemVersions: [] });
+  await f.signal();
+  const item = f.claim(f.node);
+  await f.signal();
+  const job = f.service.enqueue(f.node), [first, second] = job.input.signals;
+  const { attributions, rejected, repaired } = f.commit(job, { ...omitted,
+    attributions: [attr(first, item), attr(second, item)],
+    fixes: [fix(first, first.sourceId, 'rewrite', item, { content: '不应改写事后才出现的条目' })] }).resultRef;
+  assert.deepEqual(attributions.map(row => [row.stage, row.attributionStatus]), [['学到', '事后已学'], ['带上', undefined]]);
+  assert.ok(attributions[0].firstWriteOrdinal > attributions[0].turnEndOrdinal);
+  assert.deepEqual(repaired, []);
+  assert.deepEqual(rejected.map(row => row.code), ['REFLECTION_LEARNED_LATER']);
+  assert.equal(f.repo.get('tree_items', item).activeVersion, 1);
+});
+
 for (const op of ['write', 'rewrite', 'move', 'withdraw', 'mark_changed', 'restore']) {
   test(`a scoped ${op} repair persists the operation, phase, producer and original signal`, async t => {
     const f = setup(t), sibling = f.seedGoal('同一范围内的另一个目标'), root = f.repo.rootId();

@@ -9,6 +9,7 @@ const finished = new Set(['committed', 'failed', 'invalid_output', 'stale', 'can
 const unique = values => [...new Map(values.map(value => [canonicalJson(value), value])).values()];
 const itemVersionKey = (id, version) => digest(['item_version', id, version]);
 const order = (a, b) => a.ordinal - b.ordinal || a.id.localeCompare(b.id);
+const learnedLater = '事后已学';
 const permissions = {
   write: ['学到'], rewrite: ['学到', '挂对'], move: ['挂对'], harden: ['用上'],
   withdraw: ['学到'], mark_changed: ['学到'], restore: ['带上'],
@@ -131,7 +132,7 @@ export class SignalReflectionService {
       trigger: { kind: 'signal_reflection', producerRole: 'program', modelSourceTurnId: final.turnId } });
   }
 
-  attribution(row, { signals, catalog, turns }) {
+  attribution(row, { signals, catalog, turns, firstWrites }) {
     shape(row, ['signalId', 'itemId', 'followed', 'reason']);
     text(row.reason, 'reason');
     const signal = signals.get(row.signalId), item = catalog.get(row.itemId);
@@ -143,9 +144,17 @@ export class SignalReflectionService {
     const seen = item && [...turn.visibleItemIds, ...turn.readItemIds].includes(item.id);
     if (seen ? typeof row.followed !== 'boolean' : row.followed !== null) fail('REFLECTION_FOLLOWED', 'Followed requires an actually mounted or read version');
     const wasAnotherVersion = item && !seen && [...appearance.visibleItemVersions, ...appearance.readItemVersions].some(ref => ref.itemId === item.id);
-    const stage = wasAnotherVersion || item && !turn.pathNodeIds.length ? null : reflectionStage({ signal, item, turn, followed: row.followed });
+    const firstWrite = item && firstWrites.get('tree_item_versions:' + itemVersionKey(item.id, 1));
+    const settled = this.repo.get('tree_turns', signal.turnId)?.settlementReceiptId;
+    const eventId = settled && this.repo.get('tree_receipts', settled)?.eventIds[0];
+    const turnEnd = eventId && this.repo.get('tree_change_events', eventId)?.ordinal;
+    const orderKnown = Number.isSafeInteger(firstWrite) && Number.isSafeInteger(turnEnd);
+    const afterTurn = orderKnown && firstWrite > turnEnd;
+    const hasHistoricalBasis = !item || turn.pathNodeIds.length && (seen || orderKnown);
+    const stage = afterTurn ? '学到' : wasAnotherVersion || !hasHistoricalBasis ? null : reflectionStage({ signal, item, turn, followed: row.followed });
     return { ...row, stage, category: signal.category, turnId: signal.turnId,
-      itemVersion: item?.version ?? null, exposureIds: appearance.exposureIds };
+      itemVersion: item?.version ?? null, exposureIds: appearance.exposureIds,
+      ...(afterTurn ? { attributionStatus: learnedLater, firstWriteOrdinal: firstWrite, turnEndOrdinal: turnEnd } : {}) };
   }
   evidence(ids, job) {
     const refs = array(ids, 'sourceIds', 20).map(id => {
@@ -172,6 +181,8 @@ export class SignalReflectionService {
     oneOf(row.op, Object.keys(permissions), 'reflection operation');
     const bindings = array(row.signalIds, 'signalIds', 200).map(id => {
       const attribution = attributions.get(id);
+      if (attribution?.attributionStatus === learnedLater)
+        fail('REFLECTION_LEARNED_LATER', 'The candidate was first written after this signal turn ended');
       if (!attribution || attribution.itemId !== row.itemId || !permissions[row.op].includes(attribution.stage))
         fail('REFLECTION_PHASE', 'Operation does not match the recorded phase of the cited signal');
       return attribution;
@@ -250,6 +261,15 @@ export class SignalReflectionService {
         job.input.scope.treeRevision !== this.repo.meta().treeRevision) fail('JOB_STALE', 'Reflection order or scope changed');
     const catalog = new Map(job.input.catalog.map(row => [row.id, row])), signals = new Map(job.input.signals.map(row => [row.id, row])),
       turns = new Map(job.input.turns.map(row => [row.turnId, row]));
+    const firstVersions = new Set(output.attributions.filter(row => catalog.has(row?.itemId))
+      .map(row => 'tree_item_versions:' + itemVersionKey(row.itemId, 1)));
+    const firstWrites = new Map();
+    if (firstVersions.size) for (const event of this.repo.list('tree_change_events')) {
+      for (const [index, key] of event.entityIds.entries()) {
+        if (firstVersions.has(key) && event.beforeVersions[index] === 0)
+          firstWrites.set(key, Math.min(firstWrites.get(key) ?? Infinity, event.ordinal));
+      }
+    }
     const actor = { kind: 'model', id: job.id, role: 'verification' };
     const service = new ItemService({ repository: this.repo, resolveSource: this.resolveSource,
       context: () => ({ actor, nodeIds: job.input.allowedIds.nodeIds, reflectionJob: job.id }) });
@@ -262,7 +282,7 @@ export class SignalReflectionService {
       };
       for (const [index, row] of output.attributions.entries()) {
         try {
-          const result = this.attribution(row, { signals, catalog, turns });
+          const result = this.attribution(row, { signals, catalog, turns, firstWrites });
           if (attributions.has(result.signalId)) fail('REFLECTION_DUPLICATE', 'One attribution per signal');
           attributions.set(result.signalId, result);
         } catch (error) { reject('attributions', index, error); }
