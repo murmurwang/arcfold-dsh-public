@@ -46,7 +46,7 @@ function fixture(t) {
 }
 
 const group = (sourceIds, content = '先核对目的和资料，再决定要写的范围。', exceptions = '') =>
-  ({ sourceIds, content, exceptions, reason: '这几项都要求先检查后再写。' });
+  ({ sourceIds, content, exceptions, reason: '这几项都要求先检查后再写。', added: '' });
 const covers = (group, covered, missing = null, induction = 0) => group.sourceIds.map((sourceId, index) =>
   ({ induction, sourceId, covered: covered[index], missing: covered[index] ? '' : missing ?? '缺少原条目的使用条件。' }));
 
@@ -134,6 +134,35 @@ test('short or incomplete fidelity, protected merges and truncated originals pre
   assert.deepEqual(result.inductions, []);
   assert.deepEqual(result.rejected.map(row => row.code), ['USER_PROTECTED', 'INDUCTION_FIDELITY', 'INDUCTION_FIDELITY', 'INDUCTION_SOURCES']);
   assert.ok(f.repo.list('tree_items').every(item => item.lifecycle === 'active'));
+});
+
+test('unsupported claims and missing added results reject only their groups', async t => {
+  const f = fixture(t), own = f.seedGoal('合成目标');
+  await f.learn(own);
+  const alignment = ['文章', '说明', '图解'].map(kind => f.claim(own, `写${kind}时概念和结构要对齐。`));
+  const location = ['卡片', '清单'].map(kind => f.claim(own, `${kind}开头注明适用对象。`));
+  const review = ['标题', '小结'].map(kind => f.claim(own, `${kind}写完后校对。`));
+  const added = '只有概念和结构对齐，才可能形成连贯表达。';
+  const unsupported = { ...group(alignment, added), added };
+  const supported = group(location, '开头注明适用对象。');
+  const malformed = group(review, '写完后校对。');
+  delete malformed.added;
+  const job = f.induction.enqueue(f.plan(own, 'node_leave'));
+  const result = f.commit(job, inductionResult({
+    inductions: [unsupported, supported, malformed],
+    fidelity: [...covers(unsupported, [true, true, true]), ...covers(supported, [true, true], null, 1),
+      ...covers(malformed, [true, true], null, 2)],
+  })).resultRef;
+
+  assert.equal(result.inductions.length, 1);
+  assert.deepEqual(result.inductions[0].subsumedItemIds, location);
+  assert.deepEqual(result.rejected.map(({ partition, index, code }) => ({ partition, index, code })), [
+    { partition: 'inductions', index: 0, code: 'INDUCTION_ADDED' },
+    { partition: 'inductions', index: 2, code: 'INVALID_SHAPE' },
+  ]);
+  assert.equal(result.rejected[0].added, added);
+  const active = f.builder.activeItems([own]).map(({ item }) => item.id);
+  assert.deepEqual(new Set(active), new Set([...alignment, ...review, result.inductions[0].itemId]));
 });
 
 test('a frozen induction cannot alter a changed item or turn; only unsent work may use the same stable job key', async t => {

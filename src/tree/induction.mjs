@@ -143,8 +143,15 @@ export class InductionService {
       }
       for (const [index, row] of output.inductions.entries()) {
         try {
+          shape(row, ['sourceIds', 'content', 'exceptions', 'reason', 'added']);
+          const added = text(row.added, 'added', 2000, true);
+          if (added) {
+            rejected.push({ partition: 'inductions', index, code: 'INDUCTION_ADDED',
+              message: 'Induced understanding adds an unsupported claim', added });
+            continue;
+          }
           const result = this.repo.transaction(() => {
-            shape(row, ['sourceIds', 'content', 'exceptions', 'reason']); text(row.reason, 'reason');
+            text(row.reason, 'reason');
             const ids = array(row.sourceIds, 'sourceIds', 50);
             if (new Set(ids).size !== ids.length || ids.length < 2) fail('INDUCTION_SOURCES', 'Induction requires at least two distinct source understandings');
             const originals = ids.map(current);
