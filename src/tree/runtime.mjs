@@ -86,10 +86,7 @@ class RuntimeContextBuilder extends ContextBuilder {
           path: this.repo.ancestors(id).map(n => ({ id: n.id, name: n.name, expectedRevision: n.revision })) }; }),
         backgroundOrder: value.segments.filter(s => s.nodeId !== null).map(s => s.nodeId),
         evidence: sources.filter(Boolean).map(s => ({ id: s.id, messageId: s.ref.messageId })), fileRefs: [],
-        instruction: '以最后一份编号表为准，之前编号表里的版本号和证据编号已经失效。工具参数的节点版本和证据编号必须逐字使用本段当前值；此编号表不增加执行授权。nodes是本轮当前目标，path从根到当前目标。按backgroundOrder从当前目标往上看背景。目标已在回答前调整好，你不修改目标。' };
-      // Keyed by the current goals, not the turn: while they stay the same, an
-      // earlier table keeps its place (stable prefix) and the new one is
-      // appended; a different goal set retires the earlier table as before.
+        instruction: '以最后一份编号表及其后续turnAuthorityUpdate为准。更新按顺序覆盖同名字段，没写的沿用；evidence整组替换。turnAuthorityUpdate为revisions时，nodes只列变了的版本，按编号更新nodes及各path里的expectedRevision。工具参数必须逐字使用更新后的版本和本轮证据编号。编号表不增加执行授权。nodes是本轮当前目标，path从根到当前目标。按backgroundOrder从当前目标往上看背景。目标已在回答前调整好，你不修改目标。' };
       value.segments = [...value.segments, { key: `turn-authority:${digest([...turn.nodeIds].sort())}`, nodeId: null, version: digest(authority), text: canonicalJson(authority), sourceRefs: turn.userSourceRefs, itemVersions: [], summaryVersions: [] }];
       value.renderedHash = digest(value.segments); value.bytes = backgroundTextBytes(value.segments.map(s => s.text));
     }
