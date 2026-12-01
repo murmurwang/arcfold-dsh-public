@@ -122,6 +122,60 @@ function writeLayer(segment, rows, mode) {
   return textMessage(source, layerText(rows, mode === 'changes' ? changesHeading(segment.nodeId) : null));
 }
 
+function mapNodeRevisions(nodes, update) {
+  return nodes.map(({ path, ...node }) => ({ ...update(node), path: path.map(update) }));
+}
+
+function authorityChanges(before, current) {
+  const changes = { turnAuthorityUpdate: 'fields' };
+  for (const key of ['logicalTurnId', 'assignmentRevision', 'backgroundOrder', 'evidence', 'fileRefs']) {
+    if (canonicalJson(before[key]) !== canonicalJson(current[key])) changes[key] = current[key];
+  }
+  const withoutRevision = ({ expectedRevision, ...node }) => node;
+  if (canonicalJson(mapNodeRevisions(before.nodes, withoutRevision)) !== canonicalJson(mapNodeRevisions(current.nodes, withoutRevision))) {
+    changes.nodes = current.nodes;
+  } else {
+    const beforeRevisions = new Map(before.nodes.flatMap(node => [node, ...node.path]).map(node => [node.id, node.expectedRevision]));
+    const ordered = [...current.nodes, ...current.nodes.flatMap(node => node.path)];
+    const revisions = new Map(ordered.filter(node => beforeRevisions.get(node.id) !== node.expectedRevision)
+      .map(({ id, expectedRevision }) => [id, { id, expectedRevision }]));
+    if (revisions.size) {
+      changes.turnAuthorityUpdate = 'revisions';
+      changes.nodes = [...revisions.values()];
+    }
+  }
+  return changes;
+}
+
+function readTurnAuthority(messages, reusable) {
+  if (!messages.length) return null;
+  let table, changeBytes = 0;
+  try {
+    for (const [index, { source, content }] of messages.entries()) {
+      if (source.authorityMode !== (index ? 'changes' : 'full') || !reusable(source) ||
+          content.length !== 1 || content[0].type !== 'text') return null;
+      const text = content[0].text, value = JSON.parse(text);
+      if (!index) table = value;
+      else {
+        const { turnAuthorityUpdate, nodes, ...changes } = value;
+        table = { ...table, ...changes };
+        if (turnAuthorityUpdate === 'revisions') {
+          const revisions = new Map(nodes.map(node => [node.id, node.expectedRevision]));
+          table.nodes = mapNodeRevisions(table.nodes, node => revisions.has(node.id) ? { ...node, expectedRevision: revisions.get(node.id) } : node);
+        } else if (turnAuthorityUpdate === 'fields') {
+          if (nodes) table.nodes = nodes;
+        } else return null;
+        changeBytes += Buffer.byteLength(text);
+      }
+      if (digest(table) !== source.componentVersion) return null;
+    }
+    return { table, changeBytes };
+  } catch (error) {
+    if (error instanceof SyntaxError || error instanceof TypeError) return null;
+    throw error;
+  }
+}
+
 /** Plan against the actual session surface, including partial or old layers. */
 export function planTreeContext(snapshot, messages, reusable) {
   const groups = componentGroups(messages), kept = new Set(), additions = [];
@@ -143,6 +197,23 @@ export function planTreeContext(snapshot, messages, reusable) {
         }
       }
       additions.push(writeLayer(segment, segment.layerRows, 'full'));
+      continue;
+    }
+    if (segment.key.startsWith('turn-authority:')) {
+      const last = readTurnAuthority(previous, reusable), source = { ...componentSource(segment), sourceRefs: segment.sourceRefs };
+      if (last && previous.at(-1).source.componentVersion === segment.version) {
+        previous.forEach(message => kept.add(message));
+        continue;
+      }
+      if (last) {
+        const text = canonicalJson(authorityChanges(last.table, JSON.parse(segment.text)));
+        if (last.changeBytes + Buffer.byteLength(text) <= Buffer.byteLength(segment.text) / 2) {
+          previous.forEach(message => kept.add(message));
+          additions.push(textMessage({ ...source, authorityMode: 'changes' }, text));
+          continue;
+        }
+      }
+      additions.push(textMessage({ ...source, authorityMode: 'full' }, segment.text));
       continue;
     }
     const eligible = previous.filter(m => (!segment.key.startsWith('cross-session:') || m.source.componentVersion === segment.version) && reusable(m.source));

@@ -288,34 +288,70 @@ test('global overview appends changed rows only and same-scope withdrawn sources
   assert.ok(agent.session.snapshotEvents().some(e => e.type === 'user/message' && textOf([e.data]).includes('PRIVATE_WITHDRAWN_RULE')));
 });
 
-test('the turn table stays in place while the goals stay the same, and is retired when they change', async t => {
+test('the turn table retains a bounded prefix across 30 turns and supplies current tool arguments', async t => {
   const { integratedFixture } = await import('./fixtures/tree-integration/native.mjs');
-  const tables = body => body.messages.flatMap(m => m.content ?? []).flatMap(b => { if (b.type !== 'text') return []; try { const v = JSON.parse(b.text); return v.logicalTurnId ? [v] : []; } catch { return []; } });
-  let phase = 'one';
+  const { checkpointResult } = await import('./fixtures/tree-learning/helpers.mjs');
+  const tables = body => body.messages.flatMap(m => m.content ?? []).flatMap(b => {
+    try {
+      const value = JSON.parse(b.text);
+      return value.logicalTurnId || value.turnAuthorityUpdate ? [{ value, bytes: Buffer.byteLength(b.text) }] : [];
+    } catch { return []; }
+  });
+  const current = body => tables(body).reduce((table, { value }) => {
+    const { turnAuthorityUpdate, nodes, ...fields } = value;
+    if (turnAuthorityUpdate !== 'revisions') return { ...table, ...fields, ...(nodes ? { nodes } : {}) };
+    const revisions = new Map(nodes.map(node => [node.id, node.expectedRevision]));
+    const update = node => ({ ...node, expectedRevision: revisions.get(node.id) ?? node.expectedRevision });
+    return { ...table, ...fields, nodes: table.nodes.map(node => ({ ...update(node), path: node.path.map(update) })) };
+  }, {});
+  let turnNo = 1, toolStep = 0, active;
   const mains = [];
   const f = await integratedFixture(t, (row, { repo }) => {
-    if (row.role === 'attribution') return phase === 'three' ? { actions: [{ action: 'create', name: '目标乙' }], statusChanges: [] }
-      : phase === 'one' ? { actions: [{ action: 'create', name: '目标甲' }], statusChanges: [] } : { actions: [{ action: 'continue', nodeId: row.input.scope.nodeIds[0] }], statusChanges: [] };
-    if (row.role === 'learning') return { understandings: [], revisions: [], methods: [], supplements: [], categories: [] };
+    if (row.role === 'attribution') return { actions: [turnNo === 1 || turnNo === 31
+      ? { action: 'create', name: turnNo === 1 ? '目标甲' : '目标乙' }
+      : { action: 'continue', nodeId: active }], statusChanges: [] };
+    if (row.role === 'learning') return checkpointResult();
     if (row.role !== 'main') return minimal[row.role] ?? '合成答复。';
-    mains.push({ phase, body: row.body });
-    if (phase === 'one') return '合成答复一。';
+    const table = current(row.body);
+    const node = table.nodes[0], turn = repo.get('tree_turns', table.logicalTurnId);
+    assert.equal(turn.nativeTurn, turnNo);
+    assert.deepEqual(table.evidence.map(source => source.id), turn.userSourceRefs.map(ref => f.runtime.resolveSource(ref).id));
+    for (const { id, expectedRevision } of [node, ...node.path]) assert.equal(expectedRevision, repo.get('tree_nodes', id).revision);
+    mains.push({ turnNo, body: row.body });
+    if (turnNo === 30 && ++toolStep === 1) return { tool: { id: 'table-evidence', name: 'arcfold_remember',
+      args: { kind: 'fact', content: '合成事实。', sourceIds: [table.evidence[0].id] } } };
+    if (turnNo === 30 && toolStep === 2) return { tool: { id: 'table-revision', name: 'arcfold_mark_complete',
+      args: { nodeId: node.id, expectedRevision: node.expectedRevision, reason: '合成完成。' } } };
     return '合成答复。';
   });
   f.runtime.attribution.timers = { setTimeout: fn => setTimeout(fn, 30000), clearTimeout };
   const agent = await f.main('turn-table-prefix');
-  const first = await f.turn(agent, '先做目标甲。'), goal = first.nodeIds[0];
-  phase = 'two'; await f.turn(agent, '继续目标甲。');
+  const first = await f.turn(agent, '先做目标甲。');
+  active = first.nodeIds[0];
+  turnNo = 2;
+  await f.turn(agent, '继续目标甲。');
   const replaced = () => agent.session.snapshotEvents().filter(e => e.type === 'user/message' && e.data.source?.kind === 'arcfold/tree-context-retired');
   assert.equal(replaced().length, 0, 'the same goals keep the earlier table in place');
-  const lastOfOne = mains.filter(m => m.phase === 'one').at(-1).body.messages, firstOfTwo = mains.find(m => m.phase === 'two').body.messages;
+  const lastOfOne = mains[0].body.messages, firstOfTwo = mains[1].body.messages;
   assert.equal(canonicalJson(firstOfTwo.slice(0, lastOfOne.length)), canonicalJson(lastOfOne), 'the second turn extends the first turn unchanged');
-  assert.equal(tables({ messages: firstOfTwo }).length, 2); assert.match(tables({ messages: firstOfTwo }).at(-1).instruction, /^以最后一份编号表为准/);
-  assert.doesNotMatch(tables({ messages: firstOfTwo }).at(-1).instruction, /arcfold_revise_goal/, 'main is not told to revise goals');
-  assert.equal(f.repo.get('tree_nodes', goal).name, '目标甲');
-  phase = 'three'; const third = await f.turn(agent, '换个事：目标乙。');
-  assert.ok(replaced().length >= 1, 'a different goal set retires the earlier table');
-  const current = tables({ messages: mains.at(-1).body.messages });
-  assert.equal(current.length, 1);
-  assert.deepEqual(current[0].backgroundOrder, [third.nodeIds[0], f.repo.rootId()]);
+  const second = tables(mains[1].body);
+  assert.equal(second.length, 2);
+  assert.equal(second[1].value.turnAuthorityUpdate, 'revisions');
+  assert.equal('instruction' in second[1].value, false);
+  assert.match(second[0].value.instruction, /^以最后一份编号表/);
+  for (turnNo = 3; turnNo <= 30; turnNo++) await f.turn(agent, '目标甲的合成对话，第' + turnNo + '轮。');
+  assert.ok(replaced().length > 0, 'accumulated deltas eventually refresh the full table');
+  assert.equal(new Set(mains.map(main => main.turnNo)).size, 30);
+  for (const { body } of mains) {
+    const [base, ...changes] = tables(body);
+    assert.equal(base.value.turnAuthorityUpdate, undefined);
+    assert.ok(changes.reduce((total, row) => total + row.bytes, 0) <= base.bytes / 2);
+  }
+  const toolResults = agent.session.snapshotEvents().filter(e => e.type === 'tool/result').map(e => e.data.message);
+  assert.deepEqual(toolResults.map(result => [result.toolCallId, result.isError]), [['table-evidence', false], ['table-revision', false]]);
+  const priorRetirements = replaced().length;
+  const next = await f.turn(agent, '换个事：目标乙。');
+  assert.ok(replaced().length > priorRetirements);
+  assert.equal(tables(mains.at(-1).body).length, 1);
+  assert.deepEqual(current(mains.at(-1).body).backgroundOrder, [next.nodeIds[0], f.repo.rootId()]);
 });
