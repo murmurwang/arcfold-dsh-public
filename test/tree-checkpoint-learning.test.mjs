@@ -42,7 +42,7 @@ test('a checkpoint freezes completed turns and applies signals, linked items and
   const f = learningFixture(t), first = await f.settle(), second = await f.settle('第二条合成经历。');
   const job = f.reading.enqueue(f.root, 'node_leave');
   assert.equal(job.input.outputProtocol, CHECKPOINT_LEARNING);
-  assert.equal(job.prompt.version, 'arcfold.tree.learning/7.1.0');
+  assert.equal(job.prompt.version, 'arcfold.tree.learning/7.2.0');
   assert.deepEqual(job.input.turns.map(turn => turn.turnId), [first.id, second.id]);
   assert.equal(job.id, digest(['model_job', 'learning', digest(['checkpoint-learning', f.root, second.id])]));
   const third = await f.settle('排队以后的原话。');
@@ -182,7 +182,7 @@ test('compaction requests persist while a checkpoint is already prepared', async
 });
 
 test('long input splits at a turn boundary and retains the rest after the first commit', async t => {
-  const f = learningFixture(t, { contextWindow: 15000, maxTokens: 1024 });
+  const f = learningFixture(t, { contextWindow: 16000, maxTokens: 1024 });
   const first = await f.settle('合成。' + 'A'.repeat(4200)), second = await f.settle('合成。' + 'B'.repeat(4200));
   const job = f.reading.enqueue(f.root, 'turn_count');
   assert.deepEqual(job.input.turns.map(turn => turn.turnId), [first.id]);
