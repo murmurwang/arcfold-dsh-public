@@ -276,7 +276,9 @@ export class TreeJobs {
       if (job.resultHash !== resultHash) fail('RESULT_CONFLICT', 'A job cannot replace its received result');
       return job.status === 'unknown' ? this.transition(id, 'result_received') : job;
     }
-    return this.transition(id, 'result_received', { rawMessage: jsonClone(message), resultHash, nativeLogRef, eventsHash, resultReceivedAt: this.repo.now() });
+    const retry = job.role === 'learning' && job.input.outputProtocol === CHECKPOINT_LEARNING && !job.trigger.retriesCheckpoint;
+    return this.transition(id, 'result_received', { rawMessage: jsonClone(message), resultHash, nativeLogRef, eventsHash,
+      resultReceivedAt: this.repo.now(), ...(retry ? { checkpointOutputRetry: true } : {}) });
   }
   validate(id) {
     const job = this.get(id);

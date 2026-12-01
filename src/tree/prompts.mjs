@@ -239,6 +239,58 @@ function parsedResult(raw, result, rejectedItems, envelope) {
   return { raw, rawHash: digest(raw), result, rejectedItems };
 }
 
+function partialCheckpoint(parsed, envelope) {
+  let result = validateOutput('learning', { signals: [], facts: [], understandings: [], methods: [], existing: [], changes: [],
+    summary: { oneLine: '', status: '', next: '', pending: [] } }, envelope);
+  const rejectedItems = [];
+  const reject = (item, error) => rejectedItems.push({ item, code: error.code ?? 'INVALID_OUTPUT', message: error.message,
+    ...(error.errors ? { validationErrors: error.errors } : {}) });
+  const accept = (partition, value, item) => {
+    try { result = validateOutput('learning', { ...result, [partition]: value }, envelope); return true; }
+    catch (error) { reject(item, error); return false; }
+  };
+  const rows = partition => {
+    const values = parsed[partition], { maxItems } = checkpointSchema.properties[partition];
+    if (!Array.isArray(values)) { reject(partition, { message: 'Expected array' }); return []; }
+    if (values.length > maxItems) reject(partition, { message: 'Entries beyond the output limit were rejected' });
+    return values.slice(0, maxItems);
+  };
+  for (const key of Object.keys(parsed)) {
+    if (!Object.hasOwn(checkpointSchema.properties, key)) reject('$', { message: 'Unknown field: ' + key });
+  }
+  accept('summary', parsed.summary ?? null, 'summary');
+  const signalGroups = new Map();
+  for (const [index, row] of rows('signals').entries()) {
+    try { validateOutput('learning', { ...result, signals: [row] }, envelope); }
+    catch (error) { reject(`signals[${index}]`, error); continue; }
+    const group = signalGroups.get(row.sourceId) ?? { index, rows: [] };
+    group.rows.push(row);
+    signalGroups.set(row.sourceId, group);
+  }
+  for (const { index, rows: group } of signalGroups.values()) {
+    const types = new Set(group.map(row => row.type));
+    if (types.size > 2) reject(`signals[${index}]`, { code: 'SIGNAL_LIMIT', message: 'All signals for this user message were rejected because it has more than two types' });
+    else result.signals.push(...new Map(group.map(row => [row.type, row])).values());
+  }
+  const aliases = new Map();
+  for (const partition of ['facts', 'understandings', 'existing', 'changes']) {
+    for (const [index, row] of rows(partition).entries()) {
+      const newIndex = result[partition].length;
+      if (accept(partition, [...result[partition], row], `${partition}[${index}]`) && ['facts', 'understandings'].includes(partition))
+        aliases.set(partition[0] + index, partition[0] + newIndex);
+    }
+  }
+  for (const [index, row] of rows('methods').entries()) {
+    const item = `methods[${index}]`, alias = typeof row?.serves === 'string' && /^[uf](0|[1-9]\d*)$/.test(row.serves);
+    if (alias && !aliases.has(row.serves)) {
+      reject(item, { code: 'METHOD_TARGET_INVALID', message: 'The checkpoint fact or understanding this method serves was rejected or missing' });
+      continue;
+    }
+    accept('methods', [...result.methods, alias ? { ...row, serves: aliases.get(row.serves) } : row], item);
+  }
+  return { result, rejectedItems };
+}
+
 export function parseFinalOutput(role, message, envelope) {
   if (message?.role !== 'assistant' || !Array.isArray(message.content) || message.content.some(b => !['text', 'reasoning'].includes(b.type))) fail('INVALID_OUTPUT', 'A complete final assistant text is required');
   const raw = message.content.filter(b => b.type === 'text').map(b => b.text).join('');
@@ -248,6 +300,10 @@ export function parseFinalOutput(role, message, envelope) {
     const parsed = JSON.parse(text);
     try { return parsedResult(raw, validateOutput(role, parsed, envelope), [], envelope); }
     catch (error) {
+      if (role === 'learning' && envelope?.outputProtocol === CHECKPOINT_LEARNING && parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const { result, rejectedItems } = partialCheckpoint(parsed, envelope);
+        return parsedResult(raw, result, rejectedItems, envelope);
+      }
       if (['consolidation', 'verification'].includes(role) && parsed && typeof parsed === 'object' && !Array.isArray(parsed) && Object.keys(parsed).every(key => Object.hasOwn(OUTPUT_SCHEMAS[role].properties, key))) {
         const rejectedItems = [];
         const reject = (item, issue) => rejectedItems.push({ item, code: issue.code ?? 'INVALID_OUTPUT', message: issue.message });
