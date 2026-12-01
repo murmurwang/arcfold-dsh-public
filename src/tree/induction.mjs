@@ -115,6 +115,7 @@ export class InductionService {
     return this.repo.command('applyInduction', { requestId, expected: job.inputRevisionSet,
       input: { jobId: job.id, nodeId, sourceRefs: job.input.sources.map(row => row.ref) } }, actor, () => {
       const merges = [], principles = [], rejected = [];
+      // An omitted judgment is ineligible for this run, even if its merge fails.
       const inducible = new Set(output.judgments.filter(row => row.inducible).map(row => row.itemId));
       const mergedRefs = new Map();
       const refs = original => mergedRefs.get(original.item.id) ?? original.snapshot.sourceRefs;
@@ -146,8 +147,8 @@ export class InductionService {
           });
           merges.push(result);
           mergedRefs.set(keepId, sourceRefs);
-          // A conflicting judgment must not let deduplication hide a concrete arrangement.
-          if (inducible.has(keepId) && mergeIds.some(id => !inducible.has(id))) inducible.delete(keepId);
+          // Preserve concrete arrangements when any merged source lacks a positive judgment.
+          if (mergeIds.some(id => !inducible.has(id))) inducible.delete(keepId);
         } catch (error) { record('merges', index, error); }
       }
       for (const [index, row] of output.principles.entries()) {
