@@ -25,14 +25,17 @@ function learningFixture(t, overrides = {}) {
     assert.deepEqual(receipt.result.learningIntents, []);
     return f.repo.get('tree_turns', turn.id);
   }
-  function validated(job, result) {
+  function receive(job, raw) {
     f.jobs.prepare(job.id); f.jobs.submit(job.id);
-    f.jobs.receive(job.id, { message: { role: 'assistant', content: [{ type: 'text', text: JSON.stringify(result) }] },
-      nativeLogRef: 'synthetic-checkpoint#1', eventsHash: digest(result) });
+    f.jobs.receive(job.id, { message: { role: 'assistant', content: [{ type: 'text', text: raw }] },
+      nativeLogRef: 'synthetic-checkpoint#1', eventsHash: digest(raw) });
+  }
+  function validated(job, result) {
+    receive(job, JSON.stringify(result));
     return f.jobs.validate(job.id);
   }
   const apply = job => f.jobs.commit(job.id, (result, context) => reading.applyResult(result, context));
-  return { ...f, root, reading, settle, validated, apply };
+  return { ...f, root, reading, settle, receive, validated, apply };
 }
 
 test('a checkpoint freezes completed turns and applies signals, linked items and summary with one watermark', async t => {
@@ -65,19 +68,89 @@ test('a checkpoint freezes completed turns and applies signals, linked items and
   assert.deepEqual(f.repo.list('tree_learning_sessions'), []);
 });
 
-test('a failed item write rolls back signals and leaves the learning boundary at the same turn', async t => {
+test('a rejected domain write does not stop signals and rejects a dependent method', async t => {
   const f = learningFixture(t), turn = await f.settle(), job = f.reading.enqueue(f.root, 'node_complete');
   const user = job.input.turns[0].sources.find(s => s.role === 'user');
   const sourceIds = [user.id], output = checkpointResult({
     signals: [{ type: 'restate_preference', sourceId: user.id, turnId: turn.id }],
     facts: [{ content: ' ', source: 'user_expressed', nodeId: f.root, sourceIds }],
+    methods: [{ serves: 'f0', extra: { kind: 'steps', text: '合成步骤' },
+      short: { situation: '核对时', action: '比较原件', notApplicable: '' }, long: null, nodeId: f.root, sourceIds }],
   });
   assert.equal(f.validated(job, output).status, 'validated');
-  assert.throws(() => f.apply(job), { code: 'INVALID_FIELD' });
+  const applied = f.apply(job);
+  assert.equal(applied.status, 'committed');
   assert.equal(f.repo.list('tree_items').length, 0);
-  assert.equal(f.repo.list('tree_signals').length, 0);
-  assert.equal(f.repo.get('tree_nodes', f.root).learnedThroughTurnId, undefined);
-  assert.equal(f.jobs.get(job.id).status, 'validated');
+  assert.equal(f.repo.list('tree_signals').length, 1);
+  assert.equal(f.repo.get('tree_nodes', f.root).learnedThroughTurnId, turn.id);
+  assert.deepEqual(applied.resultRef.rejected.map(row => [row.item, row.code]),
+    [['facts[0]', 'INVALID_FIELD'], ['methods[0]', 'METHOD_TARGET_INVALID']]);
+});
+
+test('checkpoint saves valid rows and rejects a bad short method and all signals for an over-labelled message', async t => {
+  const f = learningFixture(t), first = await f.settle(), second = await f.settle();
+  const job = f.reading.enqueue(f.root, 'node_leave');
+  const [user, other] = job.input.turns.map(turn => turn.sources.find(source => source.role === 'user').id);
+  const item = { nodeId: f.root, sourceIds: [other] };
+  const method = { ...item, serves: 'u0', extra: { kind: 'steps', text: '合成步骤' },
+    short: { situation: '核对时', action: '比较原件', notApplicable: '' }, long: null };
+  const output = checkpointResult({
+    signals: [...['misread', 'restart', 'clarify_meaning'].map(type => ({ type, sourceId: user, turnId: first.id })),
+      { type: 'approved', sourceId: other, turnId: second.id }],
+    understandings: [{ ...item, content: '合成理解。', source: 'user_expressed' }],
+    methods: [{ ...method, short: { ...method.short, action: '字'.repeat(201) } }, method],
+  });
+  assert.equal(f.validated(job, output).status, 'validated');
+  const applied = f.apply(job);
+  assert.equal(applied.status, 'committed');
+  assert.deepEqual(f.repo.list('tree_signals').map(signal => [signal.turnId, signal.category]), [[second.id, 'approved']]);
+  assert.equal(applied.resultRef.methods.itemIds.length, 1);
+  assert.equal(applied.resultRef.understandings.itemIds.length, 1);
+  assert.deepEqual(applied.resultRef.rejected.map(row => [row.item, row.code]),
+    [['signals[0]', 'SIGNAL_LIMIT'], ['methods[0]', 'INVALID_OUTPUT']]);
+  assert.equal(f.repo.get('tree_nodes', f.root).learnedThroughTurnId, second.id);
+});
+
+for (const failure of ['malformed', 'stale']) {
+  test(`a known ${failure} output gets one retry of the original checkpoint`, async t => {
+    const f = learningFixture(t), first = await f.settle();
+    const job = f.reading.enqueue(f.root, 'node_leave');
+    f.receive(job, failure === 'malformed' ? '{' : JSON.stringify(checkpointResult()));
+    if (failure === 'stale') f.repo.transaction(() =>
+      f.repo.save('tree_turns', { ...first, assignmentRevision: first.assignmentRevision + 1 }, first.revision));
+    assert.equal(f.jobs.validate(job.id).status, failure === 'malformed' ? 'invalid_output' : 'stale');
+    const later = await f.settle('重试前的新轮次。');
+    const plan = () => f.reading.planCorrections(error => { throw error; });
+    plan(); plan();
+    const [retry] = f.repo.list('tree_jobs', row => row.trigger?.retriesCheckpoint === job.id);
+    assert.deepEqual(retry.input.turns.map(turn => turn.turnId), [first.id]);
+    assert.equal(retry.input.turns[0].assignmentRevision, first.assignmentRevision + (failure === 'stale' ? 1 : 0));
+    assert.equal(retry.trigger.reason, job.trigger.reason);
+    if (failure === 'malformed') {
+      f.receive(retry, '{');
+      assert.equal(f.jobs.validate(retry.id).status, 'invalid_output');
+    } else {
+      assert.equal(f.validated(retry, checkpointResult()).status, 'validated');
+      assert.equal(f.apply(retry).resultRef.learnedThroughTurnId, first.id);
+      assert.deepEqual(f.reading.pendingTurns(f.root).map(turn => turn.id), [later.id]);
+    }
+    plan();
+    assert.deepEqual(f.repo.list('tree_jobs', row => row.role === 'learning').map(row => row.id).sort(), [job.id, retry.id].sort());
+  });
+}
+
+test('method aliases still point to the original valid claim after a previous row was rejected', async t => {
+  const f = learningFixture(t);
+  await f.settle();
+  const job = f.reading.enqueue(f.root, 'node_leave'), sourceIds = [job.input.turns[0].sources.find(source => source.role === 'user').id];
+  const claim = { content: '合成事实。', source: 'user_expressed', nodeId: f.root, sourceIds };
+  const method = { extra: { kind: 'steps', text: '合成步骤' },
+    short: { situation: '核对时', action: '比较原件', notApplicable: '' }, long: null, nodeId: f.root, sourceIds };
+  assert.equal(f.validated(job, checkpointResult({ facts: [null, claim],
+    methods: [{ ...method, serves: 'f0' }, { ...method, serves: 'f1' }] })).status, 'validated');
+  const { resultRef } = f.apply(job), [itemId] = resultRef.methods.itemIds;
+  assert.deepEqual(resultRef.rejected.map(row => row.item), ['facts[0]', 'methods[0]']);
+  assert.equal(f.repo.get('tree_methods', digest(['method', itemId, 1])).servesItemId, resultRef.facts.itemIds[0]);
 });
 
 test('checkpoint scan responds to leave, idle, completion, and twenty turns', t => {
