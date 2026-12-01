@@ -102,7 +102,7 @@ test('induction keeps concrete and protected items and records a shared reason a
   assert.equal(f.jobs.commit(job.id, () => assert.fail('an adopted result must never run again')).status, 'committed');
 });
 
-test('cross-goal deduplication moves the survivor while preserving a concrete arrangement', async t => {
+async function checkDeduplicationWithNonInducibleDuplicate(t, judgeDuplicate) {
   const f = fixture(t), parent = f.seedGoal('合成上级'), a = f.seedGoal('甲', parent), b = f.seedGoal('乙', parent);
   const first = await f.learn(a, '甲：文件夹分为给人和给助手的两份。');
   const second = await f.learn(b, '乙：同一个文件夹仍分为这两份。');
@@ -111,8 +111,9 @@ test('cross-goal deduplication moves the survivor while preserving a concrete ar
   const other = f.claim(a, '确定写作范围前先读已有资料。');
   const job = f.induction.enqueue(f.plan(a, 'node_leave'));
   const merge = { keepId: keep, mergeIds: [duplicate], reason: '同一文件夹有两条相同的安排。' };
-  const result = f.commit(job, inductionResult(job.input, { merges: [merge],
-    judgments: [judgment(keep, true), judgment(duplicate, false), judgment(other, true)],
+  const judgments = [judgment(keep, true), judgment(other, true)];
+  if (judgeDuplicate) judgments.push(judgment(duplicate, false));
+  const result = f.commit(job, inductionResult(job.input, { merges: [merge], judgments,
     principles: [principle([keep, other])] })).resultRef;
 
   assert.deepEqual(result.merges, [{ ...merge, nodeId: parent }]);
@@ -129,7 +130,13 @@ test('cross-goal deduplication moves the survivor while preserving a concrete ar
     assert.ok(activeIds.includes(keep));
     assert.ok(!activeIds.includes(duplicate));
   }
-});
+}
+
+test('cross-goal deduplication moves the survivor while preserving an explicitly rejected arrangement',
+  t => checkDeduplicationWithNonInducibleDuplicate(t, true));
+
+test('cross-goal deduplication preserves a concrete arrangement when the duplicate has no judgment',
+  t => checkDeduplicationWithNonInducibleDuplicate(t, false));
 
 test('method deduplication preserves matching execution components and moves active hooks with their survivor', async t => {
   const f = fixture(t), parent = f.seedGoal('合成上级'), own = f.seedGoal('甲', parent), peer = f.seedGoal('乙', parent);
@@ -152,7 +159,7 @@ test('method deduplication preserves matching execution components and moves act
   assert.ok(f.repo.list('tree_hooks', row => row.methodId === m2).every(hook => !hook.enabled));
 });
 
-test('a false judgment rejects only its principle, while protected items and excerpts cannot be merged', async t => {
+test('protected items and excerpts remain active when their merges fail and their judgments are omitted', async t => {
   const f = fixture(t), own = f.seedGoal('合成目标');
   await f.learn(own);
   const a = f.claim(own, '甲流程先说明写作用途。'), b = f.claim(own, '乙流程先说明写作范围。');
@@ -166,8 +173,8 @@ test('a false judgment rejects only its principle, while protected items and exc
 
   const result = f.commit(job, inductionResult(job.input, {
     merges: [protectedId, long].map(id => ({ keepId: a, mergeIds: [id], reason: '合成提议' })),
-    judgments: [a, b, concrete, protectedId, long].map(id => judgment(id, id === a || id === b)),
-    principles: [principle([a, concrete]), principle([a]), principle([a, b])],
+    judgments: [judgment(a, true), judgment(b, true), judgment(concrete, false)],
+    principles: [principle([a, concrete]), principle([a, protectedId]), principle([a, long]), principle([a, b])],
   })).resultRef;
   assert.deepEqual(result.merges, []);
   assert.deepEqual(result.principles.map(row => row.subsumedItemIds), [[a, b]]);
@@ -176,6 +183,7 @@ test('a false judgment rejects only its principle, while protected items and exc
     { partition: 'merges', index: 1, code: 'INDUCTION_MERGE' },
     { partition: 'principles', index: 0, code: 'INDUCTION_SOURCES' },
     { partition: 'principles', index: 1, code: 'INDUCTION_SOURCES' },
+    { partition: 'principles', index: 2, code: 'INDUCTION_SOURCES' },
   ]);
   assert.deepEqual([concrete, protectedId, long].map(id => f.repo.get('tree_items', id).lifecycle), ['active', 'active', 'active']);
   assert.ok(f.builder.build([own], 'main').itemVersions.some(row => row.itemId === concrete));
@@ -196,12 +204,16 @@ test('invalid judgments and retired output fields reject the whole output before
     principles: [principle([a, b])],
   });
   assert.deepEqual(validateOutput('consolidation', output, job.input), output);
+  const withMerge = { ...output, merges: [{ keepId: a, mergeIds: [b, 'unknown'], reason: '合成提议' }] };
   for (const invalid of [
     { ...output, judgments: output.judgments.slice(1) },
+    { ...withMerge, judgments: output.judgments.slice(1) },
     { ...output, judgments: [...output.judgments, judgment(a, true)] },
+    { ...withMerge, judgments: [...output.judgments, judgment(b, false)] },
     { ...output, judgments: [...output.judgments, judgment(old, false)] },
     { ...output, judgments: [...output.judgments.slice(0, 2), judgment(excerpt, true)] },
     { ...output, judgments: [...output.judgments.slice(0, 2), judgment('unknown', false)] },
+    { ...withMerge, judgments: [...output.judgments, judgment('unknown', false)] },
     { ...output, fidelity: [] },
     { ...output, principles: [{ ...output.principles[0], exceptions: '旧例外' }] },
     { ...output, principles: [{ ...output.principles[0], added: '' }] },

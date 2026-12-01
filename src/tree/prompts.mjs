@@ -154,15 +154,16 @@ function validateCheckpoint(value, envelope, human) {
     seen.add(change.targetId);
   }
 }
-function validateInductionJudgments(judgments, understandings) {
+function validateInductionJudgments({ judgments, merges }, understandings) {
   if (!Array.isArray(understandings)) fail('INPUT_CONTRACT', 'Frozen understandings required');
   const pending = new Map(understandings.filter(item => !item.subsumed).map(item => [item.id, item]));
   for (const { itemId, inducible, reason } of judgments) {
     const item = pending.get(itemId);
     if (!item || (item.truncated && inducible) || !reason.trim())
-      fail('INVALID_OUTPUT', 'Each current understanding needs exactly one valid judgment; excerpts cannot be inducible');
+      fail('INVALID_OUTPUT', 'Judgments must be valid and unique for current understandings; excerpts cannot be inducible');
     pending.delete(itemId);
   }
+  for (const { mergeIds } of merges) for (const id of mergeIds) pending.delete(id);
   if (pending.size) fail('INVALID_OUTPUT', 'A current understanding is missing its judgment');
 }
 
@@ -174,7 +175,7 @@ export function validateOutput(role, output, envelope) {
   const value = jsonClone(output), errors = []; check(schema, value, '$', errors);
   if (errors.length) { const e = new Error('Model output failed its closed schema'); e.code = 'INVALID_OUTPUT'; e.errors = errors; throw e; }
   if (!envelope || envelope.role !== role || !Array.isArray(envelope.sources) || !Array.isArray(envelope.knownItems) || !envelope.allowedIds) fail('INPUT_CONTRACT', 'Frozen reference envelope required');
-  if (induction) validateInductionJudgments(value.judgments, envelope.understandings);
+  if (induction) validateInductionJudgments(value, envelope.understandings);
   if (reflection || induction) return value;
   references(schema, value, envelope);
   const source = id => envelope.sources.find(s => s.id === id), human = ids => ids.some(id => source(id)?.role === 'user' && source(id)?.origin === 'user');
