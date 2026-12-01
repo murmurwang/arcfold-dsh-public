@@ -3,33 +3,41 @@
   "$id": "arcfold.tree.v3.1/learning",
   "type": "object",
   "properties": {
-    "categories": {
+    "signals": {
       "type": "array",
       "items": {
         "type": "object",
         "properties": {
-          "category": {
+          "type": {
             "type": "string",
             "enum": [
-              "not_understood",
               "misread",
               "restart",
-              "repeated",
+              "clarify_meaning",
+              "restate_goal",
+              "pull_back",
+              "useless_step",
+              "restate_progress",
+              "redo_done",
+              "restate_decision",
+              "outdated",
+              "restate_preference",
+              "misapplied",
               "overdone",
-              "omitted",
-              "misreported",
-              "redo",
-              "proceeded",
+              "inference_rejected",
+              "guessed",
+              "asked_known",
+              "remind_method",
+              "reteach",
+              "general_fix",
+              "preference_confirmed",
+              "inference_confirmed",
+              "answered_question",
+              "proposal_adopted",
+              "bigger_delegation",
               "approved",
-              "adopted_proposal",
-              "confirmed_inference"
+              "proceeded"
             ]
-          },
-          "note": {
-            "type": "string",
-            "minLength": 1,
-            "pattern": "^[^\\u0000]*$",
-            "maxLength": 2000
           },
           "sourceId": {
             "type": "string",
@@ -38,24 +46,66 @@
             "maxLength": 512,
             "x-reference": "source"
           },
-          "subjectIds": {
+          "turnId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\u0000]*$",
+            "maxLength": 512
+          }
+        },
+        "required": [
+          "type",
+          "sourceId",
+          "turnId"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 0,
+      "maxItems": 400
+    },
+    "facts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "content": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\u0000]*$",
+            "maxLength": 2000
+          },
+          "source": {
+            "type": "string",
+            "enum": [
+              "user_expressed",
+              "assistant_inferred"
+            ]
+          },
+          "nodeId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\u0000]*$",
+            "maxLength": 512,
+            "x-reference": "node"
+          },
+          "sourceIds": {
             "type": "array",
             "items": {
               "type": "string",
               "minLength": 1,
               "pattern": "^[^\\u0000]*$",
               "maxLength": 512,
-              "x-reference": "subject"
+              "x-reference": "source"
             },
-            "minItems": 0,
+            "minItems": 1,
             "maxItems": 20
           }
         },
         "required": [
-          "category",
-          "note",
-          "sourceId",
-          "subjectIds"
+          "content",
+          "source",
+          "nodeId",
+          "sourceIds"
         ],
         "additionalProperties": false
       },
@@ -71,15 +121,21 @@
             "type": "string",
             "minLength": 1,
             "pattern": "^[^\\u0000]*$",
-            "maxLength": 300
+            "maxLength": 2000
           },
           "source": {
             "type": "string",
             "enum": [
               "user_expressed",
-              "assistant_inferred",
-              "unknown"
+              "assistant_inferred"
             ]
+          },
+          "nodeId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\u0000]*$",
+            "maxLength": 512,
+            "x-reference": "node"
           },
           "sourceIds": {
             "type": "array",
@@ -92,29 +148,235 @@
             },
             "minItems": 1,
             "maxItems": 20
-          },
-          "goalId": {
-            "type": "string",
-            "minLength": 1,
-            "pattern": "^[^\\u0000]*$",
-            "maxLength": 512
-          },
-          "goalReason": {
-            "type": "string",
-            "minLength": 1,
-            "pattern": "^[^\\u0000]*$",
-            "maxLength": 200
           }
         },
         "required": [
           "content",
           "source",
+          "nodeId",
           "sourceIds"
         ],
         "additionalProperties": false
       },
       "minItems": 0,
-      "maxItems": 3
+      "maxItems": 20
+    },
+    "methods": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "serves": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\u0000]*$",
+            "maxLength": 512
+          },
+          "extra": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "steps",
+                  "format",
+                  "tool",
+                  "timing"
+                ]
+              },
+              "text": {
+                "type": "string",
+                "minLength": 1,
+                "pattern": "^[^\\u0000]*$",
+                "maxLength": 200
+              }
+            },
+            "required": [
+              "kind",
+              "text"
+            ],
+            "additionalProperties": false
+          },
+          "short": {
+            "anyOf": [
+              {
+                "const": null
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "situation": {
+                    "type": "string",
+                    "minLength": 0,
+                    "pattern": "^[^\\u0000]*$",
+                    "maxLength": 200
+                  },
+                  "action": {
+                    "type": "string",
+                    "minLength": 0,
+                    "pattern": "^[^\\u0000]*$",
+                    "maxLength": 200
+                  },
+                  "notApplicable": {
+                    "type": "string",
+                    "minLength": 0,
+                    "pattern": "^[^\\u0000]*$",
+                    "maxLength": 200
+                  }
+                },
+                "required": [
+                  "situation",
+                  "action",
+                  "notApplicable"
+                ],
+                "additionalProperties": false,
+                "x-combined-length": {
+                  "fields": [
+                    "situation",
+                    "action",
+                    "notApplicable"
+                  ],
+                  "maximum": 200
+                }
+              }
+            ]
+          },
+          "long": {
+            "anyOf": [
+              {
+                "const": null
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^\\u0000]*$",
+                    "maxLength": 80
+                  },
+                  "description": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^\\u0000]*$",
+                    "maxLength": 60
+                  },
+                  "whenToUse": {
+                    "type": "string",
+                    "minLength": 0,
+                    "pattern": "^[^\\u0000]*$",
+                    "maxLength": 2000
+                  },
+                  "steps": {
+                    "type": "string",
+                    "minLength": 0,
+                    "pattern": "^[^\\u0000]*$",
+                    "maxLength": 2000
+                  },
+                  "pitfalls": {
+                    "type": "string",
+                    "minLength": 0,
+                    "pattern": "^[^\\u0000]*$",
+                    "maxLength": 2000
+                  },
+                  "verify": {
+                    "type": "string",
+                    "minLength": 0,
+                    "pattern": "^[^\\u0000]*$",
+                    "maxLength": 2000
+                  }
+                },
+                "required": [
+                  "name",
+                  "description",
+                  "whenToUse",
+                  "steps",
+                  "pitfalls",
+                  "verify"
+                ],
+                "additionalProperties": false,
+                "x-combined-length": {
+                  "fields": [
+                    "whenToUse",
+                    "steps",
+                    "pitfalls",
+                    "verify"
+                  ],
+                  "maximum": 2000
+                }
+              }
+            ]
+          },
+          "nodeId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\u0000]*$",
+            "maxLength": 512,
+            "x-reference": "node"
+          },
+          "sourceIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^\\u0000]*$",
+              "maxLength": 512,
+              "x-reference": "source"
+            },
+            "minItems": 1,
+            "maxItems": 20
+          }
+        },
+        "required": [
+          "serves",
+          "extra",
+          "short",
+          "long",
+          "nodeId",
+          "sourceIds"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 0,
+      "maxItems": 20
+    },
+    "existing": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "itemId": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "^[^\\u0000]*$",
+            "maxLength": 512,
+            "x-reference": "item"
+          },
+          "restore": {
+            "type": "boolean"
+          },
+          "sourceIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1,
+              "pattern": "^[^\\u0000]*$",
+              "maxLength": 512,
+              "x-reference": "source"
+            },
+            "minItems": 1,
+            "maxItems": 20
+          }
+        },
+        "required": [
+          "itemId",
+          "restore",
+          "sourceIds"
+        ],
+        "additionalProperties": false
+      },
+      "minItems": 0,
+      "maxItems": 200
     },
     "changes": {
       "type": "array",
@@ -140,91 +402,11 @@
               "invalid"
             ]
           },
-          "scope": {
-            "type": "string",
-            "enum": [
-              "local",
-              "global"
-            ]
-          },
           "content": {
             "type": "string",
             "minLength": 1,
             "pattern": "^[^\\u0000]*$",
-            "maxLength": 300
-          },
-          "quote": {
-            "type": "object",
-            "properties": {
-              "sourceId": {
-                "type": "string",
-                "minLength": 1,
-                "pattern": "^[^\\u0000]*$",
-                "maxLength": 512,
-                "x-reference": "source"
-              },
-              "text": {
-                "type": "string",
-                "minLength": 1,
-                "pattern": "^[^\\u0000]*$",
-                "maxLength": 2000
-              }
-            },
-            "required": [
-              "sourceId",
-              "text"
-            ],
-            "additionalProperties": false
-          }
-        },
-        "required": [
-          "targetId",
-          "targetVersion",
-          "mark",
-          "scope",
-          "content",
-          "quote"
-        ],
-        "additionalProperties": false
-      },
-      "minItems": 0,
-      "maxItems": 2
-    },
-    "developments": {
-      "type": "array",
-      "items": {
-        "type": "object",
-        "properties": {
-          "targetId": {
-            "type": "string",
-            "minLength": 1,
-            "pattern": "^[^\\u0000]*$",
-            "maxLength": 512,
-            "x-reference": "item"
-          },
-          "targetVersion": {
-            "type": "integer",
-            "minimum": 1,
-            "maximum": 9007199254740991
-          },
-          "content": {
-            "type": "string",
-            "minLength": 1,
-            "pattern": "^[^\\u0000]*$",
-            "maxLength": 300
-          },
-          "source": {
-            "type": "string",
-            "enum": [
-              "user_expressed",
-              "assistant_inferred"
-            ]
-          },
-          "basis": {
-            "type": "string",
-            "minLength": 1,
-            "pattern": "^[^\\u0000]*$",
-            "maxLength": 200
+            "maxLength": 2000
           },
           "sourceIds": {
             "type": "array",
@@ -242,358 +424,65 @@
         "required": [
           "targetId",
           "targetVersion",
+          "mark",
           "content",
-          "source",
-          "basis",
           "sourceIds"
         ],
         "additionalProperties": false
       },
       "minItems": 0,
-      "maxItems": 2
+      "maxItems": 20
     },
-    "method": {
-      "anyOf": [
-        {
-          "const": null
+    "summary": {
+      "type": "object",
+      "properties": {
+        "oneLine": {
+          "type": "string",
+          "minLength": 0,
+          "pattern": "^[^\\u0000]*$",
+          "maxLength": 60
         },
-        {
-          "anyOf": [
-            {
-              "type": "object",
-              "properties": {
-                "kind": {
-                  "type": "string",
-                  "enum": [
-                    "collaboration",
-                    "technique"
-                  ]
-                },
-                "short": {
-                  "anyOf": [
-                    {
-                      "const": null
-                    },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "situation": {
-                          "type": "string",
-                          "minLength": 0,
-                          "pattern": "^[^\\u0000]*$",
-                          "maxLength": 200
-                        },
-                        "action": {
-                          "type": "string",
-                          "minLength": 0,
-                          "pattern": "^[^\\u0000]*$",
-                          "maxLength": 200
-                        },
-                        "basis": {
-                          "type": "string",
-                          "minLength": 0,
-                          "pattern": "^[^\\u0000]*$",
-                          "maxLength": 200
-                        },
-                        "notApplicable": {
-                          "type": "string",
-                          "minLength": 0,
-                          "pattern": "^[^\\u0000]*$",
-                          "maxLength": 200
-                        }
-                      },
-                      "required": [
-                        "situation",
-                        "action",
-                        "basis",
-                        "notApplicable"
-                      ],
-                      "additionalProperties": false,
-                      "x-combined-length": {
-                        "fields": [
-                          "situation",
-                          "action",
-                          "basis",
-                          "notApplicable"
-                        ],
-                        "maximum": 200
-                      }
-                    }
-                  ]
-                },
-                "long": {
-                  "anyOf": [
-                    {
-                      "const": null
-                    },
-                    {
-                      "type": "object",
-                      "properties": {
-                        "name": {
-                          "type": "string",
-                          "minLength": 1,
-                          "pattern": "^[^\\u0000]*$",
-                          "maxLength": 80
-                        },
-                        "description": {
-                          "type": "string",
-                          "minLength": 1,
-                          "pattern": "^[^\\u0000]*$",
-                          "maxLength": 60
-                        },
-                        "whenToUse": {
-                          "type": "string",
-                          "minLength": 0,
-                          "pattern": "^[^\\u0000]*$",
-                          "maxLength": 2000
-                        },
-                        "steps": {
-                          "type": "string",
-                          "minLength": 0,
-                          "pattern": "^[^\\u0000]*$",
-                          "maxLength": 2000
-                        },
-                        "pitfalls": {
-                          "type": "string",
-                          "minLength": 0,
-                          "pattern": "^[^\\u0000]*$",
-                          "maxLength": 2000
-                        },
-                        "verify": {
-                          "type": "string",
-                          "minLength": 0,
-                          "pattern": "^[^\\u0000]*$",
-                          "maxLength": 2000
-                        }
-                      },
-                      "required": [
-                        "name",
-                        "description",
-                        "whenToUse",
-                        "steps",
-                        "pitfalls",
-                        "verify"
-                      ],
-                      "additionalProperties": false,
-                      "x-combined-length": {
-                        "fields": [
-                          "whenToUse",
-                          "steps",
-                          "pitfalls",
-                          "verify"
-                        ],
-                        "maximum": 2000
-                      }
-                    }
-                  ]
-                },
-                "expectedEffect": {
-                  "type": "object",
-                  "properties": {
-                    "category": {
-                      "type": "string",
-                      "enum": [
-                        "not_understood",
-                        "misread",
-                        "restart",
-                        "repeated",
-                        "overdone",
-                        "omitted",
-                        "misreported",
-                        "redo",
-                        "proceeded",
-                        "approved",
-                        "adopted_proposal",
-                        "confirmed_inference"
-                      ]
-                    },
-                    "change": {
-                      "type": "string",
-                      "enum": [
-                        "gone",
-                        "less",
-                        "more"
-                      ]
-                    },
-                    "text": {
-                      "type": "string",
-                      "minLength": 1,
-                      "pattern": "^[^\\u0000]*$",
-                      "maxLength": 40
-                    }
-                  },
-                  "required": [
-                    "category",
-                    "change",
-                    "text"
-                  ],
-                  "additionalProperties": false
-                },
-                "sourceIds": {
-                  "type": "array",
-                  "items": {
-                    "type": "string",
-                    "minLength": 1,
-                    "pattern": "^[^\\u0000]*$",
-                    "maxLength": 512,
-                    "x-reference": "source"
-                  },
-                  "minItems": 1,
-                  "maxItems": 20
-                },
-                "goalId": {
-                  "type": "string",
-                  "minLength": 1,
-                  "pattern": "^[^\\u0000]*$",
-                  "maxLength": 512
-                },
-                "goalReason": {
-                  "type": "string",
-                  "minLength": 1,
-                  "pattern": "^[^\\u0000]*$",
-                  "maxLength": 200
-                }
-              },
-              "required": [
-                "kind",
-                "short",
-                "long",
-                "expectedEffect",
-                "sourceIds"
-              ],
-              "additionalProperties": false
-            },
-            {
-              "type": "object",
-              "properties": {
-                "kind": {
-                  "type": "string",
-                  "enum": [
-                    "collaboration",
-                    "technique"
-                  ]
-                },
-                "situation": {
-                  "type": "string",
-                  "minLength": 0,
-                  "pattern": "^[^\\u0000]*$",
-                  "maxLength": 200
-                },
-                "action": {
-                  "type": "string",
-                  "minLength": 1,
-                  "pattern": "^[^\\u0000]*$",
-                  "maxLength": 200
-                },
-                "basis": {
-                  "type": "string",
-                  "minLength": 0,
-                  "pattern": "^[^\\u0000]*$",
-                  "maxLength": 200
-                },
-                "notApplicable": {
-                  "type": "string",
-                  "minLength": 0,
-                  "pattern": "^[^\\u0000]*$",
-                  "maxLength": 200
-                },
-                "expectedEffect": {
-                  "type": "object",
-                  "properties": {
-                    "category": {
-                      "type": "string",
-                      "enum": [
-                        "not_understood",
-                        "misread",
-                        "restart",
-                        "repeated",
-                        "overdone",
-                        "omitted",
-                        "misreported",
-                        "redo",
-                        "proceeded",
-                        "approved",
-                        "adopted_proposal",
-                        "confirmed_inference"
-                      ]
-                    },
-                    "change": {
-                      "type": "string",
-                      "enum": [
-                        "gone",
-                        "less",
-                        "more"
-                      ]
-                    },
-                    "text": {
-                      "type": "string",
-                      "minLength": 1,
-                      "pattern": "^[^\\u0000]*$",
-                      "maxLength": 40
-                    }
-                  },
-                  "required": [
-                    "category",
-                    "change",
-                    "text"
-                  ],
-                  "additionalProperties": false
-                },
-                "sourceIds": {
-                  "type": "array",
-                  "items": {
-                    "type": "string",
-                    "minLength": 1,
-                    "pattern": "^[^\\u0000]*$",
-                    "maxLength": 512,
-                    "x-reference": "source"
-                  },
-                  "minItems": 1,
-                  "maxItems": 20
-                },
-                "goalId": {
-                  "type": "string",
-                  "minLength": 1,
-                  "pattern": "^[^\\u0000]*$",
-                  "maxLength": 512
-                },
-                "goalReason": {
-                  "type": "string",
-                  "minLength": 1,
-                  "pattern": "^[^\\u0000]*$",
-                  "maxLength": 200
-                }
-              },
-              "required": [
-                "kind",
-                "situation",
-                "action",
-                "basis",
-                "notApplicable",
-                "expectedEffect",
-                "sourceIds"
-              ],
-              "additionalProperties": false,
-              "x-combined-length": {
-                "fields": [
-                  "situation",
-                  "action",
-                  "basis",
-                  "notApplicable"
-                ],
-                "maximum": 200
-              }
-            }
-          ]
+        "status": {
+          "type": "string",
+          "minLength": 0,
+          "pattern": "^[^\\u0000]*$",
+          "maxLength": 2000
+        },
+        "next": {
+          "type": "string",
+          "minLength": 0,
+          "pattern": "^[^\\u0000]*$",
+          "maxLength": 2000
+        },
+        "pending": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 0,
+            "pattern": "^[^\\u0000]*$",
+            "maxLength": 2000
+          },
+          "minItems": 0,
+          "maxItems": 100
         }
-      ]
+      },
+      "required": [
+        "oneLine",
+        "status",
+        "next",
+        "pending"
+      ],
+      "additionalProperties": false
     }
   },
   "required": [
-    "categories",
+    "signals",
+    "facts",
     "understandings",
+    "methods",
+    "existing",
     "changes",
-    "method"
+    "summary"
   ],
   "additionalProperties": false
 }

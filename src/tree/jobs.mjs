@@ -60,7 +60,7 @@ export function movedLearning(job) {
 }
 const priority = { attribution: 0, script_writer: 1, learning: 2, consolidation: 3, verification: 4, main: 0 };
 const triggers = {
-  main: ['user_turn'], attribution: ['human_input'], learning: ['learning_checkpoint', 'settled_main_turn', 'assignment_correction'],
+  main: ['user_turn'], attribution: ['human_input'], learning: ['learning_checkpoint'],
   consolidation: ['threshold', 'induction', 'leave_timeout', 'node_complete'], verification: ['signal_reflection', 'assignment_correction', 'window'],
   script_writer: ['explicit_script_request', 'learned_script_request'],
 };
@@ -89,9 +89,11 @@ export class TreeJobs {
   #replace(job, updates) { return this.repo.save('tree_jobs', { ...job, ...updates }, job.revision); }
   assertCurrent(job) {
     if (retiredJob(job)) fail('JOB_STALE', 'This background job is no longer supported');
+    if (job.role === 'learning' && job.input?.outputProtocol !== CHECKPOINT_LEARNING)
+      fail('JOB_STALE', 'Legacy learning output is retained for review after upgrading');
     if (job.invalidated || ['stale', 'cancelled'].includes(job.status)) fail('JOB_STALE', 'Job scope was invalidated');
     for (const [key, revision] of Object.entries(job.inputRevisionSet)) { const index = key.indexOf(':'); if (index < 1 || this.repo.get(key.slice(0, index), key.slice(index + 1))?.revision !== revision) fail('JOB_STALE', 'A frozen input revision changed'); }
-    if (job.role === 'learning' && job.input.outputProtocol === CHECKPOINT_LEARNING) {
+    if (job.role === 'learning') {
       const [nodeId] = job.nodeIds, node = this.repo.get('tree_nodes', nodeId), checkpoint = job.input.checkpoint;
       if (!node || node.deleted || (node.learnedThroughTurnId ?? null) !== checkpoint.base ||
           (node.currentSummaryId ?? null) !== checkpoint.summaryId ||
@@ -120,7 +122,7 @@ export class TreeJobs {
     if (!trigger || !triggers[role].includes(trigger.kind)) fail('JOB_TRIGGER', 'Role requires an explicit host trigger');
     if (['main', 'attribution', 'learning'].includes(role) && !['main', 'user', 'program'].includes(trigger.producerRole)) fail('RECURSIVE_JOB', 'Auxiliary events cannot recursively schedule user learning');
     if (['main', 'attribution'].includes(role) && trigger.origin !== 'user') fail('PROGRAM_NOT_USER', 'Only real human input starts a logical user turn');
-    if (role === 'learning' && trigger.kind === 'learning_checkpoint') {
+    if (role === 'learning') {
       if (trigger.producerRole !== 'program' || input.outputProtocol !== CHECKPOINT_LEARNING || !input.turns?.length)
         fail('JOB_TRIGGER', 'A learning checkpoint needs its frozen host batch');
       oneOf(trigger.reason, ['node_leave', 'leave_timeout', 'node_complete', 'compaction', 'turn_count', 'assignment_correction'], 'checkpoint reason');
@@ -131,7 +133,7 @@ export class TreeJobs {
             correction.input.turnId !== turn.turnId || correction.input.assignmentRevision !== turn.assignmentRevision)
           fail('JOB_TRIGGER', 'A correction checkpoint requires the original user correction intent');
       }
-    } else if (role === 'learning' && (trigger.kind === 'settled_main_turn' ? trigger.producerRole !== 'main' || trigger.status !== 'settled' : trigger.actorKind !== 'user')) fail('RECURSIVE_JOB', 'Learning requires settled main experience or a trusted user correction');
+    }
     if (role === 'verification' && trigger.kind === 'signal_reflection' &&
         (trigger.producerRole !== 'program' || input.outputProtocol !== REFLECTION_PROTOCOL || nodeIds.length !== 1 || !input.signals?.length))
       fail('JOB_TRIGGER', 'Signal reflection requires one host-owned goal and its frozen signals');

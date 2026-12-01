@@ -8,14 +8,14 @@ import { TreeRepository } from '../src/tree/repository.mjs';
 import { TreeJobs } from '../src/tree/jobs.mjs';
 import { TreeModelOwner } from '../src/tree/model-owner.mjs';
 
-test('frozen model input derives current source choices from trusted input', async t => {
+test('frozen checkpoint input discards supplied bindings and rejects retired learning triggers', async t => {
   const f = await nativeFixture(t), seed = f.enqueue('learning'), input = structuredClone(seed.input);
-  input.sources.push({ ...input.sources[0], id: 'old-answer', role: 'assistant', origin: 'model' });
-  input.currentTurn = { id: 'current', sourceIds: ['s1'] };
   input.outputBindings = { proposalAndFirstResultSourceIds: ['old-answer'] };
-  const job = f.jobs.enqueue({ role: 'learning', key: 'current-binding', nodeIds: seed.nodeIds, input, revisionSet: {}, config: seed.modelConfig, trigger: seed.trigger });
-  assert.deepEqual(job.input.outputBindings.proposalAndFirstResultSourceIds, []);
-  assert.deepEqual(job.input.outputBindings.responseAndDecisionSourceIds, ['s1']);
+  const options = { role: 'learning', key: 'current-binding', nodeIds: seed.nodeIds, input, revisionSet: {}, config: seed.modelConfig, trigger: seed.trigger };
+  assert.throws(() => f.jobs.enqueue({ ...options, trigger: { ...seed.trigger, kind: 'settled_main_turn' } }), { code: 'JOB_TRIGGER' });
+  assert.throws(() => f.jobs.enqueue({ ...options, input: { ...input, outputProtocol: 'experience-v1' } }), { code: 'JOB_TRIGGER' });
+  const job = f.jobs.enqueue(options);
+  assert.deepEqual(job.input.outputBindings, {});
   assert.equal(digest(job.input), job.inputHash);
 });
 
@@ -85,6 +85,36 @@ for (const boundary of ['receive', 'validate', 'commit']) test(`R04: reopen SQLi
   const recovered = new TreeModelOwner({ jobs, host: f.ctx, ledgerLookup: id => f.ledger.get(id), applyResult: () => { commits++; return { fixtureReceipt: true }; } });
   const results = await recovered.recover(); assert.equal(results[0].status, 'committed'); assert.equal(commits, 1); assert.deepEqual(repo.list('tree_learning_sessions'), []);
   await recovered.recover(); assert.equal((await recovered.run(first.id)).status, 'committed'); assert.equal(f.requests.length, 1); assert.equal(commits, 1);
+});
+
+test('reopening reconciles the durable result of a retired learning job without applying or sending it again', async t => {
+  const archivedOutput = { categories: [], understandings: [], changes: [], method: null };
+  const f = await nativeFixture(t, () => archivedOutput);
+  const receive = f.jobs.receive;
+  f.jobs.receive = () => { throw new Error('Synthetic restart before recording the received reply'); };
+  const pending = await f.owner.run(f.enqueue('learning').id);
+  f.jobs.receive = receive;
+  assert.equal(pending.status, 'unknown');
+  const input = { ...pending.input, outputProtocol: 'experience-v1' };
+  f.repo.transaction(() => f.repo.save('tree_jobs', { ...pending, input, inputHash: digest(input) }, pending.revision));
+
+  const repo = new TreeRepository({ treeFilename: f.repo.filename, userId: 'fixture-user' }); t.after(() => repo.close());
+  const jobs = new TreeJobs({ repository: repo, assertSources: f.jobs.assertSources });
+  const recovered = new TreeModelOwner({ jobs, host: f.ctx, ledgerLookup: id => f.ledger.get(id),
+    applyResult: () => assert.fail('A retired reply must never reach domain application') });
+  const [settled] = await recovered.recover();
+  assert.equal(settled.status, 'stale');
+  assert.equal(settled.error.code, 'JOB_STALE');
+  assert.deepEqual(JSON.parse(settled.rawMessage.content[0].text), archivedOutput);
+  assert.ok(settled.nativeLogRef);
+  assert.equal(settled.validatedResult, undefined);
+  const [invocation] = repo.list('tree_invocations', row => row.jobId === pending.id);
+  assert.equal(invocation.state, 'result_received');
+  assert.deepEqual(invocation.usage, f.ledger.list()[0].usage);
+  assert.equal(f.ledger.list()[0].status, 'settled');
+  assert.deepEqual(await recovered.recover(), []);
+  assert.equal(f.requests.length, 1);
+  assert.equal(f.ledger.list().length, 1);
 });
 
 test('R04: prepared input may send once; submitted learning that never released a request is recorded as not sent and never resends', async t => {

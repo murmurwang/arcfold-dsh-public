@@ -90,9 +90,18 @@ export async function nativeFixture(t, script = ({ role }) => minimal[role] ?? '
     : { apiKeyRef: 'SYNTHETIC_KEY_REFERENCE', maxTokens: 1024, reasoningEffort: 'off' }));
   let sequence = 0;
   function enqueue(role, override = {}) {
-    const input = envelope(role, [repo.rootId()]); input.scope.ancestorPaths = [[repo.rootId()]]; input.scope.treeRevision = repo.meta().treeRevision; input.allowedIds.nodeIds = [repo.rootId()]; input.knownItems = [];
-    const kinds = { main: 'user_turn', attribution: 'human_input', learning: 'settled_main_turn', consolidation: 'leave_timeout', verification: 'window', script_writer: 'explicit_script_request' };
-    const trigger = { ...input.trigger, kind: kinds[role], producerRole: ['main', 'attribution'].includes(role) ? 'user' : role === 'learning' ? 'main' : 'program', origin: 'user', status: 'settled', ordinal: ++sequence, nativeSessionId: 'real-main', nativeTurn: 1, ...override.trigger };
+    const rootId = repo.rootId();
+    const input = envelope(role, [rootId]);
+    input.scope.ancestorPaths = [[rootId]]; input.scope.treeRevision = repo.meta().treeRevision;
+    input.allowedIds.nodeIds = [rootId]; input.knownItems = [];
+    const checkpointTrigger = role === 'learning' ? { reason: 'turn_count', modelSourceTurnId: input.checkpoint.through } : {};
+    if (role === 'learning') {
+      input.scope.path = [{ id: rootId, name: repo.get('tree_nodes', rootId).name }];
+      input.catalog = [];
+    }
+    const kinds = { main: 'user_turn', attribution: 'human_input', learning: 'learning_checkpoint', consolidation: 'leave_timeout', verification: 'window', script_writer: 'explicit_script_request' };
+    const trigger = { ...input.trigger, kind: kinds[role], producerRole: ['main', 'attribution'].includes(role) ? 'user' : 'program',
+      origin: 'user', status: 'settled', ordinal: ++sequence, nativeSessionId: 'real-main', nativeTurn: 1, ...checkpointTrigger, ...override.trigger };
     const config = { provider, model, reasoningEffort: 'off', maxTokens: 1024, preset: 'tree-fixture', cwd: root, modelVersion: budgetManifest.modelVersion, priceVersion: ledger.manifestHash, budgetScope: TREE_TEST_SCOPE, stage: 'smoke' };
     if (fixtureOptions.nativeModels) Object.assign(config, { budgetScope: 'dsh-native', modelVersion: 'unreported', priceVersion: 'unknown' });
     return jobs.enqueue({ role, key: `${role}-${sequence}`, nodeIds: [repo.rootId()], input, revisionSet: {}, config, ...override, trigger });
