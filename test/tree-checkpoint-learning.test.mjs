@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { CheckpointLearningService, LEARNING_CHECKPOINT_TURNS } from '../src/tree/checkpoint-learning.mjs';
-import { CHECKPOINT_LEARNING } from '../src/tree/checkpoint-prompt.mjs';
+import { CHECKPOINT_LEARNING, checkpointLearningPrompt } from '../src/tree/checkpoint-prompt.mjs';
 import { TreeRuntime } from '../src/tree/runtime.mjs';
 import { EpisodeSignals } from '../src/tree/signals.mjs';
 import { modelView } from '../src/tree/model-view.mjs';
@@ -42,8 +42,10 @@ test('a checkpoint freezes completed turns and applies signals, linked items and
   const f = learningFixture(t), first = await f.settle(), second = await f.settle('第二条合成经历。');
   const job = f.reading.enqueue(f.root, 'node_leave');
   assert.equal(job.input.outputProtocol, CHECKPOINT_LEARNING);
-  assert.equal(job.prompt.version, 'arcfold.tree.learning/7.4.0');
+  assert.equal(job.prompt.version, 'arcfold.tree.learning/7.5.0');
   assert.equal(job.prompt.text.split('\n')[0], job.prompt.version);
+  assert.ok(job.prompt.text.includes('适用多宽，按他的意思在多数情况下成不成立来定，不只看原话说的是哪一件事。多数情况成立、但有例外的，写明"通常这样"和已知的例外。每条要单独读得懂：写明说的是哪个对象的哪一部分；原话提到的文档、文章、例子写出名字，不改成泛称；一个对象分成几条时，每条写出它是整体的哪一部分。'));
+  assert.ok(job.prompt.text.includes('按第二步判断的适用范围选：多数情况在更大的事上也成立的，挂到那件事；只属于这一件的，挂在当前这件事；判断不了的，挂在当前这件事。挂宽以后用错了场合，由反思往回收。'));
   assert.match(job.prompt.text, /先逐点分辨用户定下的要求和这次要推进的动作[^\n]+\n分三类：/);
   assert.deepEqual(job.input.turns.map(turn => turn.turnId), [first.id, second.id]);
   assert.equal(job.id, digest(['model_job', 'learning', digest(['checkpoint-learning', f.root, second.id])]));
@@ -184,7 +186,10 @@ test('compaction requests persist while a checkpoint is already prepared', async
 });
 
 test('long input splits at a turn boundary and retains the rest after the first commit', async t => {
-  const f = learningFixture(t, { contextWindow: 16000, maxTokens: 1024 });
+  const maxTokens = 1024;
+  // Keep room for one turn after reserving space for the prompt and reply.
+  const contextWindow = Buffer.byteLength(checkpointLearningPrompt) + maxTokens + 1024 + 7600;
+  const f = learningFixture(t, { contextWindow, maxTokens });
   const first = await f.settle('合成。' + 'A'.repeat(4200)), second = await f.settle('合成。' + 'B'.repeat(4200));
   const job = f.reading.enqueue(f.root, 'turn_count');
   assert.deepEqual(job.input.turns.map(turn => turn.turnId), [first.id]);
