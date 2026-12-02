@@ -15,7 +15,7 @@ test('a verified harden reminder reaches the next main request only in its metho
     if (role === 'attribution') return { actions: [createGoal ? { action: 'create', name: createGoal } : { action: 'continue', nodeId: input.scope.nodeIds[0] }], statusChanges: [] };
     if (role === 'learning') return checkpointResult({ signals: verify ? input.turns.filter(turn =>
       turn.sources.some(source => source.role === 'user' && source.text.includes('请核对清单'))).map(turn =>
-      ({ type: 'remind_method', turnId: turn.turnId, sourceId: turn.sources.find(source => source.role === 'user').id })) : [] });
+      ({ type: 'intent_missed', turnId: turn.turnId, sourceId: turn.sources.find(source => source.role === 'user').id, subject: { kind: 'item', id: methodId } })) : [] });
     if (role === 'verification' && input.outputProtocol === REFLECTION_PROTOCOL) {
       const [signal] = input.signals;
       return { attributions: input.signals.map(entry => ({ signalId: entry.id, itemId: methodId, followed: false, reason: '答复漏了核对清单' })),

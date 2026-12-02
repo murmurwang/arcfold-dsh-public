@@ -11,32 +11,17 @@
           "type": {
             "type": "string",
             "enum": [
-              "misread",
-              "restart",
-              "clarify_meaning",
-              "restate_goal",
-              "pull_back",
-              "useless_step",
-              "restate_progress",
-              "redo_done",
-              "restate_decision",
-              "outdated",
-              "restate_preference",
-              "misapplied",
-              "overdone",
-              "inference_rejected",
-              "guessed",
-              "asked_known",
-              "remind_method",
-              "reteach",
-              "general_fix",
-              "preference_confirmed",
-              "inference_confirmed",
-              "answered_question",
-              "proposal_adopted",
-              "bigger_delegation",
-              "approved",
-              "proceeded"
+              "restatement",
+              "intent_missed",
+              "inference_accepted",
+              "should_have_asked",
+              "unnecessary_question",
+              "answered_and_advanced",
+              "suggestion_adopted",
+              "off_topic",
+              "used_out_of_scope",
+              "accepted_and_advanced",
+              "explicit_approval"
             ]
           },
           "sourceId": {
@@ -51,12 +36,83 @@
             "minLength": 1,
             "pattern": "^[^\\u0000]*$",
             "maxLength": 512
+          },
+          "subject": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "item"
+                  },
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^\\u0000]*$",
+                    "maxLength": 512,
+                    "x-reference": "item"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "goal"
+                  },
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^\\u0000]*$",
+                    "maxLength": 512,
+                    "x-reference": "node"
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id"
+                ],
+                "additionalProperties": false
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "const": "source"
+                  },
+                  "id": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^\\u0000]*$",
+                    "maxLength": 512
+                  },
+                  "quote": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^\\u0000]*$",
+                    "maxLength": 512
+                  }
+                },
+                "required": [
+                  "kind",
+                  "id",
+                  "quote"
+                ],
+                "additionalProperties": false
+              }
+            ]
           }
         },
         "required": [
           "type",
           "sourceId",
-          "turnId"
+          "turnId",
+          "subject"
         ],
         "additionalProperties": false
       },
@@ -304,6 +360,126 @@
                   ],
                   "maximum": 2000
                 }
+              }
+            ]
+          },
+          "expectedEffect": {
+            "anyOf": [
+              {
+                "const": null
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "category": {
+                    "type": "string",
+                    "enum": [
+                      "restatement",
+                      "intent_missed",
+                      "inference_accepted",
+                      "should_have_asked",
+                      "unnecessary_question",
+                      "answered_and_advanced",
+                      "suggestion_adopted",
+                      "intervened",
+                      "delegated_as_unit",
+                      "off_topic",
+                      "used_out_of_scope",
+                      "accepted_and_advanced",
+                      "explicit_approval"
+                    ]
+                  },
+                  "change": {
+                    "type": "string",
+                    "enum": [
+                      "gone",
+                      "less",
+                      "more"
+                    ]
+                  },
+                  "text": {
+                    "type": "string",
+                    "minLength": 1,
+                    "pattern": "^[^\\u0000]*$",
+                    "maxLength": 40
+                  },
+                  "subject": {
+                    "anyOf": [
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "const": "item"
+                          },
+                          "id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "pattern": "^[^\\u0000]*$",
+                            "maxLength": 512,
+                            "x-reference": "item"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "id"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "const": "goal"
+                          },
+                          "id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "pattern": "^[^\\u0000]*$",
+                            "maxLength": 512,
+                            "x-reference": "node"
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "id"
+                        ],
+                        "additionalProperties": false
+                      },
+                      {
+                        "type": "object",
+                        "properties": {
+                          "kind": {
+                            "const": "source"
+                          },
+                          "id": {
+                            "type": "string",
+                            "minLength": 1,
+                            "pattern": "^[^\\u0000]*$",
+                            "maxLength": 512
+                          },
+                          "quote": {
+                            "type": "string",
+                            "minLength": 1,
+                            "pattern": "^[^\\u0000]*$",
+                            "maxLength": 512
+                          }
+                        },
+                        "required": [
+                          "kind",
+                          "id",
+                          "quote"
+                        ],
+                        "additionalProperties": false
+                      }
+                    ]
+                  }
+                },
+                "required": [
+                  "category",
+                  "change",
+                  "text"
+                ],
+                "additionalProperties": false
               }
             ]
           },

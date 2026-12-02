@@ -25,7 +25,9 @@ export function mainExposureInvocation(repo, exposure) {
 }
 
 export function mainTurnExposures(repo, turn) {
-  return repo.list('tree_exposures', exposure => !exposure.revoked && exposure.role === 'main' && exposure.modelSessionId === turn.sessionId)
+  // Revocation prevents future reuse. A completed request still proves its
+  // original input even when the goal or item moved afterwards.
+  return repo.list('tree_exposures', exposure => exposure.role === 'main' && exposure.modelSessionId === turn.sessionId)
     .map(exposure => ({ exposure, invocation: mainExposureInvocation(repo, exposure) }))
     .filter(({ invocation }) => invocation?.nativeTurn === turn.nativeTurn && invocation.state === 'result_received');
 }

@@ -1,10 +1,11 @@
+import { MEASUREMENT_SIGNAL_FORMAT } from '../src/tree/measurement-signals.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { fixture, historicalSupplement, method, short, hook } from './fixtures/tree-domain/helpers.mjs';
-import { ASSESSMENT_SIGNAL_FORMAT, canonicalJson, digest, RECORD_FIELDS, validateRecord } from '../src/tree/contracts.mjs';
+import { canonicalJson, digest, RECORD_FIELDS, validateRecord } from '../src/tree/contracts.mjs';
 import { ContextBuilder } from '../src/tree/context.mjs';
 import { effectiveSignals, EpisodeSignals } from '../src/tree/signals.mjs';
 import { futureRecords } from './fixtures/tree-domain/record-fixtures.mjs';
@@ -93,7 +94,7 @@ test('subsuming and restoring checks evidence, permissions and revisions and pre
 test('new signals bind to real user turns, share the store with legacy signals and use original goal exposure', t => {
   const f = fixture(t), nodeId = f.create('真正的目标'), wrongGoal = f.create('另一个目标'), child = f.create('目标内的步骤', nodeId);
   const service = new EpisodeSignals({ repository: f.repo, resolveSource: f.items.resolveSource });
-  const turns = ['又理解错了', '重新拉回原目标', '没有背景记录', '旧格式轮次'].map(words => {
+  const turns = ['目标内初始回答', '重新拉回原目标', '目标没有放进输入', '没有背景记录', '旧格式轮次'].map(words => {
     const ref = f.source(words);
     const { turnId } = f.tree.applyAttribution(f.attribution([{ action: 'continue', nodeId }], { sourceRefs: [ref], userSourceRefs: [ref] })).result;
     const turn = f.repo.get('tree_turns', turnId);
@@ -122,25 +123,25 @@ test('new signals bind to real user turns, share the store with legacy signals a
   f.tree.moveNode(f.cmd({ nodeId: wrongGoal, parentId: nodeId, sourceRefs: [] }, f.expected('tree_nodes', wrongGoal)));
   const job = { id: 'learning-job', role: 'learning', nodeIds: [nodeId], input: { turns },
     inputRevisionSet: Object.assign({}, ...turns.map(turn => f.expected('tree_turns', turn.turnId))) };
-  const record = (category, index) => ({ category, turnId: turns[index].turnId, sourceId: turns[index].sources[0].id });
+  const record = (category, index) => ({ category, turnId: turns[index].turnId, sourceId: turns[index].sources[0].id, subject: { kind: 'goal', id: nodeId } });
   const old = f.signals.record(f.cmd({ eventId: 'legacy-message', subjectRefs: ['understanding-v1'], dimension: 'cooperation', subitem: 'understanding',
     category: 'misread', polarity: 'negative', evidenceKind: 'language', sourceRefs: [turns[0].sources[0].ref], nodeIds: [nodeId], confidence: 1 })).result.signalId;
-  const original = f.repo.get('tree_signals', old), classifications = [record('misread', 0), record('pull_back', 0), record('pull_back', 1), record('pull_back', 3)];
+  const original = f.repo.get('tree_signals', old), classifications = [record('intent_missed', 0), record('off_topic', 1), record('off_topic', 2), record('off_topic', 4)];
   const refs = { job, requestId: 'assessment-signals-request' }, written = service.recordCategories(classifications, refs);
   assert.deepEqual(service.recordCategories(classifications, refs), written);
   assert.throws(() => service.recordCategories(classifications.slice(1), refs), { code: 'IDEMPOTENCY_CONFLICT' });
   assert.ok(service.recordCategories(classifications, { job, requestId: 'another-checkpoint' }).every(value => value.duplicate));
   const rows = written.map(value => f.repo.get('tree_signals', value.signalId));
-  assert.deepEqual(rows.map(row => row.assessment), ['指令理解', '目标对齐', '目标追踪', '目标追踪']);
-  assert.ok(rows.every(r => r.format === ASSESSMENT_SIGNAL_FORMAT && r.nodeId === nodeId && !Object.hasOwn(r, 'subjectRefs')));
-  assert.deepEqual(rows.map(row => [row.turnId, row.sourceRefs[0]]), [0, 0, 1, 3].map(i => [turns[i].turnId, turns[i].sources[0].ref]));
+  assert.deepEqual(rows.map(row => row.assessment), ['隐含意图理解', '目标保持', '共同基础', '共同基础']);
+  assert.ok(rows.every(r => r.format === MEASUREMENT_SIGNAL_FORMAT && r.nodeId === nodeId && !Object.hasOwn(r, 'subjectRefs')));
+  assert.deepEqual(rows.map(row => [row.turnId, row.sourceRefs[0]]), [0, 1, 2, 4].map(i => [turns[i].turnId, turns[i].sources[0].ref]));
   assert.deepEqual(f.repo.get('tree_signals', old), original);
   assert.deepEqual(effectiveSignals(f.repo), [original]);
-  assert.throws(() => service.recordCategories([record('approved', 2), record('pull_back', 2)], { job, requestId: 'no-exposure' }), { code: 'SIGNAL_EXPOSURE_REQUIRED' });
-  const wrongTurn = { ...record('approved', 1), sourceId: turns[0].sources[0].id };
+  assert.throws(() => service.recordCategories([record('explicit_approval', 3), record('off_topic', 3)], { job, requestId: 'no-exposure' }), { code: 'SIGNAL_EXPOSURE_REQUIRED' });
+  const wrongTurn = { ...record('explicit_approval', 1), sourceId: turns[0].sources[0].id };
   assert.throws(() => service.recordCategories([wrongTurn], { job, requestId: 'wrong-turn' }), { code: 'SIGNAL_USER_REQUIRED' });
-  assert.throws(() => service.recordCategories([record('approved', 2)], { job: { ...job, nodeIds: [wrongGoal] }, requestId: 'wrong-goal' }), { code: 'SIGNAL_SCOPE' });
-  assert.throws(() => service.recordCategories([record('approved', 2)], { job: { ...job, inputRevisionSet: {} }, requestId: 'missing-revision' }), { code: 'EXPECTED_REQUIRED' });
+  assert.throws(() => service.recordCategories([record('explicit_approval', 2)], { job: { ...job, nodeIds: [wrongGoal] }, requestId: 'wrong-goal' }), { code: 'SIGNAL_SCOPE' });
+  assert.throws(() => service.recordCategories([record('explicit_approval', 2)], { job: { ...job, inputRevisionSet: {} }, requestId: 'missing-revision' }), { code: 'EXPECTED_REQUIRED' });
   assert.equal(f.repo.list('tree_signals').length, 5);
 });
 
@@ -190,7 +191,7 @@ test('D05: three roles observing one event/category/subject create one signal ac
   const input = { eventId: 'original-user-event', subjectRefs: ['result-1'], dimension: 'cooperation', subitem: 'understanding', category: 'misread', polarity: 'negative', evidenceKind: 'language', sourceRefs: [f.ref], nodeIds: [a], confidence: 0.8 };
   const ids = ['learning', 'verification', 'consolidation'].map((role, i) => { f.asModel(role, [a, b]); return f.signals.record(f.cmd({ ...input, nodeIds: [i ? b : a] })).result.signalId; });
   assert.equal(new Set(ids).size, 1); const old = f.repo.get('tree_signals', ids[0]); assert.deepEqual(new Set(old.nodeIds), new Set([a, b])); assert.equal(f.repo.list('tree_signals').length, 1);
-  f.asUser(); const correction = f.signals.correct(f.cmd({ signalId: ids[0], replacement: { ...input, category: 'restart' } }, f.expected('tree_signals', ids[0])));
+  f.asUser(); const correction = f.signals.correct(f.cmd({ signalId: ids[0], replacement: { ...input, category: 'off_topic' } }, f.expected('tree_signals', ids[0])));
   assert.deepEqual(f.repo.get('tree_signals', ids[0]), old); assert.equal(f.repo.get('tree_signals', correction.result.signalId).correctionOf, old.id);
 });
 
