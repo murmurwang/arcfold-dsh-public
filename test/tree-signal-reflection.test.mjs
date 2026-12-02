@@ -22,10 +22,10 @@ function setup(t) {
     return items.commitProposal(f.cmd({ nodeId, [partition]: [{ content: '合成原条目', source: 'user_expressed', sourceRefs: [f.ref] }] }))
       .result[partition].itemIds[0];
   };
-  async function signal(category = 'misread', goal = node) {
+  async function signal(category = 'intent_missed', goal = node, subjectId = goal) {
     const turn = await f.turn(goal, '合成用户原话。');
     const job = f.learning.enqueue(turn.id, goal), user = job.input.sources.find(source => source.role === 'user');
-    const done = f.complete(job, checkpointResult({ signals: [{ type: category, sourceId: user.id, turnId: turn.id }] }));
+    const done = f.complete(job, checkpointResult({ signals: [{ type: category, sourceId: user.id, turnId: turn.id, subject: { kind: 'goal', id: subjectId } }] }));
     assert.equal(done.status, 'committed');
     return f.repo.list('tree_signals', row => row.turnId === turn.id)[0];
   }
@@ -44,19 +44,20 @@ function setup(t) {
   return { ...f, node, service, items, claim, signal, commit };
 }
 
-test('only a second same-category negative signal opens a reflection and adoption advances its cursor', async t => {
+test('only a second negative signal for the same subject and label opens a reflection and adoption advances its cursor', async t => {
   const f = setup(t);
   await f.feedback(f.node, 'misread', '旧格式不能计数。');
   const first = await f.signal();
-  await f.signal('restate_preference');
-  await f.signal('approved');
-  await f.signal('misread', f.seedGoal('别的目标'));
+  await f.signal('should_have_asked');
+  await f.signal('explicit_approval');
+  const unrelated = await f.signal('intent_missed', f.node, f.repo.rootId());
+  await f.signal('intent_missed', f.seedGoal('别的目标'));
   assert.equal(f.service.enqueue(f.node), null);
   const second = await f.signal();
   const job = f.service.enqueue(f.node);
-  assert.deepEqual(job.input.signals.filter(row => row.category === 'misread').map(row => row.id), [first.id, second.id]);
-  assert.equal(job.input.signals.length, 3);
-  assert.equal(job.input.turns.length, 3);
+  assert.deepEqual(job.input.signals.map(row => row.id), [first.id, second.id]);
+  assert.equal(job.input.signals.length, 2);
+  assert.equal(job.input.turns.length, 2);
   assert.match(canonicalJson(modelView(job.input)), /合成用户原话/);
   assert.doesNotMatch(canonicalJson(modelView(job.input)), /sourceRefs|"ref"|PRIVATE_PROGRAM|旧格式不能计数/);
   assert.equal(f.service.enqueue(f.node), null, 'A queued or running job already owns the batch');
@@ -70,6 +71,7 @@ test('only a second same-category negative signal opens a reflection and adoptio
   const later = f.service.enqueue(f.node);
   assert.deepEqual(later.input.signals.map(row => row.id), [next.id, last.id]);
   assert.notEqual(later.id, job.id);
+  assert.ok(f.service.pending(f.repo.get('tree_nodes', f.node)).some(row => row.id === unrelated.id));
 });
 
 test('phase is computed from actual presence, version detail, historic goal record and action', () => {
@@ -147,7 +149,7 @@ for (const op of ['write', 'rewrite', 'move', 'withdraw', 'mark_changed', 'resto
     const stored = f.repo.get('tree_items', repair.itemId);
     assert.equal(repair.type, op);
     assert.equal(repair.stage, { restore: '带上', move: '挂对' }[op] ?? '学到');
-    assert.equal(repair.category, 'misread');
+    assert.equal(repair.category, 'intent_missed');
     assert.deepEqual(repair.sourceSignalIds, [first.id]);
     assert.equal(repair.producerRole, 'learning');
     assert.equal(repair.evidenceRefs[0].sha256, f.repo.get('tree_signals', first.id).sourceRefs[0].sha256);
@@ -202,4 +204,31 @@ test('a changed unsent frozen candidate can be refrozen under its original key w
   assert.equal(next.status, 'queued');
   assert.deepEqual(next.priorCheckpoints.map(row => row.inputHash), [job.inputHash]);
   assert.equal(f.repo.list('tree_invocations', row => row.jobId === job.id).length, 0);
+});
+
+test('two pieces of information in the same original message keep separate reflection histories', async t => {
+  const f = setup(t);
+  const original = await f.turn(f.node, '产出用中文。日期写全。');
+  const first = f.learning.enqueue(original.id, f.node);
+  assert.equal(f.complete(first, checkpointResult()).status, 'committed');
+  f.checkpoints.signals.assessment = () => '共同基础';
+  async function repeat(quote) {
+    const turn = await f.turn(f.node, quote);
+    const job = f.learning.enqueue(turn.id, f.node);
+    const sourceId = job.input.turns.at(-1).sources.find(source => source.role === 'user').id;
+    const originalSource = job.input.earlierSignalSources.find(source => source.text === '产出用中文。日期写全。');
+    assert.ok(originalSource);
+    const result = f.complete(job, checkpointResult({ signals: [{ type: 'restatement', sourceId, turnId: turn.id,
+      subject: { kind: 'source', id: originalSource.id, quote } }] }));
+    assert.equal(result.status, 'committed');
+    assert.deepEqual(result.resultRef.rejected ?? [], []);
+    return turn;
+  }
+  const one = await repeat('产出用中文。');
+  await repeat('日期写全。');
+  assert.equal(f.service.enqueue(f.node), null);
+  const two = await repeat('产出用中文。');
+  const reflection = f.service.enqueue(f.node);
+  assert.deepEqual(reflection.input.signals.map(signal => signal.turnId), [one.id, two.id]);
+  assert.ok(reflection.input.signals.every(signal => signal.subject.quote === '产出用中文。'));
 });

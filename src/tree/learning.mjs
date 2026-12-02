@@ -1,3 +1,5 @@
+import { freezeSignalSubject } from './signals.mjs';
+import { MEASUREMENT_SOURCE_RECHECK } from './measurement-signals.mjs';
 import { digest, fail } from './contracts.mjs';
 import { ItemService } from './items.mjs';
 import { resolveSourceIds } from './prompts.mjs';
@@ -12,6 +14,11 @@ export function proposalInput(output, envelope) {
   const refs = ids => resolveSourceIds(ids, envelope);
   const method = proposal => {
     const { sourceIds, origin: _origin, ...value } = proposal;
+    if (envelope.outputProtocol === MEASUREMENT_SOURCE_RECHECK) {
+      const effect = value.expectedEffect;
+      return { ...value, expectedEffect: effect?.subject ? { ...effect, subject: freezeSignalSubject(effect.subject, envelope) } : effect,
+        sourceRefs: refs(sourceIds) };
+    }
     const category = envelope.trigger.directRequirement?.category;
     return { ...value, expectedEffect: value.expectedEffect ?? { category, change: ['approved', 'adopted_proposal', 'confirmed_inference', 'proceeded'].includes(category) ? 'more' : 'less', text: `遵守本轮明确要求（${category}）` }, sourceRefs: refs(sourceIds) };
   };
@@ -47,7 +54,7 @@ export class WriterRouter {
           windowId: requestId, opportunityRefs: [], replacement: { ...version.content, scriptRequests: [scriptRequest] } } });
       } else {
         const proposed = { kind: 'technique', short: null, long: { name: '当前明确请求的脚本', description: '按当前委托制作并提供调用说明', whenToUse: '', steps: input.purpose, pitfalls: '', verify: '' }, hooks: [], scriptRequests: [scriptRequest],
-          expectedEffect: { category: 'omitted', change: 'less', text: '当前明确要求的脚本可供调用' }, sourceRefs };
+          expectedEffect: { category: 'explicit_approval', change: 'more', text: '用户明确认可脚本可供调用' }, sourceRefs };
         const receipt = service.commitLegacyProposal({ requestId: digest([requestId, 'draft']), expected: {}, input: { nodeId, understandings: [], methods: [proposed], supplements: [] } }).result;
         if (receipt.methods.status !== 'applied') fail('SCRIPT_REQUEST_INVALID', receipt.methods.reason); methodId = receipt.methods.itemIds[0];
       }

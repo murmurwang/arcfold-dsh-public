@@ -42,7 +42,7 @@ test('a checkpoint freezes completed turns and applies signals, linked items and
   const f = learningFixture(t), first = await f.settle(), second = await f.settle('第二条合成经历。');
   const job = f.reading.enqueue(f.root, 'node_leave');
   assert.equal(job.input.outputProtocol, CHECKPOINT_LEARNING);
-  assert.equal(job.prompt.version, 'arcfold.tree.learning/7.3.0');
+  assert.equal(job.prompt.version, 'arcfold.tree.learning/7.4.0');
   assert.equal(job.prompt.text.split('\n')[0], job.prompt.version);
   assert.match(job.prompt.text, /先逐点分辨用户定下的要求和这次要推进的动作[^\n]+\n分三类：/);
   assert.deepEqual(job.input.turns.map(turn => turn.turnId), [first.id, second.id]);
@@ -53,7 +53,7 @@ test('a checkpoint freezes completed turns and applies signals, linked items and
   const visible = modelView(job.input);
   assert.doesNotMatch(canonicalJson(visible), /排队以后|sourceRefs|"ref"|"allowedIds"/);
   const user = job.input.turns[0].sources.find(s => s.role === 'user'), sourceIds = [user.id];
-  const output = checkpointResult({ signals: [{ type: 'restate_preference', sourceId: user.id, turnId: first.id }],
+  const output = checkpointResult({ signals: [{ type: 'intent_missed', sourceId: user.id, turnId: first.id, subject: { kind: 'goal', id: f.root } }],
     facts: [{ content: '合成事实', source: 'user_expressed', nodeId: f.root, sourceIds }],
     understandings: [{ content: '合成理解', source: 'user_expressed', nodeId: f.root, sourceIds }],
     methods: [{ serves: 'u0', extra: { kind: 'steps', text: '合成步骤' },
@@ -74,7 +74,7 @@ test('a rejected domain write does not stop signals and rejects a dependent meth
   const f = learningFixture(t), turn = await f.settle(), job = f.reading.enqueue(f.root, 'node_complete');
   const user = job.input.turns[0].sources.find(s => s.role === 'user');
   const sourceIds = [user.id], output = checkpointResult({
-    signals: [{ type: 'restate_preference', sourceId: user.id, turnId: turn.id }],
+    signals: [{ type: 'intent_missed', sourceId: user.id, turnId: turn.id, subject: { kind: 'goal', id: f.root } }],
     facts: [{ content: ' ', source: 'user_expressed', nodeId: f.root, sourceIds }],
     methods: [{ serves: 'f0', extra: { kind: 'steps', text: '合成步骤' },
       short: { situation: '核对时', action: '比较原件', notApplicable: '' }, long: null, nodeId: f.root, sourceIds }],
@@ -97,15 +97,15 @@ test('checkpoint saves valid rows and rejects a bad short method and all signals
   const method = { ...item, serves: 'u0', extra: { kind: 'steps', text: '合成步骤' },
     short: { situation: '核对时', action: '比较原件', notApplicable: '' }, long: null };
   const output = checkpointResult({
-    signals: [...['misread', 'restart', 'clarify_meaning'].map(type => ({ type, sourceId: user, turnId: first.id })),
-      { type: 'approved', sourceId: other, turnId: second.id }],
+    signals: [...['intent_missed', 'should_have_asked', 'unnecessary_question'].map(type => ({ type, sourceId: user, turnId: first.id, subject: { kind: 'goal', id: f.root } })),
+      { type: 'explicit_approval', sourceId: other, turnId: second.id, subject: { kind: 'goal', id: f.root } }],
     understandings: [{ ...item, content: '合成理解。', source: 'user_expressed' }],
     methods: [{ ...method, short: { ...method.short, action: '字'.repeat(201) } }, method],
   });
   assert.equal(f.validated(job, output).status, 'validated');
   const applied = f.apply(job);
   assert.equal(applied.status, 'committed');
-  assert.deepEqual(f.repo.list('tree_signals').map(signal => [signal.turnId, signal.category]), [[second.id, 'approved']]);
+  assert.deepEqual(f.repo.list('tree_signals').map(signal => [signal.turnId, signal.category]), [[second.id, 'explicit_approval']]);
   assert.equal(applied.resultRef.methods.itemIds.length, 1);
   assert.equal(applied.resultRef.understandings.itemIds.length, 1);
   assert.deepEqual(applied.resultRef.rejected.map(row => [row.item, row.code]),
@@ -332,4 +332,47 @@ test('moving an earlier turn to another goal learns its corrected assignment wit
   assert.equal(f.repo.get('tree_jobs', correction).status, 'committed');
   assert.equal(f.repo.get('tree_nodes', another).learnedThroughTurnId, latest.id);
   assert.deepEqual(f.reading.pendingTurns(another), []);
+});
+
+test('the original answer input decides the assessment of a restatement or a pull back', async t => {
+  const f = learningFixture(t), first = await f.settle('原话须留在输入。'), answer = await f.settle('先继续。'), reaction = await f.settle('又忘了原话，回到前面。');
+  const original = f.experience.material(first).sources.find(source => source.role === 'user');
+  const signals = f.reading.signals;
+  const invocationId = 'measurement-test-call', exposureId = 'measurement-test-exposure';
+  const store = (present, targetPresent) => f.repo.transaction(() => {
+    const invocation = f.repo.get('tree_invocations', invocationId);
+    f.repo.save('tree_invocations', { id: invocationId, jobId: 'test-main-job', role: 'main', nativeSessionId: answer.sessionId,
+      nativeTurn: answer.nativeTurn, ordinal: 1, modelConfigHash: 'test', promptHash: 'test', inputHash: 'test',
+      allowedTools: [], state: 'result_received', inputOriginals: {
+        fingerprints: present ? [digest([original.ref.messageId, original.content])] : [],
+        embeddedSourceIds: [], incompleteHistory: false,
+      } }, invocation?.revision);
+    const previous = f.repo.get('tree_exposures', exposureId);
+    f.repo.save('tree_exposures', { id: exposureId, invocationId, role: 'main', nodeIds: targetPresent ? [f.root] : [],
+      backgroundNodeIds: [], itemVersions: [], summaryVersions: [], renderedHash: 'test', treeRevision: 1,
+      modelSessionId: answer.sessionId, boundaryIndex: 0 }, previous?.revision);
+  });
+  const subject = { kind: 'source', ref: original.ref, quote: original.text }, goal = { kind: 'goal', id: f.root };
+  assert.throws(() => signals.assessment('restatement', subject, reaction), { code: 'SIGNAL_EXPOSURE_REQUIRED' });
+  store(true, true);
+  assert.equal(signals.assessment('restatement', subject, reaction), '偏好与指令遵循');
+  assert.equal(signals.assessment('off_topic', goal, reaction), '目标保持');
+  store(false, false);
+  assert.equal(signals.assessment('restatement', subject, reaction), '共同基础');
+  assert.equal(signals.assessment('off_topic', goal, reaction), '共同基础');
+});
+
+test('learning keeps the expected effect tied to the named method subject', async t => {
+  const f = learningFixture(t), turn = await f.settle(), job = f.reading.enqueue(f.root, 'node_complete');
+  const sourceId = job.input.turns[0].sources.find(source => source.role === 'user').id;
+  const location = { nodeId: f.root, sourceIds: [sourceId] };
+  const expectedEffect = { category: 'off_topic', change: 'less', text: '少偏离已经指定的目标', subject: { kind: 'goal', id: f.root } };
+  const output = checkpointResult({
+    understandings: [{ ...location, content: '用户明确指定了合成目标', source: 'user_expressed' }],
+    methods: [{ ...location, serves: 'u0', extra: { kind: 'steps', text: '先核对当前目标' },
+      short: { situation: '切换话题时', action: '核对目标', notApplicable: '' }, long: null, expectedEffect }],
+  });
+  assert.equal(f.validated(job, output).status, 'validated');
+  const done = f.apply(job), [id] = done.resultRef.methods.itemIds;
+  assert.deepEqual(f.repo.get('tree_methods', digest(['method', id, 1])).expectation, expectedEffect);
 });

@@ -250,7 +250,7 @@ export class TreeJobs {
     if (job.status !== 'prepared' || message.role !== 'user' || !message.id || message.source?.kind !== 'arcfold/tree-job' || message.source.jobId !== job.id || message.source.inputHash !== job.inputHash || canonicalJson(message.content) !== canonicalJson([{ type: 'text', text: canonicalJson(modelView(job.input)) }])) fail('MESSAGE_CONFLICT', 'Exact host-created input message required before submission');
     this.#command('bindModelMessage', digest(['native-message', id, job.specificationHash]), { jobId: id, message }, { [recordKey('tree_jobs', id)]: job.revision }, () => { this.#replace(job, { nativeMessage: jsonClone(message) }); return { jobId: id, messageId: message.id }; }); return this.get(id);
   }
-  admitInvocation(id, { turn, step, stepStartSeq, requestHash, allowedTools }) {
+  admitInvocation(id, { turn, step, stepStartSeq, requestHash, allowedTools, inputOriginals }) {
     const job = this.get(id); if (job.status !== 'submitted') fail('JOB_NOT_SUBMITTED', 'Request has no submitted job'); this.assertCurrent(job);
     for (const n of [turn, step, stepStartSeq]) integer(n, 'native position', 0);
     const position = { sessionId: job.nativeSessionId, turn, step, stepStartSeq }, requestId = `dsh-messages-${digest(position)}`, invocationId = digest(['tree_invocation', requestId]);
@@ -261,7 +261,7 @@ export class TreeJobs {
     const tools = [...allowedTools].sort();
     if (!['main', 'script_writer'].includes(job.role) && tools.length || job.role === 'script_writer' && tools.some(t => !WRITER_TOOLS.includes(t))) fail('ROLE_TOOLS', 'Role tools exceed the frozen allowlist');
     this.#command('admitModelInvocation', digest(['admit', invocationId]), { jobId: id, position, requestHash, allowedTools: tools }, { [recordKey('tree_jobs', id)]: job.revision }, () => {
-      this.repo.save('tree_invocations', { id: invocationId, jobId: id, role: job.role, nativeSessionId: job.nativeSessionId, nativeTurn: turn, nativeStep: step, stepStartSeq, ordinal: job.invocationIds.length + 1, modelConfigHash: job.modelConfigHash, promptHash: job.promptHash, inputHash: job.inputHash, requestHash, allowedTools: tools, state: 'admitted', ledgerRequestId: requestId });
+      this.repo.save('tree_invocations', { id: invocationId, jobId: id, role: job.role, nativeSessionId: job.nativeSessionId, nativeTurn: turn, nativeStep: step, stepStartSeq, ordinal: job.invocationIds.length + 1, modelConfigHash: job.modelConfigHash, promptHash: job.promptHash, inputHash: job.inputHash, requestHash, allowedTools: tools, ...(inputOriginals ? { inputOriginals } : {}), state: 'admitted', ledgerRequestId: requestId });
       this.#replace(job, { invocationIds: [...job.invocationIds, invocationId] }); return { invocationId, requestId };
     }); return this.repo.get('tree_invocations', invocationId);
   }

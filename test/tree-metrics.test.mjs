@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { learningFixture, emptyLearning } from './fixtures/tree-learning/helpers.mjs';
-import { MetricsService, METRIC_VERSION } from '../src/tree/metrics.mjs';
+import { checkpointResult, learningFixture, emptyLearning } from './fixtures/tree-learning/helpers.mjs';
+import { assessRepairEffect, MetricsService, METRIC_VERSION } from '../src/tree/metrics.mjs';
 import { SignalService } from '../src/tree/tree.mjs';
 import { digest } from '../src/tree/contracts.mjs';
 import { mkdirSync, writeFileSync } from 'node:fs';
@@ -49,14 +49,14 @@ test('hook recovery is separate from human feedback and an immediate omission co
   });
   assert.equal(m.freeze(a).observations.hookRecovered, 1); assert.equal(m.freeze(a).observations.hookOmissionCandidates, 1); assert.equal(m.freeze(a).observations.rates.negativeFeedback.numerator, 0);
   await f.feedback(a, 'omitted', '你还漏了第二项'); const observations = m.freeze(a).observations;
-  assert.equal(observations.hookRecovered, 1); assert.equal(observations.hookOmissionCandidates, 0); assert.equal(observations.counts.omitted, 1);
+  assert.equal(observations.hookRecovered, 1); assert.equal(observations.hookOmissionCandidates, 0); assert.equal(Object.hasOwn(observations.counts, 'omitted'), false);
 });
 
 test('one human message with several negative categories and two goals counts once globally', async t => {
   const f = learningFixture(t), a = f.create('我讨论甲'), b = f.create('我讨论乙'), turn = await f.turn(a, '你没听懂，也误解了我的意思', 'native-main', [b]);
   for (const node of [a, b]) {
     const job = f.learning.enqueue(turn.id, node), s = job.input.sources.find(s => s.role === 'user');
-    f.complete(job, { understandings: [], methods: [], revisions: [], supplements: [], categories: ['not_understood', 'misread'].map(category => ({ category, note: '合成分类', sourceId: s.id, subjectIds: [] })) });
+    f.complete(job, checkpointResult({ signals: ['intent_missed', 'should_have_asked'].map(type => ({ type, sourceId: s.id, turnId: turn.id, subject: { kind: 'goal', id: node } })) }));
   }
   const global = metric(f).freeze(), local = metric(f).freeze(a);
   assert.equal(global.observations.userMessages, 1); assert.equal(global.observations.rates.understandingProblems.numerator, 1); assert.equal(local.observations.rates.understandingProblems.value, 1);
@@ -66,9 +66,9 @@ test('category correction invalidates a saved window and recomputes historical d
   const f = learningFixture(t), a = f.create('我纠正分类'); await f.feedback(a, 'misread'); const m = metric(f), before = m.saveWindow(a), signal = f.repo.list('tree_signals')[0];
   f.asUser(); const service = new SignalService({ repository: f.repo, resolveSource: f.resolveSource, context: () => f.context });
   const replacement = Object.fromEntries(['eventId','subjectRefs','dimension','subitem','category','polarity','evidenceKind','sourceRefs','nodeIds','confidence'].map(k => [k, signal[k]]));
-  service.correct(f.cmd({ signalId: signal.id, replacement: { ...replacement, category: 'approved', polarity: 'strong' } }, f.expected('tree_signals', signal.id)));
+  service.correct(f.cmd({ signalId: signal.id, replacement: { ...replacement, category: 'explicit_approval', polarity: 'strong' } }, f.expected('tree_signals', signal.id)));
   assert.equal(f.repo.get('tree_metric_windows', before.id).needsRecheck, true);
-  const after = m.freeze(a, { throughOrdinal: before.toOrdinal }); assert.equal(after.observations.counts.misread, 0); assert.equal(after.observations.counts.approved, 1); assert.notEqual(after.id, before.id);
+  const after = m.freeze(a, { throughOrdinal: before.toOrdinal }); assert.equal(after.observations.counts.intent_missed, 0); assert.equal(after.observations.counts.explicit_approval, 1); assert.notEqual(after.id, before.id);
 });
 
 test('unanswered proposals are unknown; only source-bound adopted and rejected decisions enter denominator', async t => {
@@ -94,7 +94,7 @@ test('a fragment needing redo never becomes a first-pass success when the user l
   const f = learningFixture(t), a = f.create('我修改文稿'), m = metric(f), first = await f.turn(a, '请给出第一稿'); f.complete(f.learning.enqueue(first.id, a), emptyLearning());
   const redo = await f.feedback(a, 'redo', '这一段要重做'), proceed = await f.feedback(a, 'proceeded', '改后可以，继续');
   const firstResultRef = f.experience.material(first).sources.find(s => s.role === 'assistant' && s.origin === 'model').ref;
-  assert.equal(m.freeze(a).observations.rates.firstPass.value, null); assert.equal(m.freeze(a).missing.unboundFirstAttemptFeedback, 2);
+  assert.equal(m.freeze(a).observations.rates.firstPass.value, null); assert.equal(m.freeze(a).missing.unboundFirstAttemptFeedback, 0);
   const { fragmentId } = m.fragment({ firstResultRef, nodeIds: [a], fragmentKey: '第一段', requestId: 'fragment' });
   m.fragmentFeedback({ fragmentId, responseRefs: [...redo.turn.userSourceRefs, ...proceed.turn.userSourceRefs], requestId: 'feedback' });
   const rate = m.freeze(a).observations.rates.firstPass; assert.equal(rate.denominator, 1); assert.equal(rate.numerator, 0);
@@ -112,8 +112,14 @@ test('two distinct proposal spans in one answer retain separate outcomes', async
 
 test('only adjacent comparable windows with at least ten settled turns expose a trend', async t => {
   const f = learningFixture(t), a = f.create('我比较合作情况'), m = metric(f);
-  for (let i = 0; i < 10; i++) await f.feedback(a, i < 3 ? 'misread' : 'proceeded', '前窗口' + i);
-  const first = m.saveWindow(a); for (let i = 0; i < 10; i++) await f.feedback(a, i < 1 ? 'misread' : 'proceeded', '后窗口' + i);
+  const observe = async (type, text) => {
+    const turn = await f.turn(a, text), job = f.learning.enqueue(turn.id, a);
+    const sourceId = job.input.turns.at(-1).sources.find(source => source.role === 'user').id;
+    f.complete(job, checkpointResult({ signals: [{ type, sourceId, turnId: turn.id, subject: { kind: 'goal', id: a } }] }));
+  };
+  for (let i = 0; i < 10; i++) await observe(i < 3 ? 'intent_missed' : 'accepted_and_advanced', '前窗口' + i);
+  const first = m.saveWindow(a);
+  for (let i = 0; i < 10; i++) await observe(i < 1 ? 'intent_missed' : 'accepted_and_advanced', '后窗口' + i);
   const second = m.saveWindow(a, { afterOrdinal: first.toOrdinal }), trend = m.compare(first, second);
   assert.equal(trend.comparable, true); assert.ok(trend.trends.understandingProblems.delta < 0);
   assert.equal(m.compare(first, { ...second, algorithmVersion: METRIC_VERSION + '-other' }).comparable, false);
@@ -134,4 +140,14 @@ test('unretracted attribution creation remains explicitly weak after a later rea
   const receipt = f.tree.applyAttribution(f.cmd({ sessionId: 'creation-fixture', nativeTurn: 1, sourceRefs: [f.ref], userSourceRefs: [f.ref], actions: [{ action: 'create', name: '我开始合成新事项' }], statusChanges: [] })); m.observeTree(receipt, before); const node = receipt.result.nodeIds[0];
   assert.equal(m.growth().weakUnretractedCreations, 0); await f.turn(node);
   const growth = m.growth(); assert.equal(growth.weakUnretractedCreations, 1); assert.equal(growth.confirmedUserChanges, 0); assert.equal(growth.valueJudgment, null);
+});
+
+test('a repair that reduces its own signal and increases the paired guard does not improve', () => {
+  const subject = { kind: 'item', id: 'same-information' };
+  const before = [{ turnId: 'before-1', category: 'restatement', subject }, { turnId: 'before-2', category: 'restatement', subject }];
+  const after = [{ turnId: 'after-1', category: 'used_out_of_scope', subject: { kind: 'item', id: 'different-information' } }];
+  const result = assessRepairEffect(before, after, { category: 'restatement', subject });
+  assert.deepEqual(result, { status: 'not_improved', target: { before: 2, after: 0 },
+    guardrail: { category: 'used_out_of_scope', before: 0, after: 1 } });
+  assert.equal(assessRepairEffect(before, [], { category: 'restatement', subject }).status, 'improved');
 });

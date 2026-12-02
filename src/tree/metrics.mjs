@@ -1,13 +1,26 @@
-import { canonicalJson, digest, fail, LEGACY_CATEGORIES as CATEGORIES, integer, text } from './contracts.mjs';
-import { effectiveSignals, signalPolarity } from './signals.mjs';
+import { canonicalJson, digest, fail, integer, text } from './contracts.mjs';
+import { MEASUREMENT_LABELS, MEASUREMENT_LABEL_IDS, MEASUREMENT_SIGNAL_FORMAT, SIGNAL_GUARDS } from './measurement-signals.mjs';
+import { effectiveSignals } from './signals.mjs';
 
-export const METRIC_VERSION = 'arcfold.observed-metrics/1';
+export const METRIC_VERSION = 'arcfold.observed-metrics/2';
 const program = { kind: 'program', id: 'tree-metrics' };
 const unique = values => [...new Map(values.map(v => [canonicalJson(v), v])).values()];
 export function ratio(numerator, denominator) {
   if (!denominator) return { numerator, denominator, value: null, interval: null };
   const p = numerator / denominator, z = 1.95996398454, d = 1 + z * z / denominator, center = (p + z * z / (2 * denominator)) / d, margin = z * Math.sqrt(p * (1 - p) / denominator + z * z / (4 * denominator * denominator)) / d;
   return { numerator, denominator, value: p, interval: [Math.max(0, center - margin), Math.min(1, center + margin)], intervalMethod: 'Wilson95-descriptive-not-causal' };
+}
+
+export function assessRepairEffect(before, after, { category, subject }) {
+  const guard = SIGNAL_GUARDS[category];
+  const guardCategory = guard && !MEASUREMENT_LABELS[guard].behavior ? guard : null;
+  const count = (rows, label, sameSubject) => new Set(rows.filter(row =>
+    label === row.category && (!sameSubject || canonicalJson(row.subject) === canonicalJson(subject)))
+    .map(row => row.turnId)).size;
+  const target = { before: count(before, category, true), after: count(after, category, true) };
+  const guardrail = guardCategory ? { category: guardCategory, before: count(before, guardCategory), after: count(after, guardCategory) } : null;
+  const status = target.after >= target.before || guardrail && guardrail.after > guardrail.before ? 'not_improved' : 'improved';
+  return { status, target, guardrail };
 }
 
 export class MetricsService {
@@ -86,15 +99,66 @@ export class MetricsService {
         ...(outcome === undefined ? {} : { classifiedFeedback: [...(old.classifiedFeedback ?? []), { outcome, responseRefs, ordinal: meta.lastEventOrdinal + 1 }] }) } } }, meta.revision); return { fragmentId };
     }).result;
   }
+  repairEffects(scopeNodeId, throughOrdinal, signals) {
+    const repairs = this.repo.list('tree_repairs', row => row.subject && row.countsAsError === true &&
+      (!scopeNodeId || row.nodeIds.includes(scopeNodeId)));
+    if (!repairs.length) return [];
+    const learned = new Map();
+    for (const job of this.repo.list('tree_jobs', row => row.role === 'learning' && row.status === 'committed' &&
+      !row.invalidated && row.input.signalFormat === MEASUREMENT_SIGNAL_FORMAT)) {
+      if (this.ordinal('tree_jobs', job.id) > throughOrdinal ||
+          (job.resultRef?.rejected ?? []).some(row => row.item?.startsWith('signals'))) continue;
+      const [goal] = job.nodeIds;
+      for (const turn of job.input.turns) learned.set(canonicalJson([goal, turn.turnId]), turn.assignmentRevision);
+    }
+    return repairs.flatMap(repair => {
+      const ordinal = this.ordinal('tree_repairs', repair.id, { first: true });
+      if (!ordinal || ordinal > throughOrdinal) return [];
+      const [goal] = repair.nodeIds;
+      const job = this.repo.get('tree_jobs', repair.reflectionJobId);
+      const paired = job?.input.signals.filter(signal => {
+        const row = this.repo.get('tree_signals', signal.id);
+        return row?.category === repair.category && canonicalJson(row.subject) === canonicalJson(repair.subject);
+      }) ?? [];
+      const turns = this.turns(goal).filter(turn => turn.ordinal <= throughOrdinal &&
+        learned.get(canonicalJson([goal, turn.id])) === turn.assignmentRevision &&
+        turn.userSourceRefs.every(ref => this.resolveSource(ref)));
+      const baselineIds = new Set(paired.map(signal => signal.turnId));
+      const before = turns.filter(turn => baselineIds.has(turn.id)), after = turns.filter(turn => turn.ordinal > ordinal).slice(0, baselineIds.size);
+      if (before.length < 2 || before.length !== baselineIds.size || after.length !== before.length)
+        return [{ repairId: repair.id, status: 'unconfirmed', beforeTurns: before.length, afterTurns: after.length }];
+      const rows = window => {
+        const ids = new Set(window.map(turn => turn.id));
+        return signals.filter(signal => signal.nodeId === goal && ids.has(signal.turnId));
+      };
+      return [{ repairId: repair.id, beforeTurnIds: before.map(turn => turn.id), afterTurnIds: after.map(turn => turn.id),
+        ...assessRepairEffect(rows(before), rows(after), repair) }];
+    });
+  }
   freeze(scopeNodeId = null, { afterOrdinal = 0, throughOrdinal = this.repo.meta().lastEventOrdinal } = {}) {
     integer(afterOrdinal, 'afterOrdinal', 0); integer(throughOrdinal, 'throughOrdinal', afterOrdinal);
     if (scopeNodeId && !this.repo.get('tree_nodes', scopeNodeId)) fail('NODE_NOT_FOUND', 'Metric scope missing');
     let turns = this.turns(scopeNodeId).filter(t => t.ordinal > afterOrdinal && t.ordinal <= throughOrdinal); if (!scopeNodeId && turns.length > 100) { turns = turns.slice(-100); afterOrdinal = Math.max(afterOrdinal, turns[0].ordinal - 1); }
     const turnIds = new Set(turns.map(t => t.id)), refs = unique(turns.flatMap(t => t.userSourceRefs)), validRefs = refs.filter(ref => { const s = this.resolveSource(ref); return s?.role === 'user' && s.origin === 'user'; });
-    const messages = new Set(validRefs.map(digest)), signals = effectiveSignals(this.repo, this.resolveSource).filter(s => s.sourceRefs.some(ref => messages.has(digest(ref))));
+    const messages = new Set(validRefs.map(digest));
+    const historicalSignals = effectiveSignals(this.repo, this.resolveSource);
+    const measurements = this.repo.list('tree_signals', row => row.format === MEASUREMENT_SIGNAL_FORMAT &&
+      row.sourceRefs.every(ref => this.resolveSource(ref)) &&
+      (row.subject.kind !== 'source' || this.resolveSource(row.subject.ref)))
+      .filter(row => this.ordinal('tree_signals', row.id, { first: true }) <= throughOrdinal);
+    const signals = [...measurements, ...historicalSignals.filter(row => Object.hasOwn(MEASUREMENT_LABELS, row.category))]
+      .filter(row => (!scopeNodeId || (row.nodeIds ?? [row.nodeId]).includes(scopeNodeId)) &&
+        row.sourceRefs.some(ref => messages.has(digest(ref))));
     const categoryRefs = names => new Set(signals.filter(s => names.includes(s.category)).flatMap(s => s.sourceRefs.filter(r => messages.has(digest(r))).map(digest)));
-    const counts = Object.fromEntries(CATEGORIES.map(name => [name, categoryRefs([name]).size]));
-    const negative = categoryRefs(CATEGORIES.filter(c => signalPolarity(c) === 'negative'));
+    const counts = Object.fromEntries(MEASUREMENT_LABEL_IDS.map(name => [name, categoryRefs([name]).size]));
+    const assessments = {};
+    for (const label of MEASUREMENT_LABEL_IDS) for (const assessment of MEASUREMENT_LABELS[label].assessments) {
+      const distinct = new Set(signals.filter(row => row.category === label && row.assessment === assessment)
+        .flatMap(row => row.sourceRefs.map(digest)));
+      (assessments[assessment] ??= {})[label] = distinct.size;
+    }
+    const negative = categoryRefs(MEASUREMENT_LABEL_IDS.filter(label => MEASUREMENT_LABELS[label].polarity === 'negative'));
+    const repairEffects = this.repairEffects(scopeNodeId, throughOrdinal, measurements);
     const fragments = Object.values(this.repo.meta().taskFragments ?? {}).filter(f => (!scopeNodeId || f.nodeIds.includes(scopeNodeId)) && this.resolveSource(f.firstResultRef));
     const restores = Object.values(this.repo.meta().restoreIntents ?? {}).filter(r => r.state === 'completed' && r.changes?.length).flatMap(r => {
       const turnId = this.repo.get('tree_snapshots', r.snapshotId)?.logicalTurnId;
@@ -106,11 +170,11 @@ export class MetricsService {
       // A human message can accept result A and reject result B. Source-bound
       // per-fragment classifications take precedence over broad message labels.
       const classified = feedback.map(entry => ({ ...entry, classification: f.classifiedFeedback?.find(c => c.ordinal <= throughOrdinal && c.responseRefs.some(r => digest(r) === digest(entry.ref))) }));
-      const first = classified.find(entry => entry.classification ? entry.classification.outcome !== 'unknown' : effectiveSignals(this.repo, this.resolveSource).some(s => ['proceeded', 'redo'].includes(s.category) && s.sourceRefs.some(r => digest(r) === digest(entry.ref))));
+      const first = classified.find(entry => entry.classification ? entry.classification.outcome !== 'unknown' : [...historicalSignals, ...measurements].some(s => ['accepted_and_advanced', 'proceeded', 'redo'].includes(s.category) && s.sourceRefs.some(r => digest(r) === digest(entry.ref))));
       const restore = restores.filter(r => r.turnId === f.turnId && r.paths.some(path => f.outputPaths?.includes(path))).sort((a, b) => a.ordinal - b.ordinal)[0];
       if (restore && (!first || restore.ordinal < first.ordinal)) return restore.ordinal > afterOrdinal && restore.ordinal <= throughOrdinal ? [{ id: f.id, outcome: 'redo', restoreId: restore.id }] : [];
       if (!first || !messages.has(digest(first.ref))) return [];
-      const categories = signals.filter(s => s.sourceRefs.some(r => digest(r) === digest(first.ref))).map(s => s.category);
+      const categories = historicalSignals.filter(s => s.sourceRefs.some(r => digest(r) === digest(first.ref))).map(s => s.category);
       return [{ id: f.id, outcome: first.classification?.outcome ?? (categories.includes('redo') ? 'redo' : 'proceeded'), ref: first.ref }];
     });
     const boundFeedback = new Set(fragments.flatMap(f => f.feedbackRefs).map(digest));
@@ -133,22 +197,35 @@ export class MetricsService {
     }
     const methodEvaluated = [...methods.values()].filter(e => e.opportunityCount > 0 && e.result !== 'unclear');
     const hooks = this.signals.hookCandidates().filter(h => turnIds.has(h.logicalTurnId));
-    const unrecovered = hooks.filter(h => !h.recovered && !signals.some(s => s.category === 'omitted' && this.repo.list('tree_turns', t => t.sessionId === this.repo.get('tree_turns', h.logicalTurnId)?.sessionId && t.nativeTurn > this.repo.get('tree_turns', h.logicalTurnId)?.nativeTurn).sort((a, b) => a.nativeTurn - b.nativeTurn)[0]?.userSourceRefs.some(ref => s.sourceRefs.some(r => digest(r) === digest(ref)))));
-    const recurrentRefs = new Set(this.repo.list('tree_clusters', c => c.recurrence && !c.needsRecheck).flatMap(c => c.evidenceRefs ?? []).map(digest).filter(ref => negative.has(ref)));
+    const unrecovered = hooks.filter(h => !h.recovered && !historicalSignals.some(s => s.category === 'omitted' && this.repo.list('tree_turns', t => t.sessionId === this.repo.get('tree_turns', h.logicalTurnId)?.sessionId && t.nativeTurn > this.repo.get('tree_turns', h.logicalTurnId)?.nativeTurn).sort((a, b) => a.nativeTurn - b.nativeTurn)[0]?.userSourceRefs.some(ref => s.sourceRefs.some(r => digest(r) === digest(ref)))));
+    const recurrentRefs = new Set(), firstTurnBySubject = new Map();
+    const turnOrder = new Map(this.turns(scopeNodeId).map((turn, index) => [turn.id, index]));
+    const orderedSignals = measurements.filter(signal => turnOrder.has(signal.turnId) && signal.polarity === 'negative')
+      .sort((a, b) => turnOrder.get(a.turnId) - turnOrder.get(b.turnId));
+    for (const signal of orderedSignals) {
+      const key = canonicalJson([signal.nodeId, signal.category, signal.subject]);
+      const first = firstTurnBySubject.get(key);
+      if (!first) firstTurnBySubject.set(key, signal.turnId);
+      else if (first !== signal.turnId) for (const ref of signal.sourceRefs) {
+        const identity = digest(ref);
+        if (negative.has(identity)) recurrentRefs.add(identity);
+      }
+    }
     const learned = this.repo.list('tree_items', i => ['understanding', 'method'].includes(i.kind) && (!scopeNodeId || i.nodeId === scopeNodeId) && this.ordinal('tree_items', i.id, { first: true }) <= throughOrdinal);
     // Lifecycle rows are mutable; do not invent historical state when asked to
     // reconstruct an older watermark. Saved live windows retain their snapshot.
     const currentLifecycle = throughOrdinal === this.repo.meta().lastEventOrdinal;
     const learningInventory = { learned: learned.length, methodsCreated: learned.filter(i => i.kind === 'method' && this.ordinal('tree_items', i.id, { first: true }) > afterOrdinal).length, invalidOrWithdrawn: currentLifecycle ? learned.filter(i => ['invalid', 'withdrawn'].includes(i.lifecycle) || i.validation === 'contradicted').length : null, historicalStateMissing: !currentLifecycle };
-    const rates = { understandingProblems: ratio(categoryRefs(['not_understood', 'misread', 'restart']).size, messages.size), negativeFeedback: ratio(negative.size, messages.size),
+    const rates = { understandingProblems: ratio(categoryRefs(['intent_missed']).size, messages.size), negativeFeedback: ratio(negative.size, messages.size),
       confirmedInferences: ratio([...inferred.values()].filter(v => v === 'met').length, inferred.size), adoption: ratio(decidedProposals.filter(p => p.state === 'adopted').length, decidedProposals.length),
       firstPass: ratio(assessedFragments.filter(f => f.outcome === 'proceeded').length, assessedFragments.length), methodExpectations: ratio(methodEvaluated.filter(e => e.result === 'met').length, methodEvaluated.length), recurrence: ratio(recurrentRefs.size, negative.size) };
-    const scope = scopeNodeId ?? 'global', identity = [scope, afterOrdinal, throughOrdinal, turns.map(t => [t.id, t.assignmentRevision]), signals.map(s => s.id), [...inferred], [...methods], proposals, assessedFragments];
-    return { id: digest(['metric-window', identity]), scope, fromOrdinal: afterOrdinal, toOrdinal: throughOrdinal, observations: { logicalTurns: turns.length, userMessages: messages.size, turnIds: [...turnIds], counts,
-      strong: categoryRefs(['approved', 'adopted_proposal', 'confirmed_inference']).size, weakProgress: counts.proceeded, unresolvedProposals: proposals.filter(p => p.state === 'unknown').length, hookRecovered: hooks.filter(h => h.recovered).length, hookOmissionCandidates: unrecovered.length,
+    const scope = scopeNodeId ?? 'global', identity = [scope, afterOrdinal, throughOrdinal, turns.map(t => [t.id, t.assignmentRevision]), signals.map(s => s.id), [...inferred], [...methods], proposals, assessedFragments, repairEffects];
+    return { id: digest(['metric-window', identity]), scope, fromOrdinal: afterOrdinal, toOrdinal: throughOrdinal, observations: { logicalTurns: turns.length, userMessages: messages.size, turnIds: [...turnIds], counts, assessments, repairEffects,
+      redoCount: assessedFragments.filter(fragment => fragment.outcome === 'redo').length,
+      strong: categoryRefs(['explicit_approval', 'suggestion_adopted', 'inference_accepted', 'answered_and_advanced', 'delegated_as_unit']).size, weakProgress: counts.accepted_and_advanced, unresolvedProposals: proposals.filter(p => p.state === 'unknown').length, hookRecovered: hooks.filter(h => h.recovered).length, hookOmissionCandidates: unrecovered.length,
       methodUnclear: [...methods.values()].filter(e => e.result === 'unclear').length, learningInventory, restores: restores.filter(r => r.ordinal > afterOrdinal && r.ordinal <= throughOrdinal && turnIds.has(r.turnId)).length, unboundRestores: restores.filter(r => r.ordinal > afterOrdinal && r.ordinal <= throughOrdinal && turnIds.has(r.turnId) && !fragments.some(f => f.turnId === r.turnId && r.paths.some(path => f.outputPaths?.includes(path)))).length, rates, growth: this.growth({ afterOrdinal, throughOrdinal, scopeNodeId }) },
       numerators: Object.fromEntries(Object.entries(rates).map(([k, v]) => [k, v.numerator])), denominators: Object.fromEntries(Object.entries(rates).map(([k, v]) => [k, v.denominator])),
-      missing: { revokedUserSources: refs.length - validRefs.length, unboundFirstAttemptFeedback: [...categoryRefs(['proceeded', 'redo'])].filter(ref => !boundFeedback.has(ref)).length, unassessedInferences: this.repo.list('tree_items', i => i.kind === 'understanding' && i.validation === 'unverified' && (!scopeNodeId || i.nodeId === scopeNodeId)).length, unboundAdoptionSignals: signals.filter(s => s.category === 'adopted_proposal' && !s.subjectRefs.some(id => proposals.some(p => p.id === id))).length },
+      missing: { revokedUserSources: refs.length - validRefs.length, unboundFirstAttemptFeedback: [...categoryRefs(['accepted_and_advanced'])].filter(ref => !boundFeedback.has(ref)).length, unassessedInferences: this.repo.list('tree_items', i => i.kind === 'understanding' && i.validation === 'unverified' && (!scopeNodeId || i.nodeId === scopeNodeId)).length, unboundAdoptionSignals: signals.filter(s => s.category === 'suggestion_adopted' && !(s.subjectRefs ?? []).some(id => proposals.some(p => p.id === id))).length },
       algorithmVersion: METRIC_VERSION, needsRecheck: false, caveat: '观察统计；沉默不等于认可，样本间未保证独立，不构成因果收益证明。' };
   }
   saveWindow(scopeNodeId, options) {

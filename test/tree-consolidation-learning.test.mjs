@@ -304,7 +304,7 @@ test('native departure runs checkpoint learning, its signal reflection, then ind
       return { actions: [node ? { action: 'switch', nodeId: node.id } : { action: 'create', name }], statusChanges: [] };
     }
     if (role === 'learning') return checkpointResult({ signals: input.turns.map(turn =>
-      ({ type: 'misread', turnId: turn.turnId, sourceId: turn.sources.find(source => source.role === 'user').id })) });
+      ({ type: 'intent_missed', turnId: turn.turnId, sourceId: turn.sources.find(source => source.role === 'user').id, subject: { kind: 'goal', id: input.scope.nodeId } })) });
     if (input?.outputProtocol === REFLECTION_PROTOCOL) return {
       attributions: input.signals.map(signal => ({ signalId: signal.id, itemId: null, followed: null, reason: '合成场景中没有对应条目' })), fixes: [], notes: [],
     };

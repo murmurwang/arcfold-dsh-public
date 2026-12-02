@@ -1,19 +1,20 @@
+import { MEASUREMENT_LABEL_IDS } from './measurement-signals.mjs';
 import { randomUUID } from 'node:crypto';
 import { REFLECTION_PROTOCOL } from './reflection-prompt.mjs';
-import { array, canonicalJson, digest, fail, integer, oneOf, shape, text, validateLong, validateMethodLink, validateShort, CATEGORIES, LEGACY_CATEGORIES } from './contracts.mjs';
+import { array, canonicalJson, digest, fail, integer, oneOf, shape, text, validateLong, validateMethodLink, validateShort, validateSignalSubject, LEGACY_CATEGORIES } from './contracts.mjs';
 import { DomainService } from './tree.mjs';
 
 const versionId = (id, version) => digest(['item_version', id, version]);
 const methodId = (id, version) => digest(['method', id, version]);
 const linkedFields = ({ servesItemId, extra }) => servesItemId ? { servesItemId, extra } : {};
 const METHOD_FIELDS = ['kind', 'short', 'long', 'hooks', 'scriptRequests', 'sourceRefs'];
-const EXPECTATION_CATEGORIES = [...new Set([...LEGACY_CATEGORIES, ...Object.keys(CATEGORIES)])];
 
 function validateExpectation(effect, legacy) {
   if (effect == null && !legacy) return;
   if (!effect) fail('EXPECTATION_REQUIRED', 'An explicit expected effect is required');
-  shape(effect, ['category', 'change', 'text']);
-  oneOf(effect.category, legacy ? LEGACY_CATEGORIES : EXPECTATION_CATEGORIES, 'category');
+  shape(effect, ['category', 'change', 'text'], ['subject']);
+  oneOf(effect.category, legacy ? [...MEASUREMENT_LABEL_IDS, ...LEGACY_CATEGORIES] : MEASUREMENT_LABEL_IDS, 'category');
+  if (effect.subject) validateSignalSubject(effect.subject);
   oneOf(effect.change, ['gone', 'less', 'more'], 'expected change');
   text(effect.text, 'expectation', 40);
 }

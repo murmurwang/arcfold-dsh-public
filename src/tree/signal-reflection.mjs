@@ -1,14 +1,16 @@
-import { ASSESSMENT_SIGNAL_FORMAT, array, canonicalJson, CATEGORIES, digest, fail, oneOf, recordedItemReads, shape, text } from './contracts.mjs';
+import { MEASUREMENT_LABELS, MEASUREMENT_SIGNAL_FORMAT } from './measurement-signals.mjs';
+import { array, canonicalJson, digest, fail, oneOf, recordedItemReads, shape, text } from './contracts.mjs';
 import { ItemService } from './items.mjs';
 import { compactLearningSource } from './experience.mjs';
 import { linkedMethodInput } from './checkpoint-learning.mjs';
-import { mainExposureInvocation } from './signals.mjs';
+import { freezeSignalSubject, mainTurnExposures } from './signals.mjs';
 import { REFLECTION_PROTOCOL } from './reflection-prompt.mjs';
 
 const finished = new Set(['committed', 'failed', 'invalid_output', 'stale', 'cancelled']);
 const unique = values => [...new Map(values.map(value => [canonicalJson(value), value])).values()];
 const itemVersionKey = (id, version) => digest(['item_version', id, version]);
 const order = (a, b) => a.ordinal - b.ordinal || a.id.localeCompare(b.id);
+const groupId = signal => digest([signal.category, signal.subject]);
 const learnedLater = '事后已学';
 const permissions = {
   write: ['学到'], rewrite: ['学到', '挂对'], move: ['挂对'], harden: ['用上'],
@@ -18,7 +20,7 @@ const permissions = {
 export function reflectionStage({ signal, item, turn, followed }) {
   if (!item) return '学到';
   const visible = turn.visibleItemIds.includes(item.id), read = turn.readItemIds.includes(item.id);
-  if (signal.category === 'misapplied' && (visible || read)) return '挂对';
+  if (['used_out_of_scope', 'misapplied'].includes(signal.category) && (visible || read)) return '挂对';
   const full = read || turn.fullItemIds.includes(item.id);
   if (full) return followed === true ? '学到' : followed === false ? '用上' : null;
   if (item.subsumed) return '带上';
@@ -52,7 +54,7 @@ export class SignalReflectionService {
   }
 
   pending(node) {
-    const signals = this.repo.list('tree_signals', row => row.format === ASSESSMENT_SIGNAL_FORMAT &&
+    const signals = this.repo.list('tree_signals', row => row.format === MEASUREMENT_SIGNAL_FORMAT &&
       row.nodeId === node.id && row.polarity === 'negative');
     if (signals.length < 2) return [];
     const ordinals = new Map();
@@ -60,19 +62,18 @@ export class SignalReflectionService {
       for (const [index, entity] of event.entityIds.entries())
         if (entity.startsWith('tree_signals:') && event.beforeVersions[index] === 0) ordinals.set(entity.slice('tree_signals:'.length), event.ordinal);
     }
-    const after = node.reflectedThroughSignal ?? { ordinal: 0, id: '' };
     return signals.flatMap(row => {
+      const after = node.reflectedSignalGroups?.[groupId(row)] ?? { ordinal: 0, id: '' };
       const ordinal = ordinals.get(row.id), turn = this.repo.get('tree_turns', row.turnId);
       if (!ordinal || order({ id: row.id, ordinal }, after) <= 0 || turn?.status !== 'settled' ||
-          !turn.nodeIds.includes(node.id) || row.sourceRefs.some(ref => !this.resolveSource(ref))) return [];
+          !turn.nodeIds.includes(node.id) || row.sourceRefs.some(ref => !this.resolveSource(ref)) ||
+          row.subject.kind === 'source' && !this.resolveSource(row.subject.ref)) return [];
       return [{ ...row, ordinal, turn }];
     }).sort(order);
   }
 
   appearances(turn) {
-    const exposures = this.repo.list('tree_exposures', row => row.role === 'main' && row.modelSessionId === turn.sessionId)
-      .map(exposure => ({ exposure, invocation: mainExposureInvocation(this.repo, exposure) }))
-      .filter(({ invocation }) => invocation?.nativeTurn === turn.nativeTurn && invocation.state === 'result_received');
+    const exposures = mainTurnExposures(this.repo, turn);
     const visible = [], full = [], truncated = [], read = [], paths = new Set();
     for (const { exposure, invocation } of exposures) {
       const main = this.repo.get('tree_jobs', invocation.jobId);
@@ -93,11 +94,21 @@ export class SignalReflectionService {
 
   enqueue(nodeId) {
     if (this.active(nodeId)) return null;
-    const node = this.builder.node(nodeId), pending = this.pending(node), counts = new Map();
-    for (const row of pending) counts.set(row.category, (counts.get(row.category) ?? 0) + 1);
-    if (![...counts.values()].some(count => count >= 2)) return null;
+    const node = this.builder.node(nodeId), groups = new Map();
+    for (const signal of this.pending(node)) {
+      const id = groupId(signal), rows = groups.get(id) ?? [];
+      if (!rows.some(row => row.turnId === signal.turnId)) rows.push(signal);
+      groups.set(id, rows);
+    }
+    const eligible = [...groups].filter(([, rows]) => rows.length >= 2);
+    if (!eligible.length) return null;
+    const pending = eligible.flatMap(([, rows]) => rows).sort(order);
+    const cursors = Object.fromEntries(eligible.map(([id, rows]) => {
+      const { id: signalId, ordinal } = rows.at(-1);
+      return [id, { id: signalId, ordinal }];
+    }));
     const final = pending.at(-1), through = { id: final.id, ordinal: final.ordinal };
-    const key = digest(['signal-reflection', nodeId, through]), old = this.repo.get('tree_jobs', digest(['model_job', 'verification', key]));
+    const key = digest(['signal-reflection', nodeId, cursors]), old = this.repo.get('tree_jobs', digest(['model_job', 'verification', key]));
     if (old && (old.status !== 'stale' || old.submittedAt || old.invocationIds.length)) return old;
     const path = this.repo.ancestors(nodeId), nodes = relatedGoals(this.repo, path), nodeIds = nodes.map(node => node.id);
     const catalog = this.learning.catalog(nodeIds), candidateIds = new Set(catalog.map(row => row.id));
@@ -112,7 +123,9 @@ export class SignalReflectionService {
     const signals = pending.map(row => {
       const source = sources.find(source => canonicalJson(source.ref) === canonicalJson(row.sourceRefs[0]));
       if (source?.role !== 'user' || source.origin !== 'user') fail('REFLECTION_SOURCE', 'The original signal user source is missing');
-      return { id: row.id, category: row.category, label: CATEGORIES[row.category].label, assessment: row.assessment, turnId: row.turnId, sourceId: source.id };
+      const subject = row.subject.kind === 'source' ? { kind: 'source', quote: row.subject.quote } : row.subject;
+      return { id: row.id, category: row.category, label: MEASUREMENT_LABELS[row.category].label,
+        assessment: row.assessment, turnId: row.turnId, sourceId: source.id, subject };
     });
     const knownItems = catalog.map(({ id, kind, nodeId, version }) => ({ id, kind, nodeId, version }));
     const existing = this.repo.list('tree_jobs', job => job.role === 'learning' && job.status === 'committed' && job.nodeIds[0] === nodeId &&
@@ -121,7 +134,7 @@ export class SignalReflectionService {
     const scope = { nodeIds: [nodeId], ancestorPaths: [path.map(row => row.id)], treeRevision: this.repo.meta().treeRevision };
     const input = { role: 'verification', outputProtocol: REFLECTION_PROTOCOL, scope, sources, turns, signals, nodes, catalog, existing: unique(existing),
       knownItems, allowedIds: { nodeIds, subjectIds: [...candidateIds], fileIds: [] }, changeReceipts: [],
-      reflection: { base: node.reflectedThroughSignal ?? null, through } };
+      reflection: { base: node.reflectedThroughSignal ?? null, through, cursors } };
     const revisionSet = Object.fromEntries([
       ...pending.map(signal => ['tree_signals:' + signal.id, signal.revision]),
       ...[...turnsById.values()].map(turn => ['tree_turns:' + turn.id, turn.revision]),
@@ -171,7 +184,15 @@ export class SignalReflectionService {
     if (!target || !['fact', 'understanding'].includes(target.kind) || target.lifecycle !== 'active' || target.stale ||
         !job.input.allowedIds.nodeIds.includes(target.nodeId)) fail('METHOD_TARGET_INVALID', 'A method must serve an active claim in scope');
     shape(detail.extra, ['kind', 'text']);
-    return linkedMethodInput({ ...detail, short: detail.short ?? null, long: detail.long ?? null }, target.id, refs);
+    let expectedEffect = detail.expectedEffect;
+    const subject = expectedEffect?.subject;
+    if (subject) {
+      const allowed = subject.kind === 'item' ? job.input.knownItems.some(item => item.id === subject.id)
+        : subject.kind === 'goal' ? job.input.allowedIds.nodeIds.includes(subject.id) : subject.kind === 'source';
+      if (!allowed) fail('REFLECTION_TARGET', 'The expected effect must name an available subject');
+      expectedEffect = { ...expectedEffect, subject: freezeSignalSubject(subject, job.input) };
+    }
+    return linkedMethodInput({ ...detail, short: detail.short ?? null, long: detail.long ?? null, expectedEffect }, target.id, refs);
   }
 
   fix(row, { job, requestId, attributions, catalog, service }) {
@@ -196,7 +217,7 @@ export class SignalReflectionService {
       if (row.itemId !== null) fail('REFLECTION_TARGET', 'Write requires evidence of a missing item');
       const detail = row.detail, kind = oneOf(detail.kind, ['fact', 'understanding', 'method'], 'kind');
       if (!job.input.allowedIds.nodeIds.includes(detail.nodeId)) fail('OUT_OF_SCOPE', 'New item is outside the candidate goals');
-      if (kind === 'method') shape(detail, ['kind', 'nodeId', 'serves', 'extra'], ['short', 'long', 'sourceIds']);
+      if (kind === 'method') shape(detail, ['kind', 'nodeId', 'serves', 'extra'], ['short', 'long', 'sourceIds', 'expectedEffect']);
       else shape(detail, ['kind', 'nodeId', 'content', 'source'], ['sourceIds']);
       const partition = { fact: 'facts', understanding: 'understandings', method: 'methods' }[kind];
       const proposal = kind === 'method' ? this.method(detail, job, refs) : { content: detail.content, source: detail.source, sourceRefs: refs };
@@ -234,11 +255,12 @@ export class SignalReflectionService {
       change.replacement = { ...old.content, hooks: unique([...old.content.hooks, ...hooks]), scriptRequests: [] };
     } else if (row.op === 'rewrite') {
       if (item.kind === 'method') {
-        shape(row.detail, ['serves', 'extra'], ['short', 'long', 'nodeId', 'sourceIds']);
+        shape(row.detail, ['serves', 'extra'], ['short', 'long', 'nodeId', 'sourceIds', 'expectedEffect']);
         const old = this.repo.get('tree_item_versions', itemVersionKey(item.id, item.activeVersion));
         if (row.detail.nodeId && row.detail.nodeId !== item.nodeId) fail('OUT_OF_SCOPE', 'Rewrite cannot move the item');
         change.replacement = { ...this.method(row.detail, job, refs), kind: old.content.kind, hooks: old.content.hooks };
-        if (old.content.expectedEffect) change.replacement.expectedEffect = old.content.expectedEffect;
+        if (!change.replacement.expectedEffect && Object.hasOwn(MEASUREMENT_LABELS, old.content.expectedEffect?.category))
+          change.replacement.expectedEffect = old.content.expectedEffect;
       } else {
         shape(row.detail, ['content']);
         change.replacement = row.detail.content;
@@ -296,7 +318,8 @@ export class SignalReflectionService {
             const result = this.fix(row, { job, requestId: digest([requestId, 'fix', index]), attributions, catalog, service });
             const groups = new Map();
             for (const binding of result.bindings) {
-              const key = canonicalJson([binding.stage, binding.category]);
+              const original = this.repo.get('tree_signals', binding.signalId);
+              const key = canonicalJson([binding.stage, binding.category, original?.subject ?? null]);
               const group = groups.get(key) ?? [];
               group.push(binding); groups.set(key, group);
             }
@@ -304,6 +327,7 @@ export class SignalReflectionService {
               id: digest([requestId, 'reflection-repair', index, key]), itemId: result.item.id, itemVersion: result.previous?.activeVersion ?? 1,
               producerRole: result.previous?.producerRole ?? 'learning', producerJobId: result.previous?.producerJobId ?? null,
               stage: group[0].stage, category: group[0].category, type: row.op, sourceSignalIds: [...new Set(group.map(x => x.signalId))],
+              ...(job.input.reflection.cursors ? { subject: this.repo.get('tree_signals', group[0].signalId).subject } : {}),
               exposureIds: [...new Set(group.flatMap(x => x.exposureIds))], nodeIds: [nodeId], reason: row.reason, requestId,
               evidenceRefs: result.refs, reflectionJobId: job.id, countsAsError: row.op === 'mark_changed' ? null : true,
             });
@@ -321,7 +345,9 @@ export class SignalReflectionService {
         } catch (error) { reject('notes', index, error); }
       }
       const current = this.builder.node(nodeId);
-      this.repo.save('tree_nodes', { ...current, reflectedThroughSignal: job.input.reflection.through }, current.revision);
+      const { through, cursors } = job.input.reflection;
+      this.repo.save('tree_nodes', { ...current, reflectedThroughSignal: through,
+        ...(cursors ? { reflectedSignalGroups: { ...current.reflectedSignalGroups, ...cursors } } : {}) }, current.revision);
       return { attributions: [...attributions.values()], repaired, notes, rejected, through: job.input.reflection.through };
     }).result;
   }
