@@ -45,6 +45,35 @@ export function nativePosition(session, allowRetry = false) {
   return { turn: start.data.turn, step: start.data.step, stepStartSeq: start.seq, retryCount: attempts.length, events };
 }
 
+function originalMessagesInRequest(messages) {
+  const fingerprints = [], embeddedSourceIds = [], historyCalls = new Set();
+  let incompleteHistory = false;
+  for (const message of messages) {
+    if (message.source?.kind === 'user' && message.id)
+      fingerprints.push(digest([message.id, message.content.filter(block => block.type !== 'reasoning')]));
+    for (const block of message.content)
+      if (message.role === 'assistant' && block.type === 'tool-call' && block.name === 'arcfold_read_history') historyCalls.add(block.id);
+    if (message.source?.kind === 'arcfold/tree-context' && message.source.componentKey?.startsWith('cross-session:')) {
+      const original = JSON.parse(message.content[0].text);
+      for (const turn of original.recentOtherSessions ?? [])
+        for (const source of turn.messages) if (source.role === 'user') embeddedSourceIds.push(source.sourceId);
+    }
+    if (message.role !== 'tool' || message.isError || !historyCalls.has(message.toolCallId)) continue;
+    for (const block of message.content.filter(block => block.type === 'text')) {
+      try {
+        const result = JSON.parse(block.text);
+        for (const item of (result.value ?? result).items ?? []) {
+          if (!Object.hasOwn(item, 'complete')) continue; // A summary is not an original.
+          if (!item.complete) { incompleteHistory = true; continue; }
+          for (const source of JSON.parse(item.text).sources)
+            if (source.role === 'user' && source.origin === 'user') embeddedSourceIds.push(source.id);
+        }
+      } catch { incompleteHistory = true; }
+    }
+  }
+  return { fingerprints: [...new Set(fingerprints)], embeddedSourceIds: [...new Set(embeddedSourceIds)], incompleteHistory };
+}
+
 /** Uses DSH create/resume/followup/whenIdle. There is no second agent/tool loop. */
 export class TreeModelOwner {
   constructor({ jobs, host, createUserMessage, ledgerLookup = () => null, applyResult = () => ({}), mountWriterTools, verifyMainInput, inputTokenCount, timers = { setTimeout, clearTimeout } }) {
@@ -109,7 +138,8 @@ export class TreeModelOwner {
       if (owner.closed) fail('OWNER_CLOSED', 'Tree model owner is closed'); options.signal?.throwIfAborted();
       await owner.prepareInput?.(options); options.signal?.throwIfAborted();
       const job = owner.jobFor(options.sessionId), tools = owner.assertProjection(job, options), position = nativePosition(owner.host.sessions.get(options.sessionId), nativeModel(job.modelConfig));
-      owner.jobs.admitInvocation(job.id, { ...position, requestHash: requestHash(options), allowedTools: tools });
+      const inputOriginals = job.role === 'main' ? originalMessagesInRequest(options.messages) : undefined;
+      owner.jobs.admitInvocation(job.id, { ...position, requestHash: requestHash(options), allowedTools: tools, inputOriginals });
       yield* next();
     })();
   }

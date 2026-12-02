@@ -1,5 +1,6 @@
+import { LANGUAGE_LABEL_IDS } from './measurement-signals.mjs';
 import { randomUUID } from 'node:crypto';
-import { canonicalJson, digest, fail, shape, text, integer, array, oneOf, validateShort, validateLong, STATUSES, LEGACY_CATEGORIES as CATEGORIES } from './contracts.mjs';
+import { canonicalJson, digest, fail, shape, text, integer, array, oneOf, validateShort, validateLong, STATUSES } from './contracts.mjs';
 import { TreeService, SignalService } from './tree.mjs';
 import { ItemService } from './items.mjs';
 import { evidenceResolver, effectiveSignals, signalPolarity, EpisodeSignals } from './signals.mjs';
@@ -84,7 +85,11 @@ export class TreeUIService {
     }
     if (endpoint === 'metrics.read') { shape(payload, [], ['scopeNodeId', 'range']); if (payload.scopeNodeId) this.scoped(payload.scopeNodeId, scope); else if (!scope.nodeIds.includes(this.repo.rootId()) || scope.nodeIds.length !== this.repo.list('tree_nodes', n => !n.deleted).length) fail('BROWSE_SCOPE', 'Global metrics require the whole tree scope', 403); shape(payload.range ?? {}, [], ['afterOrdinal', 'throughOrdinal']);
       const current = this.metrics.freeze(payload.scopeNodeId ?? null, payload.range), windows = this.repo.list('tree_metric_windows', w => !w.needsRecheck && w.scope === current.scope && w.toOrdinal <= current.toOrdinal).sort((a, b) => a.toOrdinal - b.toOrdinal).slice(-2);
-      return { ...current, windows, comparison: this.metrics.compare(windows[0], windows[1]) }; }
+      // The installed interface reads this existing card field. New measurement
+      // windows count actual redo outcomes separately from their label totals.
+      const cardFields = window => window.observations.redoCount === undefined ? window : { ...window,
+        observations: { ...window.observations, counts: { ...window.observations.counts, redo: window.observations.redoCount } } };
+      return { ...cardFields(current), windows: windows.map(cardFields), comparison: this.metrics.compare(windows[0], windows[1]) }; }
     if (endpoint === 'reports.list') {
       shape(payload, [], ['cursor', 'limit']); this.requireReports(scope); const page = this.page(this.repo.list('tree_reports'), payload, 'reports'); return { reports: page.rows.map(r => this.reports.preview(r.id, { actor: context.actor })), nextCursor: page.nextCursor };
     }
@@ -236,7 +241,7 @@ export class TreeUIService {
       const hook = this.repo.get('tree_hooks', digest(['hook_version', p.hookId, p.expectedVersion])); if (!hook || hook.methodId !== item.id) fail('HOOK_NOT_FOUND', 'Hook is not part of the current method');
       const receipt = this.repo.command('disableTreeHook', command({ methodId: item.id, hookId: p.hookId, version: p.expectedVersion }, expected('tree_hooks', hook.id, hook.revision)), context.actor, () => { this.repo.save('tree_hooks', { ...hook, enabled: false, manuallyDisabled: true }, hook.revision); return { methodId: item.id, hookId: hook.hookId, enabled: false }; });
       return { receipt, repair: { producerRole: item.producerRole ?? 'learning', producerJobId: item.producerJobId ?? null, nodeIds: [item.nodeId], itemId: item.id, itemVersion: item.activeVersion, type: 'user_disable_hook', reason: '用户停用方法提醒；尚未诊断原因', eligible: hook.enabled && !item.userProtected } }; }
-    if (endpoint === 'signal.correct') { shape(p, ['requestId','signalId','category','expectedRevision']); oneOf(p.category, CATEGORIES, 'category'); const old = this.repo.get('tree_signals', p.signalId); if (!old || !effectiveSignals(this.repo, this.resolveSource).some(s => s.id === old.id)) fail('REVISION_CONFLICT', 'Signal has already been corrected'); old.nodeIds.forEach(node);
+    if (endpoint === 'signal.correct') { shape(p, ['requestId','signalId','category','expectedRevision']); oneOf(p.category, LANGUAGE_LABEL_IDS, 'category'); const old = this.repo.get('tree_signals', p.signalId); if (!old || !effectiveSignals(this.repo, this.resolveSource).some(s => s.id === old.id)) fail('REVISION_CONFLICT', 'Signal has already been corrected'); old.nodeIds.forEach(node);
       const replacement = Object.fromEntries(['eventId','subjectRefs','dimension','subitem','category','polarity','evidenceKind','sourceRefs','nodeIds','confidence'].map(k => [k, old[k]]));
       const receipt = new SignalService(opts).correct(command({ signalId: old.id, replacement: { ...replacement, category: p.category, subitem: p.category, polarity: signalPolarity(p.category) } }, expected('tree_signals', old.id, p.expectedRevision)));
       return { receipt, repair: { producerRole: 'learning', producerJobId: null, nodeIds: old.nodeIds, type: 'user_category_correction', reason: '用户纠正反馈类别', eligible: !old.correctionOf && old.category !== p.category } }; }

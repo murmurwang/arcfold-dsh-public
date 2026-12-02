@@ -1,3 +1,4 @@
+import { LANGUAGE_LABEL_IDS } from './measurement-signals.mjs';
 import { randomUUID } from 'node:crypto';
 import { array, canonicalJson, digest, fail, integer, oneOf, shape, sourceRefs, text, LEGACY_CATEGORIES, STATUSES } from './contracts.mjs';
 import { recordKey } from './repository.mjs';
@@ -318,7 +319,7 @@ export class SignalService extends DomainService {
   #write(input, correctionOf = null) {
     shape(input, ['eventId', 'subjectRefs', 'dimension', 'subitem', 'category', 'polarity', 'evidenceKind', 'sourceRefs', 'nodeIds', 'confidence']);
     text(input.eventId, 'eventId', 512); array(input.subjectRefs, 'subjects', 20).forEach(s => text(s, 'subject', 512));
-    oneOf(input.category, LEGACY_CATEGORIES, 'category'); oneOf(input.polarity, ['negative', 'weak', 'strong'], 'polarity'); oneOf(input.evidenceKind, ['language', 'ui', 'program'], 'evidenceKind');
+    oneOf(input.category, [...LEGACY_CATEGORIES, ...LANGUAGE_LABEL_IDS], 'category'); oneOf(input.polarity, ['negative', 'weak', 'strong'], 'polarity'); oneOf(input.evidenceKind, ['language', 'ui', 'program'], 'evidenceKind');
     if (input.evidenceKind === 'language') this.refs(input.sourceRefs); else this.refs(input.sourceRefs, { required: false });
     if (input.evidenceKind === 'ui' && this.context().actor.kind !== 'user') fail('FORGED_UI', 'Only a trusted user operation is UI evidence');
     if (this.context().actor.kind === 'model' && this.context().eventIds && !this.context().eventIds.includes(input.eventId)) fail('UNKNOWN_EVENT', 'Event was not supplied to this invocation');
@@ -341,6 +342,7 @@ export class SignalService extends DomainService {
       shape(command.input, ['signalId', 'replacement']); const old = this.repo.get('tree_signals', command.input.signalId); if (!old) fail('SIGNAL_NOT_FOUND', 'Signal missing');
       if (Object.hasOwn(old, 'format')) fail('SIGNAL_FORMAT', 'This correction command only handles legacy signals');
       this.repo.requireExpected(command, 'tree_signals', old.id); const replacement = command.input.replacement;
+      oneOf(replacement.category, LANGUAGE_LABEL_IDS, 'replacement category');
       if (replacement.eventId !== old.eventId || canonicalJson([...replacement.subjectRefs].sort()) !== canonicalJson(old.subjectRefs)) fail('SIGNAL_CONFLICT', 'Correction must keep the original observation identity');
       const result = this.#write(replacement, old.id);
       for (const kind of ['tree_metric_windows', 'tree_clusters']) for (const row of this.repo.list(kind)) this.replace(kind, row, { needsRecheck: true });

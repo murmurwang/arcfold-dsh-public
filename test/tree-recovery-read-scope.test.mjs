@@ -25,7 +25,7 @@ async function history(t, count) {
   for (let i = 0; i < count; i++) {
     const turn = await f.turn(node, `合成原文${i}：` + '保持原文边界。'.repeat(20)), job = f.learning.enqueue(turn.id, node);
     const user = job.input.sources.find(source => source.role === 'user');
-    assert.equal(f.complete(job, checkpointResult({ signals: [{ type: 'misread', sourceId: user.id, turnId: turn.id }] })).status, 'committed');
+    assert.equal(f.complete(job, checkpointResult({ signals: [{ type: 'intent_missed', sourceId: user.id, turnId: turn.id, subject: { kind: 'goal', id: job.nodeIds[0] } }] })).status, 'committed');
   }
   return f;
 }

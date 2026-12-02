@@ -1,3 +1,4 @@
+import { MEASUREMENT_LABELS, MEASUREMENT_SIGNAL_FORMAT } from './measurement-signals.mjs';
 import { createHash } from 'node:crypto';
 import { DomainError, canonicalJson, jsonClone } from '../store.mjs';
 export { canonicalJson, jsonClone };
@@ -121,6 +122,30 @@ export function recordedItemReads(exposure) {
   return [...new Map([...(exposure.methodReadVersions ?? []), ...(exposure.itemReadVersions ?? [])]
     .map(ref => [canonicalJson(ref), ref])).values()];
 }
+export function validateSignalSubject(subject) {
+  if (subject?.kind === 'source') {
+    shape(subject, ['kind', 'ref', 'quote']);
+    validateRef(subject.ref);
+    text(subject.quote, 'subject quote', 512);
+  } else {
+    shape(subject, ['kind', 'id']);
+    oneOf(subject.kind, ['item', 'goal'], 'subject kind');
+    text(subject.id, 'subject id', 512);
+  }
+}
+function validateMeasurementSignal(record) {
+  shape(record, ['id', 'format', 'category', 'assessment', 'polarity', 'sourceRefs', 'nodeId', 'turnId', 'subject'],
+    ['revision', 'createdAt', 'updatedAt']);
+  const label = Object.hasOwn(MEASUREMENT_LABELS, record.category) && MEASUREMENT_LABELS[record.category];
+  if (!label || label.behavior) fail('INVALID_FIELD', 'Invalid language signal category');
+  oneOf(record.assessment, label.assessments, 'assessment');
+  oneOf(record.polarity, [label.polarity], 'polarity');
+  validateSignalSubject(record.subject);
+  if (array(record.sourceRefs, 'sourceRefs', 1).length !== 1) fail('SOURCE_REQUIRED', 'A signal needs one user message');
+  validateRef(record.sourceRefs[0]);
+  for (const field of ['id', 'nodeId', 'turnId']) text(record[field], field, 512);
+  return record;
+}
 function validateAssessmentSignal(record) {
   shape(record, ['id', 'format', 'category', 'assessment', 'polarity', 'sourceRefs', 'nodeId', 'turnId'], ['revision', 'createdAt', 'updatedAt']);
   oneOf(record.format, [ASSESSMENT_SIGNAL_FORMAT], 'signal format');
@@ -135,7 +160,8 @@ function validateAssessmentSignal(record) {
 }
 export function validateRecord(kind, record) {
   if (!Object.hasOwn(RECORD_FIELDS, kind)) fail('UNKNOWN_KIND', `Unknown tree record kind ${kind}`);
-  if (kind === 'tree_signals' && Object.hasOwn(record, 'format')) return validateAssessmentSignal(record);
+  if (kind === 'tree_signals' && Object.hasOwn(record, 'format'))
+    return record.format === MEASUREMENT_SIGNAL_FORMAT ? validateMeasurementSignal(record) : validateAssessmentSignal(record);
   if (RECORD_FIELDS[kind].split(' ').some(k => !Object.hasOwn(record, k))) fail('INVALID_RECORD', `Incomplete ${kind}`);
   text(record.id, 'id', 512);
   const lists = {
@@ -214,7 +240,7 @@ export function validateRecord(kind, record) {
   if (kind === 'tree_item_versions') oneOf(record.sourceKind, ['user_expressed', 'assistant_inferred', 'unknown'], 'sourceKind');
   if (kind === 'tree_supplements') oneOf(record.target, ['learning', 'attribution', 'consolidation'], 'supplement target');
   if (kind === 'tree_parameters') { oneOf(record.name, ['retentionDays', 'leaveTimeoutHours'], 'parameter'); integer(record.value, record.name, 1, record.name === 'retentionDays' ? 365 : 168); }
-  if (kind === 'tree_signals') { oneOf(record.category, LEGACY_CATEGORIES, 'category'); oneOf(record.polarity, ['negative', 'weak', 'strong'], 'polarity'); oneOf(record.evidenceKind, ['language', 'ui', 'program'], 'evidenceKind'); }
+  if (kind === 'tree_signals') { oneOf(record.category, [...LEGACY_CATEGORIES, ...Object.keys(MEASUREMENT_LABELS)], 'category'); oneOf(record.polarity, ['negative', 'weak', 'strong'], 'polarity'); oneOf(record.evidenceKind, ['language', 'ui', 'program'], 'evidenceKind'); }
   if (record.version !== undefined) integer(record.version, 'version');
   return record;
 }

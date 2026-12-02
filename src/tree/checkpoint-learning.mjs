@@ -1,7 +1,8 @@
-import { CATEGORIES, canonicalJson, digest, fail, recordedItemReads } from './contracts.mjs';
+import { LANGUAGE_LABEL_IDS, MEASUREMENT_LABELS, MEASUREMENT_SIGNAL_FORMAT } from './measurement-signals.mjs';
+import { canonicalJson, digest, fail, recordedItemReads } from './contracts.mjs';
 import { ItemService } from './items.mjs';
 import { compactLearningSource } from './experience.mjs';
-import { mainExposureInvocation } from './signals.mjs';
+import { freezeSignalSubject, mainExposureInvocation } from './signals.mjs';
 import { modelView } from './model-view.mjs';
 import { validateOutput } from './prompts.mjs';
 import { learningCorrectionIntent } from './jobs.mjs';
@@ -18,10 +19,10 @@ const retryableOutput = job => job.checkpointOutputRetry === true && job.resultH
   (job.status === 'stale' || job.status === 'invalid_output' && ['OUTPUT_JSON', 'OUTPUT_LIMIT', 'INVALID_OUTPUT'].includes(job.error?.code));
 const retryKey = id => digest(['retry-learning-checkpoint', id]);
 
-export function linkedMethodInput({ short, long, extra }, servesItemId, sourceRefs) {
+export function linkedMethodInput({ short, long, extra, expectedEffect }, servesItemId, sourceRefs) {
   return { kind: ['steps', 'tool'].includes(extra.kind) ? 'technique' : 'collaboration',
     short: short ? { basis: '', ...short } : null, long, servesItemId, extra, sourceRefs,
-    hooks: [], scriptRequests: [] };
+    hooks: [], scriptRequests: [], ...(expectedEffect ? { expectedEffect } : {}) };
 }
 
 export class CheckpointLearningService {
@@ -130,7 +131,8 @@ export class CheckpointLearningService {
       scope: { nodeId, path, nodeIds: [nodeId], ancestorPaths: [ids], treeRevision: this.repo.meta().treeRevision },
       turns: [], sources: [], catalog, knownItems: catalog.map(({ id, kind, nodeId, version }) => ({ id, kind, nodeId, version })),
       allowedIds: { nodeIds: ids, subjectIds: catalog.map(item => item.id), fileIds: [] }, changeReceipts: [],
-      summary, episode, signalTypes: Object.entries(CATEGORIES).map(([type, detail]) => ({ type, ...detail })),
+      summary, episode, signalFormat: MEASUREMENT_SIGNAL_FORMAT,
+      signalTypes: LANGUAGE_LABEL_IDS.map(type => ({ type, ...MEASUREMENT_LABELS[type] })), earlierSignalSources: [],
       checkpoint: { base: node.learnedThroughTurnId ?? null, summaryId: node.currentSummaryId ?? null,
         through: retry?.input.checkpoint.through ?? through.id, ...(correction ? { correction } : {}) } };
     const trigger = { kind: 'learning_checkpoint', producerRole: 'program', reason, modelSourceTurnId: through.id,
@@ -154,6 +156,19 @@ export class CheckpointLearningService {
     }
     if (!input.turns.length) fail('CHECKPOINT_CAPACITY', 'A single frozen turn and its catalog exceed the model context');
     input.sources = unique(input.sources);
+    // Recent prior originals let a signal keep its identity across checkpoints.
+    // Fit only complete excerpts and leave the normal learning window intact.
+    const earlierTurns = this.experience.turns(nodeId, { includeInterrupted: false })
+      .filter(turn => order(turn, pending[0]) < 0 && turn.nodeIds.every(goal => ids.includes(goal))).slice(-20).reverse();
+    for (const turn of earlierTurns) for (const source of this.experience.material(turn).sources) {
+      if (source.role !== 'user' || source.origin !== 'user') continue;
+      input.earlierSignalSources.push(compactLearningSource(source));
+      if (Buffer.byteLength(canonicalJson(modelView({ ...input, jobId: '0'.repeat(64), trigger }))) > budget) {
+        input.earlierSignalSources.pop();
+        continue;
+      }
+      revisions['tree_turns:' + turn.id] = turn.revision;
+    }
     const last = input.turns.at(-1).turnId;
     const key = retry ? retryKey(retry.id) : correction ? digest(['checkpoint-learning-correction', correction]) : digest(['checkpoint-learning', nodeId, last]);
     return this.jobs.enqueue({ role: 'learning', key, nodeIds: [nodeId], input, revisionSet: revisions, config,
@@ -180,7 +195,13 @@ export class CheckpointLearningService {
             item.userProtected !== snapshot.userProtected || item.lifecycle !== (snapshot.subsumed ? 'subsumed' : 'active'))
           fail('JOB_STALE', 'A referenced learning item changed after the checkpoint was frozen');
       }
-      const categories = this.signals.recordCategories(output.signals.map(({ type, ...row }) => ({ category: type, ...row })), { job, requestId });
+      const categories = job.input.signalFormat === MEASUREMENT_SIGNAL_FORMAT
+        ? this.signals.recordCategories(output.signals.map(({ type, ...row }) => ({ category: type, ...row })), {
+          job, requestId, onRejected: (index, error) => reject(`signals[${index}]`, error.code, error.message),
+        })
+        : [];
+      if (job.input.signalFormat !== MEASUREMENT_SIGNAL_FORMAT && output.signals.length)
+        reject('signals', 'HISTORICAL_SIGNAL_FORMAT', 'Frozen historical signals are retained with the job and are not written as new measurements');
       const save = (partition, proposal, index, goal, sourceIds) => {
         const result = service.commitProposal({ requestId: digest([requestId, partition, index]), expected: {},
           input: { nodeId: goal, [partition]: [proposal] } }).result[partition];
@@ -207,6 +228,8 @@ export class CheckpointLearningService {
         const item = this.repo.get('tree_items', target), snapshot = job.input.catalog.find(row => row.id === target);
         if (!item || item.lifecycle !== 'active' || item.stale || !scope.ancestorPaths[0].includes(item.nodeId) ||
             snapshot && item.activeVersion !== snapshot.version) fail('JOB_STALE', 'The fact or understanding this method serves has changed');
+        const effect = proposal.expectedEffect;
+        if (effect?.subject) proposal.expectedEffect = { ...effect, subject: freezeSignalSubject(effect.subject, job.input) };
         return save('methods', linkedMethodInput(proposal, target, refs(sourceIds)), i, nodeId, sourceIds);
       });
       for (const [index, change] of output.changes.entries()) {

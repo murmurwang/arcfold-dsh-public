@@ -51,8 +51,8 @@ test('episode reuse respects category corrections, withdrawn original evidence, 
     assert.equal(f.signals.episodes()[0].signals[0].category, 'misread');
     const signal = f.repo.list('tree_signals')[0], service = new SignalService({ repository: f.repo, resolveSource: f.resolveSource, context: () => f.context });
     f.asUser(); const replacement = Object.fromEntries(['eventId','subjectRefs','dimension','subitem','category','polarity','evidenceKind','sourceRefs','nodeIds','confidence'].map(k => [k, signal[k]]));
-    service.correct(f.cmd({ signalId: signal.id, replacement: { ...replacement, category: 'approved', polarity: 'strong' } }, f.expected('tree_signals', signal.id)));
-    assert.equal(f.signals.episodes()[0].signals[0].category, 'approved');
+    service.correct(f.cmd({ signalId: signal.id, replacement: { ...replacement, category: 'explicit_approval', polarity: 'strong' } }, f.expected('tree_signals', signal.id)));
+    assert.equal(f.signals.episodes()[0].signals[0].category, 'explicit_approval');
     f.tree.correctAssignment(f.cmd({ turnId: turn.id, nodeIds: [b], sourceRefs: [] }, f.expected('tree_turns', turn.id)));
     assert.deepEqual(f.signals.episodes()[0].nodeIds, [b]);
     f.revoked.add(digest(source.ref)); assert.equal(f.signals.episodes().length, 0);

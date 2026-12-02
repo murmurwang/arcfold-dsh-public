@@ -154,7 +154,7 @@ test('current long instructions become an ancestor directory, and main omits sum
   const [target] = f.propose(goal, { understandings: [{ content: '合成依据', source: 'user_expressed', sourceRefs: [f.ref] }] }).understandings.itemIds;
   const long = { name: '合成核对法', description: '按步骤核对', whenToUse: '核对时', steps: '打开原件\n读结论', pitfalls: '避免越界', verify: '核对摘录' };
   const [methodId] = f.items.commitProposal(f.cmd({ nodeId: goal, methods: [{ ...method([f.ref]), long, servesItemId: target,
-    extra: { kind: 'steps', text: '核对原件' } }] })).result.methods.itemIds;
+    extra: { kind: 'steps', text: '核对原件' }, expectedEffect: { category: 'restatement', change: 'less', text: '减少重述核对要求' } }] })).result.methods.itemIds;
   const id = digest(['summary', goal, 1]), node = f.repo.get('tree_nodes', goal);
   f.repo.transaction(() => {
     f.repo.save('tree_summaries', { id, nodeId: goal, version: 1, oneLine: '合成概要', throughTurnIds: [],

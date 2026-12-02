@@ -1,3 +1,4 @@
+import { MEASUREMENT_SOURCE_RECHECK } from './measurement-signals.mjs';
 import { CONTRACT, canonicalJson, digest, fail } from './contracts.mjs';
 import { ItemService } from './items.mjs';
 import { retiredJob } from './jobs.mjs';
@@ -38,7 +39,7 @@ export class VerificationService {
     // The old claim is the review target, not new evidence. Removed raw refs
     // stay in the historical version and never enter this frozen request.
     if (item.kind === 'method') { known.content = { ...known.content }; delete known.content.sourceRefs; }
-    const input = { inputVersion: CONTRACT, role: 'verification', outputProtocol: 'assignment-source-recheck-v1', scope: { nodeIds: [node.id], ancestorPaths: [path], treeRevision: this.repo.meta().treeRevision },
+    const input = { inputVersion: CONTRACT, role: 'verification', outputProtocol: MEASUREMENT_SOURCE_RECHECK, scope: { nodeIds: [node.id], ancestorPaths: [path], treeRevision: this.repo.meta().treeRevision },
       sources, knownItems: [known], allowedIds: { nodeIds: path, subjectIds: [item.id], fileIds: [], opportunitySourceIds: [], clusters: [], nodeVersions: [], summaryVersions: [] }, changeReceipts: [],
       sourceRecheck: { intentId: intent.id, itemId: item.id, itemVersion: item.activeVersion, removedSourceCount: version.sourceRefs.length - retained.length },
       assignmentRevision: turn.assignmentRevision, exposures: [], effects: [], trace: [], reviewNodeIds: [node.id], clusters: [],

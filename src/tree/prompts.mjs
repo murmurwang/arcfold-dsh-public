@@ -1,3 +1,4 @@
+import { LANGUAGE_LABEL_IDS, MEASUREMENT_LABEL_IDS, MEASUREMENT_LABELS, MEASUREMENT_SIGNAL_FORMAT, MEASUREMENT_SOURCE_RECHECK } from './measurement-signals.mjs';
 import { CONTRACT, CATEGORIES as ASSESSMENT_CATEGORIES, LEGACY_CATEGORIES as CATEGORIES, ROLES, canonicalJson, count, digest, fail, jsonClone, validateRef } from './contracts.mjs';
 import { HOOK_RULES } from './items.mjs';
 import { CHECKPOINT_LEARNING, CHECKPOINT_LEARNING_VERSION, checkpointLearningPrompt } from './checkpoint-prompt.mjs';
@@ -18,14 +19,20 @@ const sources = arr(id('source'), 20, 1), evidence = arr(id('source'), 20, 1);
 const short = { ...obj({ situation: str(200), action: str(200), basis: str(200), notApplicable: str(200) }), 'x-combined-length': { fields: ['situation', 'action', 'basis', 'notApplicable'], maximum: 200 } };
 const long = { ...obj({ name: str(80, 1), description: str(60, 1), whenToUse: str(2000), steps: str(2000), pitfalls: str(2000), verify: str(2000) }), 'x-combined-length': { fields: ['whenToUse', 'steps', 'pitfalls', 'verify'], maximum: 2000 } };
 const checkpointClaim = obj({ content: str(2000, 1), source: en(['user_expressed', 'assistant_inferred']), nodeId: id('node'), sourceIds: sources });
+const signalSubject = union(
+  obj({ kind: literal('item'), id: id('item') }),
+  obj({ kind: literal('goal'), id: id('node') }),
+  obj({ kind: literal('source'), id: str(512, 1), quote: str(512, 1) }),
+);
+const measurementExpectation = obj({ category: en(MEASUREMENT_LABEL_IDS), change: en(['gone', 'less', 'more']), text: str(40, 1), subject: signalSubject }, ['subject']);
 const checkpointSchema = obj({
-  signals: arr(obj({ type: en(Object.keys(ASSESSMENT_CATEGORIES)), sourceId: id('source'), turnId: str(512, 1) }), 400),
+  signals: arr(obj({ type: en(LANGUAGE_LABEL_IDS), sourceId: id('source'), turnId: str(512, 1), subject: signalSubject }), 400),
   facts: arr(checkpointClaim), understandings: arr(checkpointClaim),
   methods: arr(obj({ serves: str(512, 1), extra: obj({ kind: en(['steps', 'format', 'tool', 'timing']), text: str(200, 1) }),
     short: nullable({ ...obj({ situation: str(200), action: str(200), notApplicable: str(200) }),
       'x-combined-length': { fields: ['situation', 'action', 'notApplicable'], maximum: 200 } }),
-    long: nullable(long),
-    nodeId: id('node'), sourceIds: sources })),
+    long: nullable(long), expectedEffect: nullable(measurementExpectation),
+    nodeId: id('node'), sourceIds: sources }, ['expectedEffect'])),
   existing: arr(obj({ itemId: id('item'), restore: { type: 'boolean' }, sourceIds: sources }), 200),
   changes: arr(obj({ targetId: id('item'), targetVersion: num(1), mark: en(['changed', 'invalid']), content: str(2000, 1), sourceIds: sources })),
   summary: obj({ oneLine: str(60), status: str(2000), next: str(2000), pending: arr(str(2000), 100) }),
@@ -40,6 +47,13 @@ const inductionSchema = obj({
 });
 const hook = union(...Object.entries(HOOK_RULES).map(([moment, rule]) => obj({ moment: literal(moment), conditions: arr(obj({ field: en(rule.fields), op: en(['equals', 'contains', 'not_contains', 'starts_with', 'ends_with']), value: union(str(512), { type: 'boolean' }) }), 16), action: en(rule.actions), message: str(80) })));
 const scriptRequest = obj({ purpose: str(2000, 1), evidence, files: arr(id('file'), 20) });
+const legacyCheckpointSchema = {
+  ...checkpointSchema,
+  properties: { ...checkpointSchema.properties,
+    signals: arr(obj({ type: en(Object.keys(ASSESSMENT_CATEGORIES)), sourceId: id('source'), turnId: str(512, 1) }), 400) },
+};
+const checkpointOutputSchema = envelope => envelope?.signalFormat === MEASUREMENT_SIGNAL_FORMAT ? checkpointSchema : legacyCheckpointSchema;
+
 const expectation = obj({ category: en(CATEGORIES), change: en(['gone', 'less', 'more']), text: str(40, 1) });
 const understanding = obj({ content: str(2000, 1), source: en(['user_expressed', 'assistant_inferred', 'unknown']), sourceIds: sources });
 const method = obj({ kind: en(['collaboration', 'technique']), short: nullable(short), long: nullable(long), hooks: arr(hook, 8), scriptRequests: arr(scriptRequest, 8), expectedEffect: nullable(expectation), sourceIds: sources });
@@ -63,6 +77,11 @@ const schemas = {
   verification: obj({ operations: arr(operation, 20), missed: arr(obj({ what: str(null, 1), evidence }), 20), verifications: arr(obj({ methodId: id('item'), methodVersion: num(1), result: en(['met', 'not_met', 'unclear']), observed: str(2000), opportunityCount: num(0, 2000), evidence }), 20), formatFixes: arr(formats, 20), clusters: arr(obj({ clusterId: id('cluster'), clusterVersion: num(1), verdict: en(['common', 'none']), commonality: str(2000), evidence }), 20), proposals: obj({ understandings: arr(withOrigin(understanding), 20), methods: arr(withOrigin(method), 10) }), probes: arr(obj({ itemId: id('item'), itemVersion: num(1), what: str(2000, 1), evidence }), 20) }),
   script_writer: obj({ files: arr(obj({ name: str(512, 1), purpose: str(2000, 1) }), 16), usage: str(2000), stepsText: str(2000), verified: arr(str(2000), 20), notVerified: arr(str(2000), 20), problems: str(2000) }),
 };
+const measurementMethod = obj({ ...method.properties, expectedEffect: nullable(measurementExpectation) });
+const measurementRecheckSchema = obj({ ...schemas.verification.properties,
+  operations: arr(union(...operation.anyOf.map(op => op.properties.op.const === 'rewrite'
+    ? obj({ ...op.properties, detail: obj({ replacement: union(understanding, measurementMethod) }) }) : op)), 20),
+});
 function freeze(value) { if (value && typeof value === 'object') { Object.values(value).forEach(freeze); Object.freeze(value); } return value; }
 export const OUTPUT_SCHEMAS = freeze(Object.fromEntries(Object.entries(schemas).map(([role, value]) => [role, { $schema: 'https://json-schema.org/draft/2020-12/schema', $id: `${CONTRACT}/${role}`, ...value }])));
 
@@ -124,12 +143,27 @@ function references(schema, value, envelope, path = '$') {
 export const RETROSPECT_REASONS = Object.freeze(['node_complete', 'node_leave', 'leave_timeout']);
 export const SET_DOWN_REASONS = Object.freeze(['node_leave', 'leave_timeout']);
 export function consolidationReason(envelope) { return envelope?.summaryPlan?.reason ?? envelope?.trigger?.reason ?? envelope?.trigger?.kind ?? null; }
+function validateSubject(subject, envelope, reaction) {
+  if (subject.kind !== 'source') return;
+  const original = [...envelope.sources, ...(envelope.earlierSignalSources ?? [])].find(source => source.id === subject.id);
+  const earlier = reaction && original && (original.ref.sessionId === reaction.ref.sessionId
+    ? original.ref.seq < reaction.ref.seq
+    : original.at < reaction.at);
+  if (!original || original.role !== 'user' || original.origin !== 'user' || !subject.quote.trim() ||
+      !original.text.includes(subject.quote) || reaction && !earlier)
+    fail('SIGNAL_SUBJECT', 'Signal subject must quote a prior frozen human source');
+}
 function validateCheckpoint(value, envelope, human) {
   const observations = new Map(), catalog = new Map(envelope.catalog.map(item => [item.id, item]));
   for (const s of value.signals) {
     const turn = envelope.turns.find(turn => turn.turnId === s.turnId);
     if (!turn?.sources.some(source => source.id === s.sourceId) || !human([s.sourceId]))
       fail('SIGNAL_USER_REQUIRED', 'A signal must cite the original user message in its frozen turn');
+    if (s.subject) {
+      if (s.type === 'off_topic' && s.subject.kind !== 'goal' || s.type === 'restatement' && s.subject.kind === 'goal')
+        fail('SIGNAL_SUBJECT', 'The selected label requires a different subject kind');
+      validateSubject(s.subject, envelope, turn.sources.find(source => source.id === s.sourceId));
+    }
     const types = observations.get(s.sourceId) ?? new Set();
     if (types.has(s.type) || types.size >= 2) fail('SIGNAL_LIMIT', 'At most two different signals may cite one user message');
     types.add(s.type); observations.set(s.sourceId, types);
@@ -141,6 +175,7 @@ function validateCheckpoint(value, envelope, human) {
     if (entry.restore) restored.add(entry.itemId);
   }
   for (const method of value.methods) {
+    if (method.expectedEffect?.subject) validateSubject(method.expectedEffect.subject, envelope);
     const target = catalog.get(method.serves), alias = /^([uf])(0|[1-9]\d*)$/.exec(method.serves);
     const fresh = alias && (alias[1] === 'u' ? value.understandings : value.facts)[Number(alias[2])];
     if (!fresh && (!target || !['fact', 'understanding'].includes(target.kind) || target.subsumed && !restored.has(target.id)))
@@ -171,7 +206,10 @@ export function validateOutput(role, output, envelope) {
   const reflection = role === 'verification' && envelope?.outputProtocol === REFLECTION_PROTOCOL;
   const induction = role === 'consolidation' && envelope?.outputProtocol === INDUCTION_PROTOCOL;
   if (role === 'learning' && envelope?.outputProtocol !== CHECKPOINT_LEARNING) fail('OUTPUT_PROTOCOL', 'Learning requires the checkpoint output protocol');
-  const schema = induction ? inductionSchema : reflection ? reflectionSchema : OUTPUT_SCHEMAS[role]; if (!schema) fail('OUTPUT_ROLE', 'This role has no structured auxiliary output');
+  const measurementRecheck = role === 'verification' && envelope?.outputProtocol === MEASUREMENT_SOURCE_RECHECK;
+  const schema = induction ? inductionSchema : reflection ? reflectionSchema : measurementRecheck ? measurementRecheckSchema
+    : role === 'learning' ? checkpointOutputSchema(envelope) : OUTPUT_SCHEMAS[role];
+  if (!schema) fail('OUTPUT_ROLE', 'This role has no structured auxiliary output');
   const value = jsonClone(output), errors = []; check(schema, value, '$', errors);
   if (errors.length) { const e = new Error('Model output failed its closed schema'); e.code = 'INVALID_OUTPUT'; e.errors = errors; throw e; }
   if (!envelope || envelope.role !== role || !Array.isArray(envelope.sources) || !Array.isArray(envelope.knownItems) || !envelope.allowedIds) fail('INPUT_CONTRACT', 'Frozen reference envelope required');
@@ -186,7 +224,9 @@ export function validateOutput(role, output, envelope) {
     if (v.source === 'user_expressed' && !human(v.sourceIds)) fail('OUTPUT_USER_SOURCE', 'Program messages cannot count as human expression');
     if (Object.hasOwn(v, 'short') && Object.hasOwn(v, 'long')) {
       if (!v.short && !v.long) fail('OUTPUT_METHOD_TEXT', 'A method needs short and/or long text');
-      if (v.expectedEffect === null && !envelope.trigger?.directRequirement?.category) fail('OUTPUT_EXPECTATION', 'No trusted explicit requirement category to supply an expectation');
+      if (v.expectedEffect === null && role !== 'learning' && !measurementRecheck && !envelope.trigger?.directRequirement?.category)
+        fail('OUTPUT_EXPECTATION', 'No trusted explicit requirement category to supply an expectation');
+      if (measurementRecheck && v.expectedEffect?.subject) validateSubject(v.expectedEffect.subject, envelope);
     }
     if (v.op && Object.hasOwn(v, 'value') && typeof v.value === 'boolean' && v.op !== 'equals') fail('OUTPUT_HOOK', 'Boolean hook conditions only support equality');
     if (v.origin !== undefined) { if (!['routine', 'missed'].includes(v.origin) && !(envelope.allowedIds.clusters ?? []).some(c => v.origin === `cluster:${c.id}`)) fail('OUTPUT_ORIGIN', 'Unknown proposal origin'); }
@@ -267,8 +307,9 @@ function partialCheckpoint(parsed, envelope) {
     try { result = validateOutput('learning', { ...result, [partition]: value }, envelope); return true; }
     catch (error) { reject(item, error); return false; }
   };
+  const schema = checkpointOutputSchema(envelope);
   const rows = partition => {
-    const values = parsed[partition], { maxItems } = checkpointSchema.properties[partition];
+    const values = parsed[partition], { maxItems } = schema.properties[partition];
     if (!Array.isArray(values)) { reject(partition, { message: 'Expected array' }); return []; }
     if (values.length > maxItems) reject(partition, { message: 'Entries beyond the output limit were rejected' });
     return values.slice(0, maxItems);
@@ -417,12 +458,18 @@ export function compilePrompt(role, outputProtocol) {
     return freeze({ version: REFLECTION_VERSION, role, schemaVersion: CONTRACT, schemaHash: digest(reflectionSchema), text, hash: digest(text) });
   }
   if (role === 'verification') {
-    const version = 'arcfold.tree.verification/source-recheck-1.0.0';
+    const measurement = outputProtocol === MEASUREMENT_SOURCE_RECHECK;
+    const version = 'arcfold.tree.verification/source-recheck-' + (measurement ? '2.0.0' : '1.0.0');
     const text = version + '\n' + common + `
 用户改了这轮的归属。只读 sources 中仍属于这个目标的原件，重新核对 outputBindings 指定版本的条目。只给一个处置。原件支持原条目时用 support，留下可修正的内容时用 rewrite，剩余原件明确推翻它时用 withdraw。依据不足时用 probes 说明缺什么。用户保护项、需改动执行组件的旧方法只可用 probes。
 operations 的 op 从 outputBindings.operationChoices 选，targetId、targetVersion 用指定值，stage 固定 none。evidence 只引用 sources 中的原件编号。rewrite 的 detail 为 {"replacement": ...}，文字项写 content、source、sourceIds，方法保留组件不动。替换与操作引用同一批原件。不改目标和适用范围。
-只返回 JSON {"operations":[],"missed":[],"verifications":[],"formatFixes":[],"clusters":[],"proposals":{"understandings":[],"methods":[]},"probes":[]}。仅填写 operations 或 probes 的其中一项。probe 写 itemId、itemVersion、what、evidence。`;
-    return freeze({ version, role, schemaVersion: CONTRACT, schemaHash: digest(OUTPUT_SCHEMAS.verification), text, hash: digest(text) });
+只返回 JSON {"operations":[],"missed":[],"verifications":[],"formatFixes":[],"clusters":[],"proposals":{"understandings":[],"methods":[]},"probes":[]}。仅填写 operations 或 probes 的其中一项。probe 写 itemId、itemVersion、what、evidence。` + (measurement
+      ? '\n方法的 expectedEffect 可写 category、change（gone、less 或 more）、text（40 字以内）。category 用度量标签：' +
+        MEASUREMENT_LABEL_IDS.map(id => id + '=' + MEASUREMENT_LABELS[id].label).join('，') +
+        '。可加 subject 指向已提供的条目、目标或原话。只有可观察的预期才填写。'
+      : '');
+    return freeze({ version, role, schemaVersion: CONTRACT,
+      schemaHash: digest(measurement ? measurementRecheckSchema : OUTPUT_SCHEMAS.verification), text, hash: digest(text) });
   }
   if (role === 'learning') {
     if (outputProtocol !== CHECKPOINT_LEARNING) fail('OUTPUT_PROTOCOL', 'Learning requires the checkpoint output protocol');
