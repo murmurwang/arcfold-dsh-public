@@ -42,7 +42,7 @@ test('a checkpoint freezes completed turns and applies signals, linked items and
   const f = learningFixture(t), first = await f.settle(), second = await f.settle('第二条合成经历。');
   const job = f.reading.enqueue(f.root, 'node_leave');
   assert.equal(job.input.outputProtocol, CHECKPOINT_LEARNING);
-  assert.equal(job.prompt.version, 'arcfold.tree.learning/7.5.0');
+  assert.equal(job.prompt.version, 'arcfold.tree.learning/7.6.0');
   assert.equal(job.prompt.text.split('\n')[0], job.prompt.version);
   assert.ok(job.prompt.text.includes('适用多宽，按他的意思在多数情况下成不成立来定，不只看原话说的是哪一件事。多数情况成立、但有例外的，写明"通常这样"和已知的例外。每条要单独读得懂：写明说的是哪个对象的哪一部分；原话提到的文档、文章、例子写出名字，不改成泛称；一个对象分成几条时，每条写出它是整体的哪一部分。'));
   assert.ok(job.prompt.text.includes('按第二步判断的适用范围选：多数情况在更大的事上也成立的，挂到那件事；只属于这一件的，挂在当前这件事；判断不了的，挂在当前这件事。挂宽以后用错了场合，由反思往回收。'));
