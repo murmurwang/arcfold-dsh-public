@@ -1,8 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { canonicalJson, digest } from '../src/tree/contracts.mjs';
-import { ItemService } from '../src/tree/items.mjs';
+import { ItemService, validateHook } from '../src/tree/items.mjs';
 import { modelView } from '../src/tree/model-view.mjs';
+import { compilePrompt } from '../src/tree/prompts.mjs';
+import { REFLECTION_PROTOCOL } from '../src/tree/reflection-prompt.mjs';
 import { reflectionStage, SignalReflectionService } from '../src/tree/signal-reflection.mjs';
 import { checkpointResult, learningFixture } from './fixtures/tree-learning/helpers.mjs';
 
@@ -10,6 +12,20 @@ const omitted = { attributions: [], fixes: [], notes: [] };
 const attr = (signal, itemId = null, followed = null) => ({ signalId: signal.id, itemId, followed, reason: '合成归因' });
 const fix = (signal, sourceId, op, itemId, detail = {}) =>
   ({ op, itemId, itemVersion: 1, signalIds: [signal.id], reason: '合成修正', sourceIds: [sourceId], detail });
+
+test('the compiled reflection prompt specifies the write shapes and method-only hook limit', () => {
+  const { text } = compilePrompt('verification', REFLECTION_PROTOCOL);
+  const details = [...text.matchAll(/write (?:事实|理解)：(\{[^\n]+?\})/g)].map(match => JSON.parse(match[1]));
+  assert.deepEqual(details.map(({ kind, source }) => [kind, source]),
+    [['fact', 'user_expressed'], ['understanding', 'assistant_inferred']]);
+  for (const detail of details) assert.deepEqual(Object.keys(detail), ['kind', 'nodeId', 'content', 'source']);
+  assert.match(text, /write 方法：必填 kind（method）、nodeId、serves、extra。.*可选 short、long、sourceIds、expectedEffect/);
+  assert.match(text, /harden：只有已经带入且内容正确的方法可以加钩子/);
+  assert.match(text, /每个 message 最多 80 个 Unicode 字符/);
+  const hook = { moment: 'user_message', conditions: [], action: 'add_context', message: '𠮷'.repeat(80) };
+  assert.doesNotThrow(() => validateHook(hook));
+  assert.throws(() => validateHook({ ...hook, message: hook.message + '字' }), { code: 'INVALID_FIELD' });
+});
 
 function setup(t) {
   const f = learningFixture(t), node = f.seedGoal('合成目标');
