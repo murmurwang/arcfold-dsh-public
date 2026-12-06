@@ -6,7 +6,8 @@ import { freezeSignalSubject, mainExposureInvocation } from './signals.mjs';
 import { modelView } from './model-view.mjs';
 import { validateOutput } from './prompts.mjs';
 import { learningCorrectionIntent } from './jobs.mjs';
-import { CHECKPOINT_LEARNING, checkpointLearningPrompt } from './checkpoint-prompt.mjs';
+import { buildLearningExample } from './learning-example.mjs';
+import { CHECKPOINT_LEARNING, checkpointExampleInstructions, checkpointLearningPrompt } from './checkpoint-prompt.mjs';
 
 export const LEARNING_CHECKPOINT_TURNS = 20;
 const finished = new Set(['committed', 'failed', 'invalid_output', 'stale', 'cancelled']);
@@ -26,8 +27,8 @@ export function linkedMethodInput({ short, long, extra, expectedEffect }, serves
 }
 
 export class CheckpointLearningService {
-  constructor({ repository, experience, contextBuilder, jobs, modelConfig, signals }) {
-    Object.assign(this, { repo: repository, experience, builder: contextBuilder, jobs, config: modelConfig, signals });
+  constructor({ repository, experience, contextBuilder, jobs, modelConfig, signals, learningExamplesAndAnswerReview = false }) {
+    Object.assign(this, { repo: repository, experience, builder: contextBuilder, jobs, config: modelConfig, signals, learningExamplesAndAnswerReview });
     this.resolveSource = contextBuilder.resolveSource;
   }
 
@@ -129,7 +130,8 @@ export class CheckpointLearningService {
     const config = this.config('learning', { turnId: through.id, nodeIds: [nodeId] });
     const input = { role: 'learning', outputProtocol: CHECKPOINT_LEARNING,
       scope: { nodeId, path, nodeIds: [nodeId], ancestorPaths: [ids], treeRevision: this.repo.meta().treeRevision },
-      turns: [], sources: [], catalog, knownItems: catalog.map(({ id, kind, nodeId, version }) => ({ id, kind, nodeId, version })),
+      turns: [], sources: [], catalog,
+      ...(this.learningExamplesAndAnswerReview ? { learningExamples: [] } : {}), knownItems: catalog.map(({ id, kind, nodeId, version }) => ({ id, kind, nodeId, version })),
       allowedIds: { nodeIds: ids, subjectIds: catalog.map(item => item.id), fileIds: [] }, changeReceipts: [],
       summary, episode, signalFormat: MEASUREMENT_SIGNAL_FORMAT,
       signalTypes: LANGUAGE_LABEL_IDS.map(type => ({ type, ...MEASUREMENT_LABELS[type] })), earlierSignalSources: [],
@@ -140,7 +142,7 @@ export class CheckpointLearningService {
     // UTF-8 bytes are an upper bound on text tokens for the configured
     // byte-pair encoders. Count the complete projected job plus its reply.
     const window = config.contextWindow ?? 128000, response = config.maxTokens ?? 8192;
-    const budget = window - response - Buffer.byteLength(checkpointLearningPrompt) - 1024;
+    const budget = window - response - Buffer.byteLength(checkpointLearningPrompt + (input.learningExamples ? checkpointExampleInstructions : '')) - 1024;
     const revisions = Object.fromEntries(catalog.map(({ id }) => ['tree_items:' + id, this.repo.get('tree_items', id).revision]));
     if (correction) revisions['tree_jobs:' + correction] = this.repo.get('tree_jobs', correction).revision;
     for (const turn of pending) {
@@ -168,6 +170,28 @@ export class CheckpointLearningService {
         continue;
       }
       revisions['tree_turns:' + turn.id] = turn.revision;
+    }
+    if (input.learningExamples) {
+      for (const group of input.turns) {
+        const turn = this.repo.get('tree_turns', group.turnId);
+        for (const user of group.sources.filter(source => source.origin === 'user' && source.role === 'user')) {
+          const previous = this.experience.sources.precedingAnswer(turn.sessionId, turn.nativeTurn, user);
+          if (!previous) continue;
+          const priorTurn = previous.priorTurn === null ? null : this.repo.list('tree_turns', row =>
+            row.sessionId === turn.sessionId && row.nativeTurn === previous.priorTurn)[0];
+          const assistant = priorTurn?.status === 'settled' && priorTurn.nodeIds.every(id => ids.includes(id)) &&
+            previous.assistant?.content.every(block => block.type === 'text') &&
+            this.resolveSource(previous.assistant.ref) ? previous.assistant : null;
+          const candidate = { userId: user.id, userRef: user.ref, at: user.at, firstTurn: previous.firstTurn,
+            assistantRef: assistant?.ref ?? null, ...(assistant && [...assistant.text].length > 1500 ? { assistant: assistant.text } : {}) };
+          input.learningExamples.push(candidate);
+          const size = () => Buffer.byteLength(canonicalJson(modelView({ ...input, jobId: '0'.repeat(64), trigger })));
+          if (candidate.assistant && size() > budget) delete candidate.assistant;
+          if (size() > budget) input.learningExamples.pop();
+          if (assistant) revisions['tree_turns:' + priorTurn.id] = priorTurn.revision;
+        }
+      }
+      input.learningExamples.sort((a, b) => a.at.localeCompare(b.at) || a.userRef.seq - b.userRef.seq || a.userId.localeCompare(b.userId));
     }
     const last = input.turns.at(-1).turnId;
     const key = retry ? retryKey(retry.id) : correction ? digest(['checkpoint-learning-correction', correction]) : digest(['checkpoint-learning', nodeId, last]);
@@ -202,9 +226,11 @@ export class CheckpointLearningService {
         : [];
       if (job.input.signalFormat !== MEASUREMENT_SIGNAL_FORMAT && output.signals.length)
         reject('signals', 'HISTORICAL_SIGNAL_FORMAT', 'Frozen historical signals are retained with the job and are not written as new measurements');
-      const save = (partition, proposal, index, goal, sourceIds) => {
+      const exampleFor = (sourceIds, choice) => job.input.learningExamples ?
+        { learningExample: buildLearningExample(job.input.learningExamples, sourceIds, choice, this.resolveSource) } : {};
+      const save = (partition, proposal, index, goal, sourceIds, choice) => {
         const result = service.commitProposal({ requestId: digest([requestId, partition, index]), expected: {},
-          input: { nodeId: goal, [partition]: [proposal] } }).result[partition];
+          input: { nodeId: goal, [partition]: [{ ...proposal, ...exampleFor(sourceIds, choice) }] } }).result[partition];
         if (result.status !== 'applied') { reject(`${partition}[${index}]`, result.code, result.reason); return null; }
         const [id] = result.itemIds, item = this.repo.get('tree_items', id);
         const sourceTurnId = turns.find(turn => turn.sources.some(source => sourceIds.includes(source.id)))?.turnId ?? last;
@@ -216,10 +242,10 @@ export class CheckpointLearningService {
         service.restore({ requestId: digest([requestId, 'restore', index]), expected: expected([itemId]),
           input: { itemId, version: item.activeVersion, sourceRefs: refs(entry.sourceIds) } });
       }
-      const facts = output.facts.map(({ nodeId, sourceIds, ...proposal }, i) => save('facts', { ...proposal, sourceRefs: refs(sourceIds) }, i, nodeId, sourceIds));
-      const understandings = output.understandings.map(({ nodeId, sourceIds, ...proposal }, i) =>
-        save('understandings', { ...proposal, sourceRefs: refs(sourceIds) }, i, nodeId, sourceIds));
-      const methods = output.methods.map(({ serves, nodeId, sourceIds, ...proposal }, i) => {
+      const facts = output.facts.map(({ nodeId, sourceIds, example, ...proposal }, i) => save('facts', { ...proposal, sourceRefs: refs(sourceIds) }, i, nodeId, sourceIds, example));
+      const understandings = output.understandings.map(({ nodeId, sourceIds, example, ...proposal }, i) =>
+        save('understandings', { ...proposal, sourceRefs: refs(sourceIds) }, i, nodeId, sourceIds, example));
+      const methods = output.methods.map(({ serves, nodeId, sourceIds, example, ...proposal }, i) => {
         const alias = /^([uf])(0|[1-9]\d*)$/.exec(serves), target = alias ? (alias[1] === 'u' ? understandings : facts)[Number(alias[2])] : serves;
         if (alias && !target) {
           reject(`methods[${i}]`, 'METHOD_TARGET_INVALID', 'The checkpoint fact or understanding this method serves was rejected');
@@ -230,12 +256,12 @@ export class CheckpointLearningService {
             snapshot && item.activeVersion !== snapshot.version) fail('JOB_STALE', 'The fact or understanding this method serves has changed');
         const effect = proposal.expectedEffect;
         if (effect?.subject) proposal.expectedEffect = { ...effect, subject: freezeSignalSubject(effect.subject, job.input) };
-        return save('methods', linkedMethodInput(proposal, target, refs(sourceIds)), i, nodeId, sourceIds);
+        return save('methods', linkedMethodInput(proposal, target, refs(sourceIds)), i, nodeId, sourceIds, example);
       });
       for (const [index, change] of output.changes.entries()) {
         if (!change.content.trim()) { reject(`changes[${index}]`, 'INVALID_FIELD', 'Invalid updated content'); continue; }
         service.markLearningChange({ requestId: digest([requestId, 'change', index]), expected: expected([change.targetId]),
-          input: { itemId: change.targetId, version: change.targetVersion, mark: change.mark, content: change.content, sourceRefs: refs(change.sourceIds) } });
+          input: { itemId: change.targetId, version: change.targetVersion, mark: change.mark, content: change.content, sourceRefs: refs(change.sourceIds), ...exampleFor(change.sourceIds, change.example) } });
       }
       const result = { facts: { itemIds: facts.filter(Boolean) }, understandings: { itemIds: understandings.filter(Boolean) },
         methods: { itemIds: methods.filter(Boolean) }, categories,

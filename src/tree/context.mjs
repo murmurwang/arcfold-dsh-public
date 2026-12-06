@@ -459,6 +459,26 @@ export class ContextBuilder extends DomainService {
     }
     return { ...value, key: digest(value) };
   }
+  answerReviewItems(snapshot, versions) {
+    const path = [...new Set(snapshot.ancestorPaths.flat())], sources = new Map(), revisionSet = {};
+    const scopeKinds = new Set(['fact', 'understanding', 'method']);
+    const items = [];
+    for (const { itemId, version, read } of new Map(versions.map(row => [row.itemId, row])).values()) {
+      const row = this.readableItem(path, itemId);
+      if (!row || !scopeKinds.has(row.item.kind) || row.item.activeVersion !== version) continue;
+      const rendered = selectItem(row, snapshot.nodeIds.includes(row.item.nodeId));
+      const content = !read ? rendered.text : row.method ? { short: row.method.short, long: row.method.long } : row.version.content;
+      const example = row.version.learningExample;
+      const exampleSources = example?.text ? [example.userRef, example.assistantRef].filter(Boolean).map(ref => this.resolveSource(ref)) : [];
+      const usable = exampleSources.length > 0 && exampleSources.every(Boolean);
+      const itemSources = row.version.sourceRefs.map(ref => this.resolveSource(ref));
+      if (itemSources.some(source => !source)) continue;
+      for (const source of [...itemSources, ...(usable ? exampleSources : [])]) sources.set(source.id, { ref: source.ref });
+      revisionSet['tree_items:' + itemId] = row.item.revision;
+      items.push({ id: itemId, version, content, ...(usable ? { example: example.text } : {}) });
+    }
+    return { items, sources: [...sources.values()], revisionSet };
+  }
   assertCurrent(sessionId, snapshot) { if (this.capture(sessionId, snapshot.role).key !== snapshot.key) fail('CONTEXT_STALE', 'Scope, versions or source availability changed before dispatch'); return true; }
   expose(sessionId, invocationId, boundaryIndex, snapshot) {
     this.assertCurrent(sessionId, snapshot);

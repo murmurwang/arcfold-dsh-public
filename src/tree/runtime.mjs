@@ -37,6 +37,7 @@ import { mountTreeTools, nativeTreeCall } from './tools.mjs';
 import { TreeTokenCounter } from './token-counter.mjs';
 import { bindNativeTurnSelection, captureNativeSelection, nativeModel, nativeModelConfig, NativeInputEstimate } from './native-models.mjs';
 import { NativeModelRecords } from './native-model-records.mjs';
+import { AnswerReview, reviewModel } from './answer-review.mjs';
 import { ReadScope } from './read-scope.mjs';
 import { StartupTiming, untimed } from '../startup-timing.mjs';
 
@@ -101,12 +102,15 @@ const retiredConsolidation = job => job.role === 'consolidation' && !job.trigger
 
 export class TreeRuntime {
   constructor({ repository, host, createUserMessage, defineTool, modelConfig, ledgerLookup, resourcesFor, artifacts, createWriterOptions,
-    jobs, owner, inputTokenCount, tokenCounter, annotations, browserScope, snapshotsFor, followConversationModel = false, nativeModels = false }) {
+    jobs, owner, inputTokenCount, tokenCounter, annotations, browserScope, snapshotsFor, followConversationModel = false, nativeModels = false,
+    learningExamplesAndAnswerReview = false, answerReviewModel = null, answerReviewCatalog = async () => [], readReviewDocument }) {
     Object.assign(this, { repo: repository, host, createUserMessage, defineTool, modelConfig, resourcesFor });
     this.logs = new Map(); this.mainAgents = new Map(); this.settlements = new Map(); this.workers = new Map(); this.closed = false;
     this.admissions = new AdmissionQueue(1); this.requestSlots = new AdmissionQueue(2); this.mainAdmissions = new Map(); this.shutdown = new AbortController();
     this.enabled = true;
     this.nativeModels = nativeModels;
+    this.answerReview = new AnswerReview({ enabled: learningExamplesAndAnswerReview, defaultModel: answerReviewModel,
+      runtime: this, catalog: answerReviewCatalog, readDocument: readReviewDocument });
     this.sources = new NativeSources({ readSession: id => ({ sessionId: id, durable: this.logs.has(id), events: this.logs.get(id) }) });
     this.resolveSource = evidenceResolver(repository, ref => this.sources.resolve(ref));
     // Host-frozen logs are replaced on refresh. Array identity also catches a
@@ -152,7 +156,7 @@ export class TreeRuntime {
     this.owner.mountWriterTools = (ctx, job) => this.writers.mount(ctx, job);
     this.signals = new EpisodeSignals({ repository, resolveSource: this.resolveSource, experience: this.experience, readScope: this.readScope });
     const common = { repository, jobs: this.jobs, modelConfig: this.backgroundModelConfig, experience: this.experience, contextBuilder: this.builder, writerRouter: this.writers };
-    this.learning = new CheckpointLearningService({ ...common, signals: this.signals });
+    this.learning = new CheckpointLearningService({ ...common, signals: this.signals, learningExamplesAndAnswerReview });
     this.verification = new VerificationService(common);
     this.signalReflection = new SignalReflectionService({ ...common, learning: this.learning });
     this.induction = new InductionService({ ...common, learning: this.learning });
@@ -161,7 +165,7 @@ export class TreeRuntime {
     this.attribution = new AttributionService({ repository, sources: this.sources, contextBuilder: this.builder, jobs: this.jobs, modelOwner: this.owner,
       modelConfig: (agent, selection) => this.backgroundModelConfig('attribution', { agent, selection }), cancelJob: id => this.owner.handles.get(id)?.agent.cancel({ kind: 'user', message: 'Attribution cancelled' }, { keepInbox: false }) });
     this.ui = new TreeUIService({ repository, resolveSource: this.resolveSource, metrics: this.metrics, reports: this.reports,
-      attribution: this.attribution, selectBranch: (payload, context, requestId) => this.selectBranch(payload, context, requestId),
+      answerReview: this.answerReview, attribution: this.attribution, selectBranch: (payload, context, requestId) => this.selectBranch(payload, context, requestId),
       snapshotsFor: snapshotsFor ?? (context => {
         const session = this.host.sessions.get(context.sessionId);
         if (!session) fail('SNAPSHOT_UNAVAILABLE', 'Open the originating session before restoring its workspace');
@@ -203,6 +207,8 @@ export class TreeRuntime {
       ['submitted', 'unknown'].includes(job.status) || !retiredConsolidation(job) &&
       (job.role !== 'learning' || job.input.outputProtocol === CHECKPOINT_LEARNING)));
     timing.step('recover-cancel-prepared', () => {
+      for (const job of this.repo.list('tree_jobs', row => row.role === 'answer_review' && ['queued', 'prepared'].includes(row.status)))
+        this.jobs.transition(job.id, 'cancelled', { error: { code: 'ANSWER_REVIEW_INTERRUPTED', message: 'Turn interrupted before review submission' } });
       for (const job of this.repo.list('tree_jobs', j => j.role === 'verification' && !j.input.sourceRecheck &&
           j.input.outputProtocol !== REFLECTION_PROTOCOL && ['queued', 'prepared', 'result_received', 'validated'].includes(j.status))) {
         this.jobs.transition(job.id, 'stale', { error: { code: 'VERIFICATION_PROTOCOL_RETIRED', message: 'Earlier routine verification is retained as history' } });
@@ -234,6 +240,7 @@ export class TreeRuntime {
   }
   applyResult(result, context) {
     const { job } = context;
+    if (job.role === 'answer_review') return { logicalTurnId: job.trigger.turnId, decision: result.decision };
     if (job.role === 'main') return { logicalTurnId: job.trigger.turnId, nativeTurn: job.trigger.nativeTurn };
     if (job.role === 'consolidation' && job.trigger.nativeCompaction) {
       if (result.broaden.length || result.retrospect.understandings.length || result.retrospect.methods.length) fail('COMPACTION_OUTPUT', 'Native compaction cannot modify tree learning');
@@ -248,6 +255,11 @@ export class TreeRuntime {
     if (retiredConsolidation(job)) fail('JOB_STALE', 'Legacy consolidation output is retained as history');
     const services = { learning: this.learning, consolidation: this.induction, verification: job.input.outputProtocol === REFLECTION_PROTOCOL ? this.signalReflection : this.verification, script_writer: this.writers };
     return services[job.role].applyResult(result, context);
+  }
+  async answerReviewModelConfig(agent, main, model, signal) {
+    const selection = model && this.nativeModels ? await captureNativeSelection(this.host, agent, model, signal) :
+      model ? { ...main.modelConfig, ...model } : main.modelConfig;
+    return this.modelConfig('answer_review', agent, selection);
   }
   mainJob(sessionId, nativeTurn) { return this.repo.list('tree_jobs', j => j.role === 'main' && j.trigger.nativeSessionId === sessionId && j.trigger.nativeTurn === nativeTurn)[0]; }
   verifyMainInput(job, request, { recordFailure = true } = {}) {
@@ -289,7 +301,9 @@ export class TreeRuntime {
   async prepare(payload, decision) {
     if (decision.kind === 'reject' || !decision.messages.length) return decision;
     const { agent, turn: nativeTurn, signal } = payload, sessionId = agent.session.id;
-    signal.throwIfAborted(); await this.settlements.get(sessionId);
+    signal.throwIfAborted();
+    this.answerReview.beginTurn(sessionId, nativeTurn);
+    await this.settlements.get(sessionId);
     const combined = AbortSignal.any([signal, this.shutdown.signal]), slot = await this.requestSlots.acquire(combined);
     let release;
     try { release = await this.admissions.acquire(combined); }
@@ -458,7 +472,7 @@ export class TreeRuntime {
     mountTreeTools(ctx, this);
     this.mountToolHooks(ctx, agent);
     ctx.on('agent/turn-stopping', payload => this.stopping(payload));
-    ctx.effect(() => () => { this.mainAgents.delete(sessionId); this.resourcesFor(this.host.workingDirectory.get(agent.session)).cancelSession?.(sessionId); }, 'release tree main adapter');
+    ctx.effect(() => () => { this.mainAgents.delete(sessionId); this.answerReview.detach(sessionId); this.resourcesFor(this.host.workingDirectory.get(agent.session)).cancelSession?.(sessionId); }, 'release tree main adapter');
   }
   toolFields(exec) {
     const fields = { toolName: exec.name };
@@ -523,6 +537,7 @@ export class TreeRuntime {
   observe(session, event) {
     if (this.closed || !this.mainAgents.has(session.id) || event.type !== 'turn/end') return;
     this.releaseMain(session.id);
+    this.answerReview.endTurn(session.id);
     const previous = this.settlements.get(session.id) ?? Promise.resolve();
     const promise = previous.catch(() => {}).then(async () => {
       const release = await this.admissions.acquire(this.shutdown.signal);
@@ -767,6 +782,10 @@ export async function installTreeRuntime(ctx, config, { legacyFilename } = {}) {
   if (!beneath(treeFilename, privateRoot) || treeFilename === privateRoot || beneath(runtimeRoot, privateRoot) || beneath(privateRoot, runtimeRoot)) fail('TREE_CONFIG', 'Tree database is private; execution files require a separate root');
   for (const directory of [privateRoot, runtimeRoot]) mkdirSync(directory, { recursive: true, mode: 0o700 });
   const timing = new StartupTiming({ directory: privateRoot, logger: ctx.logger });
+  const learningExamplesAndAnswerReview = config.learningExamplesAndAnswerReview ?? false;
+  if (config.learningExamplesAndAnswerReview !== undefined && typeof config.learningExamplesAndAnswerReview !== 'boolean')
+    fail('TREE_CONFIG', 'learningExamplesAndAnswerReview must be a boolean');
+  const answerReviewModel = learningExamplesAndAnswerReview ? reviewModel(config.answerReviewModel ?? null) : null;
   const nativeModels = config.adapter === 'dsh-native-v1';
   const budget = config.budget ?? {}, ledgerPath = nativeModels ? null : path(budget.ledgerPath, 'budget.ledgerPath');
   const evidence = path(nativeModels ? config.accounting?.artifactDirectory : budget.artifactDirectory, 'request evidence');
@@ -837,8 +856,10 @@ export async function installTreeRuntime(ctx, config, { legacyFilename } = {}) {
     };
     const modelConfig = (role, agent, selection) => {
       if (nativeModels) return nativeModelConfig(role, selection, agent ? host.workingDirectory.get(agent.session) : workspace, config.stage ?? 'desktop');
-      const selected = config.models?.[role]; if (!selected) fail('TREE_CONFIG', `Explicit ${role} model configuration required`);
+      const selected = config.models?.[role === 'answer_review' ? 'main' : role]; if (!selected) fail('TREE_CONFIG', `Explicit ${role} model configuration required`);
       const route = role === 'main' ? { ...selected, ...(selection ?? agent?.model?.current?.() ?? agent?.model), maxTokens: agent?.options.maxTokens ?? selected.maxTokens }
+        : role === 'answer_review' ? { ...selected, provider: selection.provider, model: selection.model, reasoningEffort: selection.reasoningEffort,
+          maxTokens: Math.min(selection.maxTokens ?? 8192, 8192) }
         : config.followConversationModel === true ? { ...selected, provider: selection?.provider ?? config.models.main.provider, model: selection?.model ?? config.models.main.model } : selected;
       const policy = modelPolicies[route.model];
       if (route.provider !== 'deepseek-official' || !policy) fail('TREE_CONFIG', 'Role model has no authorized metered route');
@@ -858,7 +879,24 @@ export async function installTreeRuntime(ctx, config, { legacyFilename } = {}) {
     const adapter = await timing.step('model-adapter', async () => config.adapter === 'desktop-private-v1'
       ? await (await import('../desktop/adapter.mjs')).loadDesktopDeepSeekAdapter() : undefined);
     const tokenCounter = nativeModels ? new NativeInputEstimate(host) : new TreeTokenCounter({ python: config.tokenCounter.python, moduleDirectory: join(privateRoot, 'tokenizer-dependency'), adapter });
-    runtime = timing.step('create-runtime', () => new TreeRuntime({ repository: repo, host, createUserMessage, defineTool, modelConfig, nativeModels,
+    const answerReviewCatalog = async () => {
+      const catalog = await host.sessionController.modelCatalog();
+      return catalog.groups.flatMap(group => group.models.flatMap(model => {
+        if (!nativeModels && (group.id !== 'deepseek-official' || !modelPolicies[model.id])) return [];
+        const efforts = model.reasoning ? model.reasoning.efforts.map(row => row.id) : [null];
+        return [{ provider: group.id, model: model.id, label: model.name, efforts }];
+      }));
+    };
+    const readReviewDocument = async (agent, file, signal, maxBytes) => {
+      const fs = host.get('fs');
+      if (!fs || fs.sandboxMode !== 'workspace-write' || maxBytes <= 0) return null;
+      const cwd = host.workingDirectory.get(agent.session);
+      const target = await fs.resolve(file, { cwd, signal });
+      if (!beneath(target.targetKey, cwd) || !beneath(target.displayPath, cwd)) return null;
+      const bytes = await fs.readBytes(target, signal, maxBytes);
+      return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    };
+    runtime = timing.step('create-runtime', () => new TreeRuntime({ repository: repo, host, createUserMessage, defineTool, modelConfig, nativeModels, learningExamplesAndAnswerReview, answerReviewModel, answerReviewCatalog, readReviewDocument,
       followConversationModel: config.followConversationModel === true, ledgerLookup: id => nativeModels ? nativeRecords?.get(id) : ledger.get(id), artifacts, resourcesFor: resourceFor, tokenCounter,
       createWriterOptions: job => ({ workspaceIO: resourceFor(job.modelConfig.cwd).io, runtimeRoot, protectedRoots }),
       browserScope: context => ctx.sessions.get(context.sessionId) ? { nodeIds: repo.list('tree_nodes', n => !n.deleted).map(n => n.id) } : null }));
@@ -882,7 +920,7 @@ export async function installTreeRuntime(ctx, config, { legacyFilename } = {}) {
           runtime.jobs.transition(job.id, 'cancelled', { error: { code: 'MODEL_ROUTE_UPGRADED', message: '模型通道已更新；保留旧任务原文，不自动重发。' } });
       });
       ctx.on('llm/stream', (options, next) => runtime.owner.owns(options.sessionId)
-        ? runtime.owner.guardStream(options, () => nativeRecords.stream(options, next)) : next(), { prepend: true });
+        ? runtime.answerReview.stream(options, () => runtime.owner.guardStream(options, () => nativeRecords.stream(options, next))) : next(), { prepend: true });
       ctx.provide('arcfoldNativeModelRecords', Object.freeze({ summary: () => nativeRecords.summary() }));
     } else {
       transport = new DeepSeekTransport({ ledger, artifactDirectory: evidence, provider: 'deepseek-official', modelPolicies,
@@ -891,7 +929,7 @@ export async function installTreeRuntime(ctx, config, { legacyFilename } = {}) {
     await timing.step('transport-recover', () => transport.recover({ exclusive: true }));
     ctx.on('llm/stream', (options, next) => {
       if (!runtime.owner.owns(options.sessionId)) fail('MODEL_OWNER', 'New-tree profile refuses every unowned request');
-      transport.validateInput(options); return runtime.owner.guardStream(options, next);
+      transport.validateInput(options); return runtime.answerReview.stream(options, () => runtime.owner.guardStream(options, next));
     }, { prepend: true });
       ctx.provide('arcfoldDeepSeekTransport', Object.freeze({ summary: () => ledger.summary(), createTransport: options => transport.createTransport(options),
         configuration: Object.freeze({ provider: 'deepseek-official', endpoint: transport.endpoint, modelPolicies: transport.modelPolicies }) }));

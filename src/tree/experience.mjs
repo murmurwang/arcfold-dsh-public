@@ -70,6 +70,21 @@ export class NativeSources {
       return this.project(ref.sessionId, event, ref.messageId);
     });
   }
+  precedingAnswer(sessionId, nativeTurn, user) {
+    const events = this.events(sessionId);
+    const start = events.findLast(event => event.type === 'turn/start' && event.data.turn === nativeTurn);
+    if (!start) return null;
+    const delivery = events.find(event => event.seq >= start.seq && event.type === 'user/message' &&
+      event.data.id === user.ref.messageId);
+    if (!delivery || events.some(event => event.type === 'turn/start' && event.seq > start.seq && event.seq < delivery.seq)) return null;
+    const prior = events.findLast(event => event.type === 'turn/start' && event.seq < start.seq);
+    const answer = prior && events.findLast(event => event.seq > prior.seq && event.seq < Math.min(start.seq, user.ref.seq) &&
+      event.type === 'assistant/message' && event.data.message?.source?.kind === 'model' &&
+      event.data.message.content.some(block => block.type === 'text' && block.text.trim()) &&
+      !event.data.message.content.some(block => block.type === 'tool-call'));
+    return { firstTurn: !prior, priorTurn: prior?.data.turn ?? null,
+      assistant: answer ? this.project(sessionId, answer) : null };
+  }
   claimed(sessionId, messages) {
     const events = this.events(sessionId);
     return messages.filter(m => m.source?.kind === 'user').map(message => {

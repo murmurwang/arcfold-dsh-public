@@ -45,15 +45,23 @@ export class ItemService extends DomainService {
     if (item.kind === 'supplement') fail('READ_ONLY_ITEM', 'Historical supplements are read-only');
     return item;
   }
-  #newItem(kind, nodeId, content, refs, sourceKind, { lifecycle = 'active', userProtected = this.context().actor.kind === 'user' } = {}) {
+  #newItem(kind, nodeId, content, refs, sourceKind, { lifecycle = 'active', userProtected = this.context().actor.kind === 'user', learningExample } = {}) {
     const id = randomUUID(); this.repo.save('tree_items', { id, kind, nodeId, activeVersion: lifecycle === 'active' ? 1 : null, draftVersion: lifecycle === 'draft' ? 1 : null, lifecycle, validation: 'unverified', userProtected, originNodeId: nodeId, originChain: [nodeId] });
-    this.repo.save('tree_item_versions', { id: versionId(id, 1), itemId: id, version: 1, content, sourceKind, sourceRefs: refs, reason: 'proposal' }); return id;
+    this.repo.save('tree_item_versions', { id: versionId(id, 1), itemId: id, version: 1, content, sourceKind, sourceRefs: refs, reason: 'proposal', ...(learningExample ? { learningExample } : {}) }); return id;
   }
   #textItem(kind, proposal, nodeId) {
-    shape(proposal, ['content', 'source', 'sourceRefs']); text(proposal.content, 'content', 2000); oneOf(proposal.source, ['user_expressed', 'assistant_inferred', 'unknown'], 'source');
-    const refs = this.refs(proposal.sourceRefs, { user: proposal.source === 'user_expressed' }); return this.#newItem(kind, nodeId, proposal.content, refs, proposal.source);
+    shape(proposal, ['content', 'source', 'sourceRefs'], ['learningExample']); text(proposal.content, 'content', 2000); oneOf(proposal.source, ['user_expressed', 'assistant_inferred', 'unknown'], 'source');
+    const refs = this.refs(proposal.sourceRefs, { user: proposal.source === 'user_expressed' }); return this.#newItem(kind, nodeId, proposal.content, refs, proposal.source, { learningExample: this.#learningExample(proposal) });
+  }
+  #learningExample(proposal) {
+    if (this.context().actor.role === 'learning') return proposal.learningExample;
   }
   #method(proposal, nodeId, { legacy, previous = null, sourceKind = 'assistant_inferred', userProtected = this.context().actor.kind === 'user' }) {
+    const learningExample = this.#learningExample(proposal);
+    if (Object.hasOwn(proposal, 'learningExample')) {
+      const { learningExample: _, ...content } = proposal;
+      proposal = content;
+    }
     if (legacy) shape(proposal, [...METHOD_FIELDS, 'expectedEffect']);
     else {
       shape(proposal, METHOD_FIELDS, ['expectedEffect', 'servesItemId', 'extra']);
@@ -70,7 +78,7 @@ export class ItemService extends DomainService {
     }
     validateExpectation(proposal.expectedEffect, legacy);
     const refs = this.refs(proposal.sourceRefs, { user: sourceKind === 'user_expressed' }), lifecycle = proposal.scriptRequests.length ? 'draft' : 'active';
-    const id = previous?.id ?? this.#newItem('method', nodeId, proposal, refs, sourceKind, { lifecycle, userProtected }), version = previous ? previous.activeVersion + 1 : 1;
+    const id = previous?.id ?? this.#newItem('method', nodeId, proposal, refs, sourceKind, { lifecycle, userProtected, learningExample }), version = previous ? previous.activeVersion + 1 : 1;
     if (previous) {
       this.#withdraw(previous, 'bundle_replaced');
       this.repo.save('tree_item_versions', { id: versionId(id, version), itemId: id, version, content: proposal, sourceKind, sourceRefs: refs, reason: 'bundle_replaced', supersedes: previous.activeVersion });
@@ -149,7 +157,7 @@ export class ItemService extends DomainService {
   markLearningChange(command) {
     return this.repo.command('markLearnedItemChange', command, this.actor(['learning']), () => {
       const input = command.input;
-      shape(input, ['itemId', 'version', 'mark', 'content', 'sourceRefs']);
+      shape(input, ['itemId', 'version', 'mark', 'content', 'sourceRefs'], ['learningExample']);
       const item = this.#writableItem(input.itemId);
       this.scoped(item.nodeId); this.repo.requireExpected(command, 'tree_items', item.id);
       if (item.lifecycle !== 'active' || item.stale || item.activeVersion !== input.version) fail('VERSION_CONFLICT', 'Target version is no longer current');
@@ -157,7 +165,7 @@ export class ItemService extends DomainService {
       const refs = this.refs(input.sourceRefs, { user: true });
       const mark = oneOf(input.mark, ['invalid', 'changed'], 'change status');
       text(input.content, 'updated content', 2000);
-      const replacementId = item.kind === 'method' ? null : this.#newItem(item.kind, item.nodeId, input.content, refs, 'user_expressed');
+      const replacementId = item.kind === 'method' ? null : this.#newItem(item.kind, item.nodeId, input.content, refs, 'user_expressed', { learningExample: this.#learningExample(input) });
       if (replacementId) {
         const replacement = this.item(replacementId);
         this.replace('tree_items', replacement, { producerRole: 'learning', producerJobId: this.context().actor.id });

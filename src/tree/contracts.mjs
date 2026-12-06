@@ -57,7 +57,7 @@ export const CATEGORIES = Object.freeze(Object.fromEntries([
   ['approved', '明确认可', '质量提升', 'positive'],
   ['proceeded', '接受并推进', '弱正向', 'positive'],
 ].map(([id, label, assessment, polarity]) => [id, Object.freeze({ label, assessment, polarity })])));
-export const ROLES = ['main', 'attribution', 'learning', 'consolidation', 'verification', 'script_writer'];
+export const ROLES = ['main', 'attribution', 'learning', 'consolidation', 'verification', 'script_writer', 'answer_review'];
 // Keep old exposure and call records readable after removing a runtime role.
 const RECORDED_ROLES = [...ROLES, 'improvement'];
 export const IMMUTABLE_KINDS = new Set(['tree_item_versions', 'tree_summaries', 'tree_change_events', 'tree_receipts', 'tree_methods', 'tree_supplements']);
