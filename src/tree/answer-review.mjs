@@ -206,22 +206,25 @@ export class AnswerReview {
         if (bytes + (config.maxTokens ?? 8192) + 1024 > (config.contextWindow ?? 128000))
           fail('ANSWER_REVIEW_CAPACITY', 'The complete review input exceeds the chosen model context');
 
-        signal.throwIfAborted();
-        const turn = runtime.repo.get('tree_turns', snapshot.turnId);
-        if (turn?.id !== main.trigger.turnId || turn.assignmentRevision !== snapshot.assignmentRevision)
-          fail('ANSWER_REVIEW_SCOPE', 'Current turn changed before review');
-        revisionSet['tree_turns:' + turn.id] = turn.revision;
-        const input = { review, scope: { nodeIds: turn.nodeIds, treeRevision: snapshot.treeRevision },
-          sources: [...sources, ...main.input.sources.map(source => ({ ref: source.ref }))], knownItems: [], allowedIds: {} };
-        const job = runtime.jobs.enqueue({ role: 'answer_review', key: digest(['final-answer', main.id]),
-          nodeIds: turn.nodeIds, input, revisionSet, config, trigger: { kind: 'final_answer', producerRole: 'program', turnId: turn.id, parentJobId: main.id } });
-        const result = await runtime.owner.run(job.id, { signal });
-        if (result.status !== 'committed') fail(result.error?.code ?? 'ANSWER_REVIEW_INCOMPLETE', 'No complete answer review');
-        if (nativeModel(config) && result.invocationIds.some(id => runtime.repo.get('tree_invocations', id)?.nativeRequest?.usageStatus !== 'reported'))
-          fail('ANSWER_REVIEW_USAGE', 'Answer review usage was not reported');
-        runtime.jobs.assertCurrent(result);
-        runtime.builder.assertCurrent(sessionId, snapshot);
-        return result.validatedResult.decision === 'revise' ? result.validatedResult.answer : draft;
+        const release = await runtime.requestSlots.acquire(signal);
+        try {
+          signal.throwIfAborted();
+          const turn = runtime.repo.get('tree_turns', snapshot.turnId);
+          if (turn?.id !== main.trigger.turnId || turn.assignmentRevision !== snapshot.assignmentRevision)
+            fail('ANSWER_REVIEW_SCOPE', 'Current turn changed before review');
+          revisionSet['tree_turns:' + turn.id] = turn.revision;
+          const input = { review, scope: { nodeIds: turn.nodeIds, treeRevision: snapshot.treeRevision },
+            sources: [...sources, ...main.input.sources.map(source => ({ ref: source.ref }))], knownItems: [], allowedIds: {} };
+          const job = runtime.jobs.enqueue({ role: 'answer_review', key: digest(['final-answer', main.id]),
+            nodeIds: turn.nodeIds, input, revisionSet, config, trigger: { kind: 'final_answer', producerRole: 'program', turnId: turn.id, parentJobId: main.id } });
+          const result = await runtime.owner.run(job.id, { signal });
+          if (result.status !== 'committed') fail(result.error?.code ?? 'ANSWER_REVIEW_INCOMPLETE', 'No complete answer review');
+          if (nativeModel(config) && result.invocationIds.some(id => runtime.repo.get('tree_invocations', id)?.nativeRequest?.usageStatus !== 'reported'))
+            fail('ANSWER_REVIEW_USAGE', 'Answer review usage was not reported');
+          runtime.jobs.assertCurrent(result);
+          runtime.builder.assertCurrent(sessionId, snapshot);
+          return result.validatedResult.decision === 'revise' ? result.validatedResult.answer : draft;
+        } finally { release(); }
       });
       return answer;
     } catch (error) {
