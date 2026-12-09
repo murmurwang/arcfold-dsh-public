@@ -137,14 +137,14 @@ export class TreeModelOwner {
     return (async function* () {
       if (owner.closed) fail('OWNER_CLOSED', 'Tree model owner is closed'); options.signal?.throwIfAborted();
       await owner.prepareInput?.(options); options.signal?.throwIfAborted();
-      const job = owner.jobFor(options.sessionId), tools = owner.assertProjection(job, options), position = nativePosition(owner.host.sessions.get(options.sessionId), nativeModel(job.modelConfig));
+      const job = owner.jobFor(options.sessionId), tools = owner.assertProjection(job, options), position = nativePosition(owner.host.sessions.get(options.sessionId), job.role !== 'answer_review' && nativeModel(job.modelConfig));
       const inputOriginals = job.role === 'main' ? originalMessagesInRequest(options.messages) : undefined;
       owner.jobs.admitInvocation(job.id, { ...position, requestHash: requestHash(options), allowedTools: tools, inputOriginals });
       yield* next();
     })();
   }
   identity(options, session = this.host.sessions.get(options.sessionId)) {
-    const job = this.jobFor(options.sessionId); this.assertProjection(job, options); const position = nativePosition(session, nativeModel(job.modelConfig));
+    const job = this.jobFor(options.sessionId); this.assertProjection(job, options); const position = nativePosition(session, job.role !== 'answer_review' && nativeModel(job.modelConfig));
     const invocation = this.jobs.repo.list('tree_invocations', i => i.jobId === job.id && i.nativeSessionId === session.id && i.stepStartSeq === position.stepStartSeq)[0];
     if (!invocation || invocation.state !== 'admitted' || invocation.requestHash !== requestHash(options)) fail('INVOCATION_GUARD', 'Request did not pass the exact tree step guard');
     return { requestId: invocation.ledgerRequestId, metadata: { ...(job.trigger.repairEvidence ?? {}), owner: 'arcfold-dsh-tree-v3', sessionId: session.id, turn: position.turn, step: position.step, stepStartSeq: position.stepStartSeq, nativeThroughSeq: position.events.at(-1).seq, nativeRetry: position.retryCount, nativePrefixHash: digest(position.events), role: job.role, treeJobId: job.id, treeInvocationId: invocation.id, treeInputHash: job.inputHash, promptHash: job.promptHash, modelConfigHash: job.modelConfigHash, modelVersion: job.modelConfig.modelVersion, treePriceVersion: job.modelConfig.priceVersion, budgetScope: job.modelConfig.budgetScope, stage: job.modelConfig.stage } };
@@ -265,13 +265,14 @@ export class TreeModelOwner {
     }
     return { nativeLogRef: `${job.nativeSessionId}#${end.seq}`, eventsHash: digest(events), code: error.code, message: String(error.message || 'Provider ended the learning request with an error').slice(0, 4096) };
   }
-  run(id) {
-    if (this.running.has(id)) return this.running.get(id); const promise = this.#run(id); this.running.set(id, promise);
+  run(id, { signal } = {}) {
+    if (this.running.has(id)) return this.running.get(id); const promise = this.#run(id, signal); this.running.set(id, promise);
     void promise.finally(() => this.running.delete(id)).catch(() => {}); return promise;
   }
-  async #run(id) {
-    let handle, deadline;
+  async #run(id, signal) {
+    let handle, deadline, onAbort;
     try {
+      signal?.throwIfAborted();
       if (this.closed) fail('OWNER_CLOSED', 'Owner is closed'); let job = this.jobs.get(id);
       if (job.role === 'main') fail('MAIN_HOST_OWNED', 'Main stays in its existing native user Agent; use attachMain and consume');
       if (job.status === 'committed' || ['invalid_output', 'stale', 'cancelled', 'failed'].includes(job.status)) return job;
@@ -297,17 +298,24 @@ export class TreeModelOwner {
           handle.agent.model.select({ provider: config.provider, model: config.model, ...(config.reasoningEffort == null ? {} : { reasoningEffort: config.reasoningEffort }) });
         }
       }
+      signal?.throwIfAborted();
       this.handles.set(id, handle);
       if (await this.host.sessions.flush(handle.agent.session) !== true) fail('SESSION_NOT_DURABLE', 'Native session is not durably owned');
       this.jobs.submit(id);
+      signal?.throwIfAborted();
+      if (signal) {
+        onAbort = () => handle.agent.cancel({ kind: 'user', message: 'Answer review ended' }, { keepInbox: false });
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
       if (job.role === 'script_writer') deadline = this.timers.setTimeout(() => handle.agent.cancel({ kind: 'user', message: 'Writer reached its 120 second host limit' }, { keepInbox: false }), 120000);
       handle.agent.followup(projectJobMessage(this.messageFor(this.jobs.get(id)))); await handle.agent.whenIdle();
+      signal?.throwIfAborted();
       const prefix = handle.agent.session.snapshotEvents();
       if (await this.host.sessions.flush(handle.agent.session) !== true) fail('RESULT_UNKNOWN', 'Native result flush failed');
       const durable = await this.readEvents(job.nativeSessionId, handle);
       if (!durable || digest(durable.slice(0, prefix.length)) !== digest(prefix)) fail('RESULT_UNKNOWN', 'Durable result differs from native observed prefix');
       const release = await this.beforeResult?.(this.jobs.get(id));
-      try { return this.consume(id, durable); }
+      try { signal?.throwIfAborted(); return this.consume(id, durable); }
       finally { release?.(); }
     } catch (e) {
       const job = this.jobs.get(id);
@@ -318,7 +326,7 @@ export class TreeModelOwner {
       if (['result_received', 'validated'].includes(job.status)) return this.jobs.recordError(id, e);
       const state = e.code === 'JOB_STALE' ? 'stale' : job.status === 'queued' || job.status === 'prepared' && e.code !== 'RESULT_UNKNOWN' ? 'failed' : 'unknown';
       return this.jobs.transition(id, state, { error: { code: e.code ?? 'HOST_ERROR', message: e.message } });
-    } finally { if (deadline !== undefined) this.timers.clearTimeout(deadline); if (handle) await handle.dispose(); this.handles.delete(id); }
+    } finally { if (onAbort) signal.removeEventListener('abort', onAbort); if (deadline !== undefined) this.timers.clearTimeout(deadline); if (handle) await handle.dispose(); this.handles.delete(id); }
   }
   async recover(allowed = () => true) {
     const results = [];

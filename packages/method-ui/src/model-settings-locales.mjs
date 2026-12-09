@@ -1,3 +1,14 @@
+export const answerReviewZh = {
+  heading: '作答后对照条目', enabled: '每次作答后对照条目', model: '对照模型',
+  follow: '跟随本轮作答模型', save: '保存', refresh: '刷新', saved: '已保存，从下一轮生效。',
+  failed: '设置尚未确认，请刷新核对。', waiting: '正在对照条目…',
+};
+export const answerReviewEn = {
+  heading: 'Review answers against learned items', enabled: 'Review each answer', model: 'Review model',
+  follow: 'Use the conversation model', save: 'Save', refresh: 'Refresh', saved: 'Saved for the next turn.',
+  failed: 'The current settings could not be confirmed. Refresh to check.', waiting: 'Reviewing against learned items…',
+};
+
 export const modelsZh = {
   modelsPhaseReady: "已就绪",
   modelsPhaseStarting: "启动中",

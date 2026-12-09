@@ -213,6 +213,19 @@ export class TreeRepository {
     }
     fail('QUERY_BUSY', 'Records changed repeatedly while reading; retry the read');
   }
+  answerReviewSettings(defaultModel = null) {
+    return this.meta().answerReviewSettings ?? { enabled: true, model: defaultModel, revision: 0 };
+  }
+  saveAnswerReviewSettings({ enabled, model, expectedRevision, requestId }, actor, defaultModel) {
+    const input = { enabled, model, expectedRevision };
+    return this.command('saveAnswerReviewSettings', { requestId: digest(['answer-review-settings', actor.id, requestId]), input, expected: {} }, actor, () => {
+      const current = this.answerReviewSettings(defaultModel), meta = this.meta();
+      if (current.revision !== expectedRevision) fail('REVISION_CONFLICT', 'Answer review settings changed');
+      const settings = { enabled, model, revision: current.revision + 1 };
+      this.save('tree_meta', { ...meta, answerReviewSettings: settings }, meta.revision);
+      return settings;
+    }).result;
+  }
   meta() { return this.get('tree_meta', this.metaId); }
   rootId() { return this.meta().rootNodeId; }
   save(kind, record, expectedRevision = null) {

@@ -8,7 +8,7 @@ import { CHECKPOINT_LEARNING } from './checkpoint-prompt.mjs';
 import { REFLECTION_PROTOCOL } from './reflection-prompt.mjs';
 import { INDUCTION_PROTOCOL, INDUCTION_VERSION } from './induction-prompt.mjs';
 
-export const ROLE_LIMITS = Object.freeze({ main: 8192, attribution: 2048, learning: 8192, consolidation: 8192, verification: 8192, script_writer: 8192 });
+export const ROLE_LIMITS = Object.freeze({ main: 8192, attribution: 2048, learning: 8192, consolidation: 8192, verification: 8192, script_writer: 8192, answer_review: 8192 });
 export const WRITER_TOOLS = Object.freeze(['writer_read', 'writer_list', 'writer_search', 'writer_put', 'writer_probe', 'writer_finish']);
 export const TERMINAL_JOBS = Object.freeze(['committed', 'failed', 'unknown', 'invalid_output', 'stale', 'cancelled']);
 export function learningCorrectionIntent(job) {
@@ -62,7 +62,7 @@ const priority = { attribution: 0, script_writer: 1, learning: 2, consolidation:
 const triggers = {
   main: ['user_turn'], attribution: ['human_input'], learning: ['learning_checkpoint'],
   consolidation: ['threshold', 'induction', 'leave_timeout', 'node_complete'], verification: ['signal_reflection', 'assignment_correction', 'window'],
-  script_writer: ['explicit_script_request', 'learned_script_request'],
+  script_writer: ['explicit_script_request', 'learned_script_request'], answer_review: ['final_answer'],
 };
 export function freezeModelConfig(role, value) {
   shape(value, ['provider', 'model', 'reasoningEffort', 'maxTokens', 'preset', 'cwd', 'modelVersion', 'priceVersion', 'budgetScope', 'stage'], ['contextWindow']);
@@ -91,6 +91,8 @@ export class TreeJobs {
     if (retiredJob(job)) fail('JOB_STALE', 'This background job is no longer supported');
     if (job.role === 'learning' && job.input?.outputProtocol !== CHECKPOINT_LEARNING)
       fail('JOB_STALE', 'Legacy learning output is retained for review after upgrading');
+    if (job.role === 'answer_review' && job.input.scope.treeRevision !== this.repo.meta().treeRevision)
+      fail('JOB_STALE', 'Answer review scope changed');
     if (job.invalidated || ['stale', 'cancelled'].includes(job.status)) fail('JOB_STALE', 'Job scope was invalidated');
     for (const [key, revision] of Object.entries(job.inputRevisionSet)) { const index = key.indexOf(':'); if (index < 1 || this.repo.get(key.slice(0, index), key.slice(index + 1))?.revision !== revision) fail('JOB_STALE', 'A frozen input revision changed'); }
     if (job.role === 'learning') {
@@ -144,8 +146,14 @@ export class TreeJobs {
           trigger.pathNodeId !== input.induction?.pathNodeId || trigger.reason !== input.induction?.reason) fail('JOB_TRIGGER', 'Induction requires one host-owned goal and a learned path');
       oneOf(trigger.reason, ['node_leave', 'node_complete', 'budget'], 'induction reason');
     }
+    if (role === 'answer_review') {
+      const main = this.repo.get('tree_jobs', trigger.parentJobId);
+      if (trigger.producerRole !== 'program' || main?.role !== 'main' || main.status !== 'submitted' ||
+          main.trigger.turnId !== trigger.turnId || canonicalJson(main.nodeIds) !== canonicalJson(nodeIds))
+        fail('JOB_TRIGGER', 'Answer review requires its live main turn');
+    }
     if (role === 'learning' && nodeIds.length !== 1) fail('JOB_SCOPE', 'Each learning job belongs to one node');
-    const id = digest(['model_job', role, key]), prompt = compilePrompt(role, input.outputProtocol), modelConfig = freezeModelConfig(role, config);
+    const id = digest(['model_job', role, key]), prompt = compilePrompt(role, input.outputProtocol, { learningExamples: Boolean(input.learningExamples) }), modelConfig = freezeModelConfig(role, config);
     const envelope = { ...jsonClone(input), inputVersion: CONTRACT, role, jobId: id, trigger: jsonClone(trigger) };
     if (canonicalJson(envelope.scope?.nodeIds) !== canonicalJson(nodeIds) || !Array.isArray(envelope.sources) || !Array.isArray(envelope.knownItems) || !envelope.allowedIds) fail('INPUT_CONTRACT', 'A complete frozen scope and reference envelope is required');
     if (['learning', 'consolidation', 'verification'].includes(role)) envelope.outputBindings = outputBindings(envelope);
@@ -190,7 +198,7 @@ export class TreeJobs {
       this.#replace(job, { status: 'prepared', nativeSessionId, contextEpoch, leaseOwner: workerId, preparedAt: this.repo.now() }); return { jobId: id, nativeSessionId, contextEpoch };
     }); return this.get(id);
   }
-  queued() { return this.repo.list('tree_jobs', j => j.status === 'queued' && ROLES.includes(j.role)).sort((a, b) => priority[a.role] - priority[b.role] || a.enqueuedOrder - b.enqueuedOrder || a.id.localeCompare(b.id)); }
+  queued() { return this.repo.list('tree_jobs', j => j.status === 'queued' && j.role !== 'answer_review' && ROLES.includes(j.role)).sort((a, b) => priority[a.role] - priority[b.role] || a.enqueuedOrder - b.enqueuedOrder || a.id.localeCompare(b.id)); }
   transition(id, next, details = {}) {
     const current = this.get(id); if (current.status === next) return current;
     const allowed = { prepared: ['submitted', 'failed', 'stale', 'cancelled', 'unknown'], submitted: ['result_received', 'unknown', 'cancelled', 'stale'], unknown: ['result_received'], result_received: ['validated', 'invalid_output', 'stale', 'unknown'], validated: ['committed', 'stale', 'cancelled'], queued: ['failed', 'stale', 'cancelled'] };

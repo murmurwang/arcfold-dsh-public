@@ -1,8 +1,9 @@
 import { LANGUAGE_LABEL_IDS, MEASUREMENT_LABEL_IDS, MEASUREMENT_LABELS, MEASUREMENT_SIGNAL_FORMAT, MEASUREMENT_SOURCE_RECHECK } from './measurement-signals.mjs';
 import { CONTRACT, CATEGORIES as ASSESSMENT_CATEGORIES, LEGACY_CATEGORIES as CATEGORIES, ROLES, canonicalJson, count, digest, fail, jsonClone, validateRef } from './contracts.mjs';
 import { HOOK_RULES } from './items.mjs';
-import { CHECKPOINT_LEARNING, CHECKPOINT_LEARNING_VERSION, checkpointLearningPrompt } from './checkpoint-prompt.mjs';
+import { CHECKPOINT_LEARNING, CHECKPOINT_LEARNING_VERSION, checkpointExampleInstructions, checkpointLearningPrompt } from './checkpoint-prompt.mjs';
 import { REFLECTION_PROTOCOL, REFLECTION_VERSION, signalReflectionPrompt } from './reflection-prompt.mjs';
+import { ANSWER_REVIEW_VERSION, answerReviewPrompt } from './answer-review-prompt.mjs';
 import { INDUCTION_PROTOCOL, INDUCTION_VERSION, inductionPrompt } from './induction-prompt.mjs';
 
 export const PROMPT_VERSION = 'arcfold.tree.prompts/3.1.4';
@@ -52,7 +53,15 @@ const legacyCheckpointSchema = {
   properties: { ...checkpointSchema.properties,
     signals: arr(obj({ type: en(Object.keys(ASSESSMENT_CATEGORIES)), sourceId: id('source'), turnId: str(512, 1) }), 400) },
 };
-const checkpointOutputSchema = envelope => envelope?.signalFormat === MEASUREMENT_SIGNAL_FORMAT ? checkpointSchema : legacyCheckpointSchema;
+const fieldsWithExamples = Object.fromEntries(['facts', 'understandings', 'methods', 'changes'].map(key => {
+  const field = checkpointSchema.properties[key];
+  const example = obj({ sourceId: id('source'), excerpts: arr(str(1500, 1), 8, 1) });
+  return [key, { ...field, items: { ...field.items, properties: { ...field.items.properties, example } } }];
+}));
+const exampleCheckpointSchema = { ...checkpointSchema, properties: { ...checkpointSchema.properties, ...fieldsWithExamples } };
+const checkpointOutputSchema = envelope => envelope?.learningExamples ? exampleCheckpointSchema :
+  envelope?.signalFormat === MEASUREMENT_SIGNAL_FORMAT ? checkpointSchema : legacyCheckpointSchema;
+const answerReviewSchema = obj({ decision: en(['keep', 'revise']), answer: str(null, 1) });
 
 const expectation = obj({ category: en(CATEGORIES), change: en(['gone', 'less', 'more']), text: str(40, 1) });
 const understanding = obj({ content: str(2000, 1), source: en(['user_expressed', 'assistant_inferred', 'unknown']), sourceIds: sources });
@@ -208,13 +217,18 @@ export function validateOutput(role, output, envelope) {
   if (role === 'learning' && envelope?.outputProtocol !== CHECKPOINT_LEARNING) fail('OUTPUT_PROTOCOL', 'Learning requires the checkpoint output protocol');
   const measurementRecheck = role === 'verification' && envelope?.outputProtocol === MEASUREMENT_SOURCE_RECHECK;
   const schema = induction ? inductionSchema : reflection ? reflectionSchema : measurementRecheck ? measurementRecheckSchema
-    : role === 'learning' ? checkpointOutputSchema(envelope) : OUTPUT_SCHEMAS[role];
+    : role === 'learning' ? checkpointOutputSchema(envelope) : role === 'answer_review' ? answerReviewSchema : OUTPUT_SCHEMAS[role];
   if (!schema) fail('OUTPUT_ROLE', 'This role has no structured auxiliary output');
   const value = jsonClone(output), errors = []; check(schema, value, '$', errors);
   if (errors.length) { const e = new Error('Model output failed its closed schema'); e.code = 'INVALID_OUTPUT'; e.errors = errors; throw e; }
   if (!envelope || envelope.role !== role || !Array.isArray(envelope.sources) || !Array.isArray(envelope.knownItems) || !envelope.allowedIds) fail('INPUT_CONTRACT', 'Frozen reference envelope required');
   if (induction) validateInductionJudgments(value, envelope.understandings);
   if (reflection || induction) return value;
+  if (role === 'answer_review') {
+    if (!value.answer.trim() || value.decision === 'revise' && !envelope.review?.items?.length)
+      fail('INVALID_OUTPUT', 'Answer review must provide a complete answer and may revise only against supplied items');
+    return value;
+  }
   references(schema, value, envelope);
   const source = id => envelope.sources.find(s => s.id === id), human = ids => ids.some(id => source(id)?.role === 'user' && source(id)?.origin === 'user');
   const item = (id, version) => { const i = envelope.knownItems.find(i => i.id === id); if (!i || i.version !== version) fail('OUTPUT_VERSION', 'Output refers to an old or unknown version'); return i; };
@@ -447,8 +461,12 @@ const roles = {
 调用协议固定为 entry --input <宿主生成的临时JSON参数文件>，只读试跑时宿主另外加 --dry-run。--input后的路径位于工作区外的临时执行目录，不是待处理的业务文件：先从process.argv找到--input后的路径，再JSON.parse(readFileSync(该路径,'utf8'))取得业务参数对象。例如writer_probe.args={"input":"tasks.json","output":"tasks.md"}时，该对象就是临时JSON文件内容；脚本随后从对象的input/output字段取得业务路径，按process.cwd()工作区解析。不要要求临时参数文件位于工作区，不要把它当tasks.json，也不要改成--output/--write等宿主不会传入的命令行参数。没有--dry-run时才允许执行已获授权的写入；试跑时仅打印拟进行的操作。argSchema描述业务参数对象，与writer_probe.args及使用说明一致。
 writer_probe 是只读试验，不证明真实写入正确；如实列 verified/notVerified/problems。默认无网络，不能从请求里出现联网命令推导权限；实际能力由可信 manifest 和操作系统限制。用 writer_finish 提交文件清单和使用说明，再返回与已完成产物完全一致的最终JSON，不自行执行生成脚本。最多12个模型步骤，整个任务120秒。`,
 };
-export function compilePrompt(role, outputProtocol) {
+export function compilePrompt(role, outputProtocol, { learningExamples } = {}) {
   if (!ROLES.includes(role)) fail('OUTPUT_ROLE', 'Unknown role');
+  if (role === 'answer_review') {
+    return freeze({ version: ANSWER_REVIEW_VERSION, role, schemaVersion: CONTRACT,
+      schemaHash: digest(answerReviewSchema), text: answerReviewPrompt, hash: digest(answerReviewPrompt) });
+  }
   if (role === 'consolidation' && outputProtocol === INDUCTION_PROTOCOL) {
     const text = inductionPrompt;
     return freeze({ version: INDUCTION_VERSION, role, schemaVersion: CONTRACT, schemaHash: digest(inductionSchema), text, hash: digest(text) });
@@ -473,6 +491,11 @@ operations 的 op 从 outputBindings.operationChoices 选，targetId、targetVer
   }
   if (role === 'learning') {
     if (outputProtocol !== CHECKPOINT_LEARNING) fail('OUTPUT_PROTOCOL', 'Learning requires the checkpoint output protocol');
+    if (learningExamples) {
+      const version = CHECKPOINT_LEARNING_VERSION + '+examples.1';
+      const text = checkpointLearningPrompt.replace(CHECKPOINT_LEARNING_VERSION, version) + checkpointExampleInstructions;
+      return freeze({ version, role, schemaVersion: CONTRACT, schemaHash: digest(exampleCheckpointSchema), text, hash: digest(text) });
+    }
     const prompt = checkpointLearningPrompt;
     return freeze({ version: CHECKPOINT_LEARNING_VERSION, role, schemaVersion: CONTRACT, schemaHash: digest(checkpointSchema), text: prompt, hash: digest(prompt) });
   }

@@ -6,7 +6,7 @@ import { ItemService } from './items.mjs';
 import { evidenceResolver, effectiveSignals, signalPolarity, EpisodeSignals } from './signals.mjs';
 import { contentHash } from './host-process.mjs';
 
-export const TREE_ENDPOINTS = ['session.current', 'session.selectBranch', 'tree.list', 'node.details', 'turn.details', 'source.read', 'node.rename', 'node.move', 'node.status', 'turn.correct', 'turn.undoCreate', 'turn.undoStatus', 'item.confirm', 'item.edit', 'item.withdraw', 'item.undoCorrection', 'hook.disable', 'signal.correct', 'snapshots.list', 'snapshots.preview', 'snapshots.restore', 'metrics.read', 'reports.list', 'reports.details', 'reports.export', 'parameters.set', 'receipts.read'];
+export const TREE_ENDPOINTS = ['session.current', 'answerReview.read', 'answerReview.save', 'answerReview.status', 'session.selectBranch', 'tree.list', 'node.details', 'turn.details', 'source.read', 'node.rename', 'node.move', 'node.status', 'turn.correct', 'turn.undoCreate', 'turn.undoStatus', 'item.confirm', 'item.edit', 'item.withdraw', 'item.undoCorrection', 'hook.disable', 'signal.correct', 'snapshots.list', 'snapshots.preview', 'snapshots.restore', 'metrics.read', 'reports.list', 'reports.details', 'reports.export', 'parameters.set', 'receipts.read'];
 const readEndpoints = new Set(['session.current', 'tree.list', 'node.details', 'turn.details', 'source.read', 'snapshots.list', 'metrics.read', 'reports.list', 'reports.details', 'receipts.read']);
 const versionId = (id, version) => digest(['item_version', id, version]);
 const methodId = (id, version) => digest(['method', id, version]);
@@ -22,12 +22,15 @@ export function bindTurnSnapshot(repository, snapshotId, logicalTurnId) {
 
 /** Host-owned domain adapter. Browser data never supplies the actor or scope. */
 export class TreeUIService {
-  constructor({ repository, resolveSource, metrics, reports, snapshotsFor, browserScope, attribution, selectBranch }) {
+  constructor({ repository, resolveSource, metrics, reports, snapshotsFor, browserScope, attribution, selectBranch, answerReview }) {
     if (typeof browserScope !== 'function') fail('BROWSER_SCOPE_REQUIRED', 'A host-owned browser scope is required');
-    Object.assign(this, { repo: repository, metrics, reports, snapshotsFor, browserScope, attribution, selectBranch }); this.resolveSource = evidenceResolver(repository, resolveSource);
+    Object.assign(this, { repo: repository, metrics, reports, snapshotsFor, browserScope, attribution, selectBranch, answerReview }); this.resolveSource = evidenceResolver(repository, resolveSource);
+  }
+  authorizeOwner(context) {
+    if (context.actor?.kind !== 'user' || context.actor.id !== this.repo.userId || context.signal?.aborted !== false) fail('FORBIDDEN', 'Current authenticated owner required', 403);
   }
   authorize(context) {
-    if (context.actor?.kind !== 'user' || context.actor.id !== this.repo.userId || context.signal?.aborted !== false) fail('FORBIDDEN', 'Current authenticated owner required', 403);
+    this.authorizeOwner(context);
     const scope = this.browserScope(context); if (!scope || scope.then || !Array.isArray(scope.nodeIds) || new Set(scope.nodeIds).size !== scope.nodeIds.length || scope.nodeIds.some(id => { const n = this.repo.get('tree_nodes', id); return !n || n.deleted; })) fail('BROWSE_SCOPE', 'Browser scope is unavailable', 403);
     return scope;
   }
@@ -109,6 +112,21 @@ export class TreeUIService {
     return this.repo.command('recordTreeUIReceipt', { requestId: digest([key, value.state, digest(value)]), expected: {}, input: { key, state: value.state } }, { kind: 'program', id: 'tree-ui' }, () => { const meta = this.repo.meta(); this.repo.save('tree_meta', { ...meta, uiRequests: { ...meta.uiRequests, [key]: value } }, meta.revision); return value; }).result;
   }
   async dispatch(endpoint, payload, context) {
+    if (endpoint === 'answerReview.read' || endpoint === 'answerReview.save') {
+      this.authorizeOwner(context);
+      if (endpoint === 'answerReview.read') {
+        shape(payload, []);
+        return this.answerReview?.readSettings() ?? { available: false };
+      }
+      if (!this.answerReview) fail('ANSWER_REVIEW_DISABLED', '作答对照尚未启用');
+      return this.answerReview.saveSettings(payload, context);
+    }
+    if (endpoint === 'answerReview.status') {
+      if (context.sessionId === undefined) this.authorizeOwner(context);
+      else this.authorize(context);
+      shape(payload, []);
+      return { available: this.answerReview?.enabled === true, waiting: this.answerReview?.waiting.has(context.sessionId) === true };
+    }
     const scope = this.authorize(context); if (!TREE_ENDPOINTS.includes(endpoint)) fail('ENDPOINT_NOT_FOUND', 'Unknown tree endpoint', 404);
     if (readEndpoints.has(endpoint)) return this.read(endpoint, payload, context, scope);
     text(payload.requestId, 'requestId', 512); const key = this.key(context.actor, payload.requestId), hash = digest([endpoint, payload, ...(endpoint === 'session.selectBranch' ? [context.sessionId] : [])]), prior = this.repo.meta().uiRequests?.[key];

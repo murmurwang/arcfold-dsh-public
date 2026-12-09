@@ -53,3 +53,6 @@ subject 也可以是 {"kind":"source","id":"先前来源编号","quote":"那一�
   "changes": [{"targetId": "条目编号", "targetVersion": 1, "mark": "changed", "content": "新的内容", "sourceIds": ["来源编号"]}],
   "summary": {"oneLine": "60 字以内", "status": "做到哪", "next": "已约定的下一步，没有就空", "pending": ["还没定的"]}
 }`;
+
+export const checkpointExampleInstructions = `
+例子取证：学习条目仍由上述要求决定。对 facts、understandings、methods、changes 中每一条，从该条 sourceIds 里选择最早且支撑条目的真实作者原话。learningExamples 按时间排列，userId 是已核对的作者原话编号。若该原话在 learningExamples 对应的 assistant 中有长回答，额外返回 "example": {"sourceId":"原话编号","excerpts":["从 assistant 逐字复制的相关片段"]}，按原先顺序列出，合计最多 1500 字，给省略标记留空间。无长回答、没有提供长回答或没有相关原文时省略 example。不要转述、改写或引用作者说完之后的消息。`;
