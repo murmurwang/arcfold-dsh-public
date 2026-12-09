@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -35,27 +35,34 @@ try {
     const worker = fileURLToPath(new URL('../../../src/tree/host-process.mjs', import.meta.url));
     const immutableRoots = [dirname(worker), dirname(fileURLToPath(fileSystemUrl))];
     const wrapped = confinedArgv({
-      policy: { ...policy, immutableRoots }, kind: 'main', argv: [process.execPath, worker, '--tree-filesystem-worker'],
+      policy: { ...policy, immutableRoots }, kind: 'main', argv: [process.execPath, worker, '--tree-filesystem-worker', cordisUrl, fileSystemUrl],
     });
     const local = new Local(ctx, { cwd: workspace, diffBasisMaxBytes: 65536 });
-    const request = JSON.stringify({
-      method: 'readText', args: [await local.resolve(file)], cordisUrl, fileSystemUrl, cwd: workspace,
-    });
+    const input = JSON.stringify({ id: 1, method: 'readText', args: [await local.resolve(file)] }) + '\n';
     const env = { PATH: '/usr/bin:/bin', HOME: workspace, TMPDIR: workspace, LANG: 'en_US.UTF-8', TZ: 'UTC' };
-    const run = overrides => spawnSync(wrapped.argv[0], wrapped.argv.slice(1), {
-      cwd: workspace, env: { ...env, ...overrides }, input: request, timeout: 12000,
-      encoding: 'utf8', maxBuffer: 1048576,
+    const run = overrides => new Promise((resolve, reject) => {
+      const child = spawn(wrapped.argv[0], wrapped.argv.slice(1), { cwd: workspace, env: { ...env, ...overrides } });
+      let stdout = '', stderr = '';
+      const timer = setTimeout(() => child.kill('SIGKILL'), 12000);
+      child.stdout.setEncoding('utf8').on('data', text => {
+        stdout = (stdout + text).slice(0, 350);
+        if (stdout.includes('\n')) child.stdin.end();
+      });
+      child.stderr.setEncoding('utf8').on('data', text => { stderr = (stderr + text).slice(0, 350); });
+      child.stdin.on('error', () => {});
+      child.on('error', reject);
+      child.on('close', (code, signal) => {
+        clearTimeout(timer);
+        resolve({ code, signal, stdout, stderr });
+      });
+      child.stdin.write(input);
     });
-    const missingMode = run({});
-    const nodeMode = run({ ELECTRON_RUN_AS_NODE: '1' });
-    const result = run => ({
-      code: run.status, signal: run.signal, error: run.error?.code,
-      stdout: run.stdout.slice(0, 350), stderr: run.stderr.slice(0, 350),
-    });
-    console.log(JSON.stringify({ missingMode: result(missingMode), nodeMode: result(nodeMode) }));
-    assert.notEqual(missingMode.status, 0);
-    assert.equal(nodeMode.status, 0);
-    assert.deepEqual(JSON.parse(nodeMode.stdout), { value: readFileSync(file, 'utf8') });
+    const missingMode = await run({});
+    const nodeMode = await run({ ELECTRON_RUN_AS_NODE: '1' });
+    console.log(JSON.stringify({ missingMode, nodeMode }));
+    assert.notEqual(missingMode.code, 0);
+    assert.equal(nodeMode.code, 0);
+    assert.deepEqual(JSON.parse(nodeMode.stdout), { id: 1, value: readFileSync(file, 'utf8') });
   } else {
     const Protected = protectedFileSystemClass(Local, { readPolicy: async () => policy, cordisUrl, fileSystemUrl });
     const fs = new Protected(ctx, { cwd: workspace, diffBasisMaxBytes: 65536 });

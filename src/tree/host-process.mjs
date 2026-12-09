@@ -100,6 +100,11 @@ export function confinedArgv({ policy, runDirectory, argv, kind = 'script', plat
     enforcement: 'full', platform, kind, runAsNode };
 }
 
+function confinedEnvironment(wrapped, runDirectory) {
+  return { PATH: '/usr/bin:/bin', HOME: runDirectory, TMPDIR: runDirectory, LANG: 'en_US.UTF-8', TZ: 'UTC',
+    ...(wrapped.runAsNode ? { ELECTRON_RUN_AS_NODE: '1' } : {}) };
+}
+
 export async function spawnConfined(wrapped, { cwd, runDirectory, signal, input, timeoutMs = 30000, outputLimit = 1048576, assertCurrent = () => {} }) {
   if (wrapped?.enforcement !== 'full') throw error('SANDBOX_UNAVAILABLE', 'Full enforcement required');
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 120000 ||
@@ -108,8 +113,7 @@ export async function spawnConfined(wrapped, { cwd, runDirectory, signal, input,
   return new Promise((resolveResult, reject) => {
     let size = 0, truncated = false, reason = null, spawnError, groupKilled = false; const captured = { stdout: [], stderr: [] };
     const child = spawn(wrapped.argv[0], wrapped.argv.slice(1), { cwd, detached: true,
-      env: { PATH: '/usr/bin:/bin', HOME: runDirectory, TMPDIR: runDirectory, LANG: 'en_US.UTF-8', TZ: 'UTC',
-        ...(wrapped.runAsNode ? { ELECTRON_RUN_AS_NODE: '1' } : {}) },
+      env: confinedEnvironment(wrapped, runDirectory),
       stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
     if (child.stdin) { child.stdin.on('error', () => {}); child.stdin.end(input); }
     const killGroup = () => {
@@ -171,6 +175,138 @@ export function protectedBashClass(Base, readPolicy) {
 }
 
 const fsMethods = new Set(['resolve', 'stat', 'lstat', 'readText', 'readBytes', 'readByteRange', 'listDir', 'writeText', 'editText', 'patchText', 'deleteFile', 'moveFile']);
+const filesystemLimit = 1048576;
+const filesystemTimeout = 30000;
+const filesystemWorkers = new Set();
+
+function stopFilesystemWorkers() {
+  for (const worker of filesystemWorkers) worker.stop(error('FS_SANDBOX_DENIED', 'Filesystem host exited'));
+}
+
+// Bound each line independently, including lines spread across reads. Buffer
+// bytes until the newline so split multibyte characters decode intact.
+function filesystemLines(onLine, onOverflow) {
+  let parts = [], size = 0;
+  return chunk => {
+    let offset = 0;
+    while (offset < chunk.length) {
+      const newline = chunk.indexOf(10, offset);
+      const part = chunk.subarray(offset, newline < 0 ? chunk.length : newline);
+      size += part.length;
+      if (size > filesystemLimit) { onOverflow(); return; }
+      if (part.length) parts.push(part);
+      if (newline < 0) return;
+      const line = Buffer.concat(parts, size).toString('utf8');
+      parts = []; size = 0; offset = newline + 1;
+      if (onLine(line) === false) return;
+    }
+  };
+}
+
+class FilesystemWorker {
+  #child;
+  #pending = new Map();
+  #nextId = 0;
+  #retired = false;
+  #failure;
+
+  constructor(wrapped, cwd, onClose) {
+    const child = this.#child = spawn(wrapped.argv[0], wrapped.argv.slice(1), {
+      cwd, detached: true, env: confinedEnvironment(wrapped, cwd), stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const failed = message => error('FS_SANDBOX_DENIED', message);
+    let stderr = '', stderrBytes = 0;
+    child.stdout.on('data', filesystemLines(line => {
+      if (this.#failure) return false;
+      let response;
+      try { response = JSON.parse(line); }
+      catch { this.stop(failed('Invalid filesystem worker response')); return false; }
+      const request = this.#pending.get(response?.id);
+      if (!request || (response.bytes !== undefined && typeof response.bytes !== 'string')) {
+        this.stop(failed('Unexpected filesystem worker response'));
+        return false;
+      }
+      this.#pending.delete(response.id);
+      clearTimeout(request.timer);
+      if (response.error) request.reject(error(response.error.code, response.error.message));
+      else request.resolve(response.bytes === undefined ? response.value : Uint8Array.from(Buffer.from(response.bytes, 'base64')));
+      if (!this.#pending.size) {
+        if (this.#retired) this.stop(failed('Filesystem worker retired'));
+        else this.#setReferenced(false);
+      }
+      return !this.#failure;
+    }, () => this.stop(failed('Filesystem response exceeded output limit'))));
+    child.stderr.on('data', chunk => {
+      stderrBytes += chunk.length;
+      if (stderrBytes > filesystemLimit) this.stop(failed('Filesystem worker exceeded stderr limit'));
+      else stderr += chunk.toString('utf8');
+    });
+    for (const pipe of [child.stdin, child.stdout, child.stderr]) {
+      pipe.on('error', cause => this.stop(failed(cause.message)));
+    }
+    child.on('error', cause => this.stop(failed(cause.message)));
+    child.once('exit', (code, signal) => this.stop(failed(stderr.trim() || `Filesystem worker exited (${signal ?? code})`)));
+    child.once('close', () => {
+      onClose(this);
+      filesystemWorkers.delete(this);
+      if (!filesystemWorkers.size) process.removeListener('exit', stopFilesystemWorkers);
+      for (const { reject, timer } of this.#pending.values()) {
+        clearTimeout(timer);
+        reject(this.#failure ?? failed('Filesystem worker closed'));
+      }
+      this.#pending.clear();
+    });
+    if (!filesystemWorkers.size) process.once('exit', stopFilesystemWorkers);
+    filesystemWorkers.add(this);
+    this.#setReferenced(false);
+  }
+
+  get active() { return !this.#failure && !this.#retired; }
+
+  #setReferenced(referenced) {
+    const method = referenced ? 'ref' : 'unref';
+    for (const handle of [this.#child, this.#child.stdin, this.#child.stdout, this.#child.stderr]) handle[method]();
+  }
+
+  stop(failure) {
+    if (this.#failure) return;
+    this.#failure = failure;
+    const { pid, stdin } = this.#child;
+    if (pid) {
+      try { process.kill(-pid, 'SIGKILL'); }
+      catch (cause) { if (cause.code !== 'ESRCH') this.#failure = cause; }
+    }
+    stdin.destroy();
+  }
+
+  retire() {
+    this.#retired = true;
+    if (!this.#pending.size) this.stop(error('FS_SANDBOX_DENIED', 'Filesystem worker retired'));
+  }
+
+  request(method, args) {
+    const id = ++this.#nextId;
+    const body = JSON.stringify({ id, method, args });
+    if (Buffer.byteLength(body) > filesystemLimit) throw error('INPUT_LIMIT', 'Filesystem request exceeds limit');
+    this.#setReferenced(true);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => this.stop(error('FS_SANDBOX_DENIED', 'Filesystem request timed out')), filesystemTimeout);
+      this.#pending.set(id, { resolve, reject, timer });
+      this.#child.stdin.write(body + '\n');
+    });
+  }
+}
+
+function waitForFileResult(result, signal) {
+  if (!signal) return result;
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener('abort', abort, { once: true });
+    if (signal.aborted) abort();
+    result.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
+}
+
 let mutationTail = Promise.resolve();
 /**
  * Actual DSH filesystem methods run behind the same kernel fence as commands.
@@ -178,39 +314,54 @@ let mutationTail = Promise.resolve();
  * after the check. The host provider's original atomic write/CAS code is reused.
  */
 export function protectedFileSystemClass(Base, { readPolicy, cordisUrl, fileSystemUrl }) {
+  const workerPath = fileURLToPath(import.meta.url);
+  const workers = new Set();
+  let current, currentScope, disposed = false;
   const remote = async (method, args, signal, sessionPolicy) => {
     signal?.throwIfAborted();
     const policy = await readPolicy(sessionPolicy);
-    const worker = fileURLToPath(import.meta.url);
-    const immutableRoots = [...new Set([...(policy.immutableRoots ?? []), dirname(worker), dirname(fileURLToPath(fileSystemUrl))])];
-    const wrapped = confinedArgv({ policy: { ...policy, immutableRoots }, kind: 'main', argv: [process.execPath, worker, '--tree-filesystem-worker'] });
-    const result = await spawnConfined(wrapped, { cwd: policy.workspace, runDirectory: policy.workspace, signal,
-      input: JSON.stringify({ method, args, cordisUrl, fileSystemUrl, cwd: policy.workspace }) });
-    if (result.code !== 0 || result.truncated) throw error('FS_SANDBOX_DENIED', result.stderr || 'Filesystem worker failed or exceeded output limit');
-    let response;
-    try { response = JSON.parse(result.stdout); } catch { throw error('FS_SANDBOX_DENIED', 'No complete filesystem worker receipt'); }
-    if (response.error) throw error(response.error.code, response.error.message);
-    return response.bytes ? Uint8Array.from(Buffer.from(response.bytes, 'base64')) : response.value;
+    signal?.throwIfAborted();
+    if (disposed) throw error('FS_SANDBOX_DENIED', 'Filesystem host is disposed');
+    const immutableRoots = [...new Set([...(policy.immutableRoots ?? []), dirname(workerPath), dirname(fileURLToPath(fileSystemUrl))])];
+    const wrapped = confinedArgv({ policy: { ...policy, immutableRoots }, kind: 'main',
+      argv: [process.execPath, workerPath, '--tree-filesystem-worker', cordisUrl, fileSystemUrl] });
+    const scope = JSON.stringify([policy.workspace, wrapped.argv, wrapped.runAsNode]);
+    if (currentScope !== scope || !current?.active) {
+      current?.retire();
+      current = new FilesystemWorker(wrapped, policy.workspace, worker => workers.delete(worker));
+      workers.add(current);
+      currentScope = scope;
+    }
+    return current.request(method, args);
   };
+  const read = (method, args, signal) => waitForFileResult(remote(method, args, signal), signal);
   const mutate = (method, args, signal, policy) => {
     const result = mutationTail.then(() => remote(method, args, signal, policy));
-    mutationTail = result.then(() => {}, () => {}); return result;
+    // A cancelled caller can leave a write in flight. Keep it in the queue
+    // until its receipt arrives or the worker exits.
+    mutationTail = result.then(() => {}, () => {});
+    return waitForFileResult(result, signal);
   };
   return class ProtectedFileSystem extends Base {
+    static closeWorker() {
+      disposed = true;
+      const failure = error('FS_SANDBOX_DENIED', 'Filesystem host is disposed');
+      for (const worker of workers) worker.stop(failure);
+    }
     get sandboxMode() { return 'workspace-write'; }
-    resolve(path, opts) { return remote('resolve', [path, { cwd: opts?.cwd }], opts?.signal); }
-    stat(target, signal) { return remote('stat', [target], signal); }
-    lstat(path, opts, signal) { return remote('lstat', [path, opts], signal); }
-    readText(target, signal) { return remote('readText', [target], signal); }
-    readBytes(target, signal, maxBytes) { return remote('readBytes', [target, null, maxBytes], signal); }
-    readByteRange(target, range, signal) { return remote('readByteRange', [target, range], signal); }
+    resolve(path, opts) { return read('resolve', [path, { cwd: opts?.cwd }], opts?.signal); }
+    stat(target, signal) { return read('stat', [target], signal); }
+    lstat(path, opts, signal) { return read('lstat', [path, opts], signal); }
+    readText(target, signal) { return read('readText', [target], signal); }
+    readBytes(target, signal, maxBytes) { return read('readBytes', [target, null, maxBytes], signal); }
+    readByteRange(target, range, signal) { return read('readByteRange', [target, range], signal); }
     async streamText(target, signal) {
       // Streaming retains the provider's exact UTF-8/binary contract; errors at
       // this bounded transport are explicit, never a successful truncation.
       const text = await this.readText(target, signal);
       return (async function* () { yield text; })();
     }
-    listDir(target, signal) { return remote('listDir', [target], signal); }
+    listDir(target, signal) { return read('listDir', [target], signal); }
     writeText(target, content, expected, signal, policy) { return mutate('writeText', [target, content, expected], signal, policy); }
     editText(target, edit, expected, signal, policy) { return mutate('editText', [target, edit, expected], signal, policy); }
     patchText(target, hunks, expected, signal, policy) { return mutate('patchText', [target, hunks, expected], signal, policy); }
@@ -221,20 +372,37 @@ export function protectedFileSystemClass(Base, { readPolicy, cordisUrl, fileSyst
 }
 
 if (process.argv[2] === '--tree-filesystem-worker' && resolve(process.argv[1] ?? '') === fileURLToPath(import.meta.url)) {
-  let body = '';
-  for await (const chunk of process.stdin) { body += chunk; if (Buffer.byteLength(body) > 1048576) throw error('INPUT_LIMIT', 'Filesystem request exceeds limit'); }
-  let ctx;
-  try {
-    const request = JSON.parse(body);
-    if (!fsMethods.has(request.method)) throw error('METHOD_INVALID', 'Unsupported filesystem operation');
-    const [{ Context }, { default: Local }] = await Promise.all([import(request.cordisUrl), import(request.fileSystemUrl)]);
-    ctx = new Context();
-    const fileSystem = new Local(ctx, { cwd: request.cwd, diffBasisMaxBytes: 65536 });
-    const args = request.args.map(value => value === null ? undefined : value);
-    const value = await fileSystem[request.method](...args);
-    process.stdout.write(JSON.stringify(value instanceof Uint8Array ? { bytes: Buffer.from(value).toString('base64') } : { value }));
-  } catch (e) { process.stdout.write(JSON.stringify({ error: { code: e.code ?? 'FS_WORKER_ERROR', message: e.message } })); }
-  finally { if (ctx) await ctx.fiber.dispose(); }
+  const [cordisUrl, fileSystemUrl] = process.argv.slice(3);
+  const [{ Context }, { default: Local }] = await Promise.all([import(cordisUrl), import(fileSystemUrl)]);
+  const cwd = process.cwd();
+  const serve = async ({ id, method, args }) => {
+    let response;
+    try {
+      if (!fsMethods.has(method)) throw error('METHOD_INVALID', 'Unsupported filesystem operation');
+      const ctx = new Context();
+      try {
+        const fileSystem = new Local(ctx, { cwd, diffBasisMaxBytes: 65536 });
+        const value = await fileSystem[method](...args.map(value => value === null ? undefined : value));
+        response = value instanceof Uint8Array ? { bytes: Buffer.from(value).toString('base64') } : { value };
+      } finally {
+        await ctx.fiber.dispose();
+      }
+    } catch (e) {
+      response = { error: { code: e.code ?? 'FS_WORKER_ERROR', message: e.message } };
+    }
+    let body = JSON.stringify({ id, ...response });
+    if (Buffer.byteLength(body) > filesystemLimit) {
+      body = JSON.stringify({ id, error: { code: 'FS_SANDBOX_DENIED', message: 'Filesystem response exceeded output limit' } });
+    }
+    process.stdout.write(body + '\n');
+  };
+  const onData = filesystemLines(line => {
+    // Each call gets a new provider context and can finish out of order.
+    void serve(JSON.parse(line));
+  }, () => { throw error('INPUT_LIMIT', 'Filesystem request exceeds limit'); });
+  process.stdin.on('data', onData);
+  // The parent owns this pipe. EOF also cleans up after abrupt host termination.
+  process.stdin.once('end', () => process.exit(0));
 }
 
 export function denyPrivatePath(path, policy) {
