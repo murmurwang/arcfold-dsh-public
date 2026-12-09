@@ -21,6 +21,7 @@ export async function apply(ctx, config) {
       const { default: Local } = await import('@deepseek-ai/dsh-fs-local');
       const Protected = protectedFileSystemClass(Local, { readPolicy: policy => runtime.hostPolicy(policy),
         cordisUrl: import.meta.resolve('@deepseek-ai/cordis'), fileSystemUrl: import.meta.resolve('@deepseek-ai/dsh-fs-local') });
+      owner.effect(() => () => Protected.closeWorker(), 'close protected filesystem workers');
       await owner.plugin(Protected, options); return;
     }
     if (component === 'shell') { await owner.plugin(protectedBashClass(Base.default, policy => runtime.hostPolicy(policy)), options); return; }
