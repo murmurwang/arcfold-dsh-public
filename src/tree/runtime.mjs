@@ -454,7 +454,7 @@ export class TreeRuntime {
     // input; subsequent tool/program steps reuse the existing logical turn.
     ctx.on('agent/pre-step', async (payload, next) => this.prepare(payload, await next()));
     ctx.on('llm/stream', (request, next) => {
-      if (request.sessionId !== sessionId) return next();
+      if (request.sessionId !== sessionId || this.answerReview.isRewrite(request)) return next();
       const runtime = this;
       return (async function* () {
         const job = runtime.owner.jobFor(sessionId), invocation = runtime.repo.list('tree_invocations', i => i.jobId === job.id).at(-1);
@@ -919,17 +919,22 @@ export async function installTreeRuntime(ctx, config, { legacyFilename } = {}) {
         for (const job of repo.list('tree_jobs', j => j.role && !nativeModel(j.modelConfig) && ['queued', 'prepared'].includes(j.status)))
           runtime.jobs.transition(job.id, 'cancelled', { error: { code: 'MODEL_ROUTE_UPGRADED', message: '模型通道已更新；保留旧任务原文，不自动重发。' } });
       });
-      ctx.on('llm/stream', (options, next) => runtime.owner.owns(options.sessionId)
-        ? runtime.answerReview.stream(options, () => runtime.owner.guardStream(options, () => nativeRecords.stream(options, next))) : next(), { prepend: true });
+      ctx.on('llm/stream', (options, next) => {
+        if (runtime.answerReview.rewriteIdentity(options) || !runtime.owner.owns(options.sessionId)) return next();
+        return runtime.answerReview.stream(options, () => runtime.owner.guardStream(options, () => nativeRecords.stream(options, next)));
+      }, { prepend: true });
       ctx.provide('arcfoldNativeModelRecords', Object.freeze({ summary: () => nativeRecords.summary() }));
     } else {
       transport = new DeepSeekTransport({ ledger, artifactDirectory: evidence, provider: 'deepseek-official', modelPolicies,
       endpoint: budget.endpoint, allowLocalTestEndpoint: budget.allowLocalTestEndpoint === true, timeoutMs: budget.timeoutMs,
-      requestIdentity: options => runtime.owner.identity(options), beforeDispatch: options => runtime.owner.assertRequest(options) });
+      requestIdentity: options => runtime.answerReview.rewriteIdentity(options) ?? runtime.owner.identity(options),
+      beforeDispatch: options => runtime.answerReview.rewriteIdentity(options) ?? runtime.owner.assertRequest(options) });
     await timing.step('transport-recover', () => transport.recover({ exclusive: true }));
     ctx.on('llm/stream', (options, next) => {
       if (!runtime.owner.owns(options.sessionId)) fail('MODEL_OWNER', 'New-tree profile refuses every unowned request');
-      transport.validateInput(options); return runtime.answerReview.stream(options, () => runtime.owner.guardStream(options, next));
+      transport.validateInput(options);
+      if (runtime.answerReview.rewriteIdentity(options)) return next();
+      return runtime.answerReview.stream(options, () => runtime.owner.guardStream(options, next));
     }, { prepend: true });
       ctx.provide('arcfoldDeepSeekTransport', Object.freeze({ summary: () => ledger.summary(), createTransport: options => transport.createTransport(options),
         configuration: Object.freeze({ provider: 'deepseek-official', endpoint: transport.endpoint, modelPolicies: transport.modelPolicies }) }));
