@@ -38,7 +38,7 @@ import { digest } from '../../../src/tree/contracts.mjs';
 
 /** Actual entry points. Default is synthetic loopback only. The explicit real
  * branch is restricted to the single authorized experiment and native guards. */
-export async function bootstrapFixture(t, script, { nativeHost = false, realExperiment = null, webOnly = false, webMainModel = null, desktop = false, nativeModels = false, beforeInstall = async () => {} } = {}) {
+export async function bootstrapFixture(t, script, { nativeHost = false, realExperiment = null, webOnly = false, webMainModel = null, desktop = false, nativeModels = false, mainEffort = 'off', beforeInstall = async () => {} } = {}) {
   assert.ok(!(webOnly && realExperiment), 'Real test budget and live website accounting are distinct');
   assert.ok(!(desktop && realExperiment), 'Desktop fixture is synthetic only');
   assert.equal(realExperiment, null, 'Public test fixtures support synthetic loopback only');
@@ -49,10 +49,12 @@ export async function bootstrapFixture(t, script, { nativeHost = false, realExpe
   const server = createServer((req, res) => { void (async () => {
     const parts = []; for await (const chunk of req) parts.push(chunk); const body = JSON.parse(Buffer.concat(parts));
     let input;
+    let rewrite;
     for (const message of body.messages) for (const block of message.content ?? []) if (block.type === 'text') {
-      try { const value = JSON.parse(block.text); if (value.jobId && value.role) input = value; } catch {}
+      try { const value = JSON.parse(block.text); if (value.jobId && value.role) input = value;
+        if (typeof value.draft === 'string' && Array.isArray(value.violations)) rewrite = value; } catch {}
     }
-    const row = { ordinal: requests.length + 1, role: input?.role ?? 'main', input, body, url: req.url }; requests.push(row);
+    const row = { ordinal: requests.length + 1, role: input?.role ?? 'main', input, rewrite, body, url: req.url }; requests.push(row);
     const result = await script(row, ctx.get('arcfoldTreeRuntime'));
     if (result?.httpError) { res.writeHead(result.httpError.status, { 'content-type': 'application/json', 'x-request-id': 'synthetic-bootstrap-' + row.ordinal }); res.end(JSON.stringify(result.httpError.body)); return; }
     res.writeHead(200, { 'content-type': 'text/event-stream', 'x-request-id': 'synthetic-bootstrap-' + row.ordinal }); res.end(sse(body, result));
@@ -112,7 +114,7 @@ export async function bootstrapFixture(t, script, { nativeHost = false, realExpe
     }
   }
   if (desktop) { config.adapter = 'desktop-private-v1'; config.followConversationModel = true; }
-  const initialModel = nativeModels ? { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: 'off' } : config.models.main;
+  const initialModel = nativeModels ? { provider: 'deepseek-official', model: 'deepseek-flash', reasoningEffort: mainEffort } : config.models.main;
   if (nativeModels) {
     delete config.models; delete config.budget; delete config.tokenCounter;
     Object.assign(config, { adapter: 'dsh-native-v1', followConversationModel: true,

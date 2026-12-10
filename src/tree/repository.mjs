@@ -226,6 +226,19 @@ export class TreeRepository {
       return settings;
     }).result;
   }
+  recordAnswerRewrite(jobId, changes) {
+    const job = this.get('tree_jobs', jobId), previous = job?.rewrite;
+    if (job?.role !== 'answer_review' || job.status !== 'committed' || job.validatedResult?.decision !== 'fail' ||
+        (changes.status === 'started' ? previous : previous?.status !== 'started'))
+      fail('ANSWER_REWRITE_RECORD', 'A validated violation can authorize only one rewrite');
+    const rewrite = { ...previous, ...changes, at: this.now() };
+    return this.command('recordAnswerRewrite', { requestId: digest([jobId, 'answer-rewrite', changes.status]),
+      input: { jobId, rewrite }, expected: { [recordKey('tree_jobs', jobId)]: job.revision } },
+    { kind: 'program', id: 'answer-rewrite' }, () => {
+      this.save('tree_jobs', { ...job, rewrite }, job.revision);
+      return rewrite;
+    }).result;
+  }
   meta() { return this.get('tree_meta', this.metaId); }
   rootId() { return this.meta().rootNodeId; }
   save(kind, record, expectedRevision = null) {

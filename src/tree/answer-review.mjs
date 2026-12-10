@@ -1,7 +1,8 @@
 import { addAbortListener } from 'node:events';
 import { canonicalJson, digest, fail, integer, recordedItemReads, shape, text } from './contracts.mjs';
 import { nativeModel } from './native-models.mjs';
-import { answerReviewPrompt } from './answer-review-prompt.mjs';
+import { TREE_TEST_SCOPE } from './experiment-budget.mjs';
+import { answerReviewPrompt, answerRewritePrompt } from './answer-review-prompt.mjs';
 
 const TIMEOUT_MS = 60_000;
 const DOCUMENT_BYTES = 32_000;
@@ -18,6 +19,20 @@ export function reviewModel(value) {
 const originalText = chunks => chunks.filter(chunk => chunk.type === 'block-end' && chunk.block.type === 'text')
   .map(chunk => chunk.block.text).join('\n');
 
+function completedText(chunks) {
+  return chunks.at(-1)?.type === 'finish' && chunks.at(-1).reason.kind === 'stop' &&
+    chunks.every(chunk => chunk.type !== 'block-end' || ['text', 'reasoning'].includes(chunk.block.type))
+    ? originalText(chunks) : '';
+}
+
+function lowerEffort(controls, model) {
+  const ranks = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+  const index = ranks.indexOf(controls.reasoningEffort);
+  if (index < 3) return controls;
+  const efforts = new Set(model.reasoning?.efforts.map(effort => effort.id));
+  return { ...controls, reasoningEffort: ranks.slice(2, index).findLast(effort => efforts.has(effort)) ?? controls.reasoningEffort };
+}
+
 export async function* reviewAnswerStream(stream, review, signal) {
   let buffering = true;
   const chunks = [];
@@ -33,10 +48,7 @@ export async function* reviewAnswerStream(stream, review, signal) {
     }
   }
   if (!buffering) return;
-  const terminal = chunks.at(-1);
-  const valid = terminal?.type === 'finish' && terminal.reason.kind === 'stop' &&
-    chunks.every(chunk => chunk.type !== 'block-end' || ['text', 'reasoning'].includes(chunk.block.type));
-  const draft = valid ? originalText(chunks) : '';
+  const draft = completedText(chunks);
   if (!draft.trim()) { yield* chunks; return; }
 
   signal?.throwIfAborted();
@@ -44,19 +56,13 @@ export async function* reviewAnswerStream(stream, review, signal) {
   signal?.throwIfAborted();
   if (answer === draft) { yield* chunks; return; }
 
-  // Keep the draft provider usage and reasoning. The provider replay envelope
-  // describes its original text, so only preserve it when that text survives.
-  const indexes = new Set(chunks.filter(chunk => chunk.type === 'block-end' && chunk.block.type === 'text').map(chunk => chunk.index));
-  const first = indexes.values().next().value;
-  for (const chunk of chunks) {
-    if (chunk.type === 'finish') yield { type: 'finish', reason: chunk.reason };
-    else if (!indexes.has(chunk.index)) yield chunk;
-    else if (chunk.type === 'block-start' && chunk.index === first) yield chunk;
-    else if (chunk.type === 'block-end' && chunk.index === first) {
-      yield { type: 'text-delta', index: first, text: answer };
-      yield { ...chunk, block: { ...chunk.block, text: answer } };
-    }
-  }
+  // Only the delivered text becomes the native assistant message. Replaying
+  // either provider envelope could reintroduce the private rewrite input.
+  for (const chunk of chunks) if (chunk.type === 'usage') yield chunk;
+  yield { type: 'block-start', blockType: 'text', index: 0 };
+  yield { type: 'text-delta', index: 0, text: answer };
+  yield { type: 'block-end', index: 0, block: { type: 'text', text: answer } };
+  yield { type: 'finish', reason: chunks.at(-1).reason };
 }
 
 function visibleConversation(messages) {
@@ -113,10 +119,12 @@ function withDeadline(signal, run) {
   signal.throwIfAborted();
   let listener;
   const interrupted = new Promise((_, reject) => { listener = addAbortListener(signal, () => reject(signal.reason)); });
-  return Promise.race([interrupted, run()]).finally(() => listener[Symbol.dispose]());
+  return Promise.race([interrupted, Promise.resolve().then(run)]).finally(() => listener[Symbol.dispose]());
 }
 
 export class AnswerReview {
+  #rewriteRequests = new WeakMap();
+
   constructor({ enabled, defaultModel, runtime, readDocument, catalog }) {
     Object.assign(this, { enabled, defaultModel, runtime, readDocument, catalog });
     this.replay = new Map();
@@ -179,17 +187,17 @@ export class AnswerReview {
     if (!agent || !entry?.settings.enabled || this.replay.has(sessionId)) return next();
     const main = this.runtime.mainJob(sessionId, entry.nativeTurn);
     if (!main) return next();
-    return reviewAnswerStream(next(), draft => this.revise(agent, request, main, entry.settings, draft), request.signal);
+    return reviewAnswerStream(next(), draft => this.review(agent, request, main, entry.settings, draft), request.signal);
   }
 
-  async revise(agent, request, main, settings, draft) {
+  async review(agent, request, main, settings, draft) {
     const { runtime } = this, sessionId = agent.session.id;
     if (agent.inbox.nextStep.some(message => message.source?.kind === 'user')) return draft;
     runtime.releaseMain(sessionId);
     const signal = AbortSignal.any([request.signal, runtime.shutdown.signal, AbortSignal.timeout(TIMEOUT_MS)].filter(Boolean));
     this.waiting.add(sessionId);
     try {
-      const answer = await withDeadline(signal, async () => {
+      const result = await withDeadline(signal, async () => {
         const snapshot = runtime.builder.capture(sessionId);
         // The job object captured before the draft is streamed predates the
         // provider invocation. Read the current immutable call identities.
@@ -223,15 +231,94 @@ export class AnswerReview {
             fail('ANSWER_REVIEW_USAGE', 'Answer review usage was not reported');
           runtime.jobs.assertCurrent(result);
           runtime.builder.assertCurrent(sessionId, snapshot);
-          return result.validatedResult.decision === 'revise' ? result.validatedResult.answer : draft;
+          return result;
         } finally { release(); }
       });
-      return answer;
+      if (result.validatedResult.decision === 'pass' || agent.inbox.nextStep.some(message => message.source?.kind === 'user')) return draft;
+      return await this.rewrite(agent, request, result, draft);
     } catch (error) {
       request.signal?.throwIfAborted();
       runtime.shutdown.signal.throwIfAborted();
       runtime.diagnostic('answer_review_fallback', { code: error.code ?? error.name, message: '对照未采用，已交付初稿。' }, { sessionId, turnId: main.trigger.turnId });
       return draft;
     } finally { this.waiting.delete(sessionId); }
+  }
+
+  isRewrite(request) { return this.#rewriteRequests.has(request.signal); }
+
+  rewriteIdentity(request) {
+    const entry = this.#rewriteRequests.get(request.signal);
+    if (!entry) return null;
+    request.signal.throwIfAborted();
+    const { options, job, identity, agent } = entry;
+    if (['sessionId', 'provider', 'model', 'reasoningEffort', 'maxTokens'].some(key => request[key] !== options[key]) ||
+        this.runtime.mainAgents.get(options.sessionId) !== agent ||
+        this.runtime.jobs.get(job.trigger.parentJobId).status !== 'submitted' ||
+        agent.inbox.nextStep.some(message => message.source?.kind === 'user'))
+      fail('ANSWER_REWRITE_SCOPE', 'Main request changed before answer rewrite');
+    this.runtime.jobs.assertCurrent(job);
+    return identity;
+  }
+
+  async rewrite(agent, request, job, draft) {
+    const { runtime } = this;
+    const signal = AbortSignal.any([request.signal, runtime.shutdown.signal, AbortSignal.timeout(TIMEOUT_MS)].filter(Boolean));
+    const release = await runtime.requestSlots.acquire(signal);
+    let started = false;
+    try {
+      return await withDeadline(signal, async () => {
+        const { provider, model, reasoningEffort, maxTokens, temperature, stop } = request;
+        const prepared = await runtime.host.llm.prepareCall({ provider, model, reasoningEffort, maxTokens, temperature, stop }, signal, lowerEffort);
+        if (prepared.config.provider !== provider || prepared.config.model !== model)
+          fail('ANSWER_REWRITE_MODEL', 'The original main model is no longer available');
+        const parent = runtime.owner.assertRequest(request);
+        const identity = { requestId: digest(['answer-rewrite', job.id]), metadata: { ...parent.metadata, answerRewriteOf: job.id } };
+        // This message travels only with the one-shot request. Do not append it
+        // to the native session or queue it as another turn.
+        const message = runtime.createUserMessage({ source: { kind: 'arcfold/answer-rewrite' }, content: [
+          { type: 'text', text: answerRewritePrompt },
+          { type: 'text', text: canonicalJson({ draft, violations: job.validatedResult.violations }) },
+        ] });
+        const options = Object.freeze({ ...request, ...prepared.config, signal, messages: Object.freeze([...request.messages, message]) });
+        const main = runtime.jobs.get(job.trigger.parentJobId);
+        if (!runtime.nativeModels && main.modelConfig.budgetScope === TREE_TEST_SCOPE) {
+          await runtime.owner.prepareInput?.(options);
+          const tokens = runtime.owner.inputTokenCount?.(options);
+          if (!Number.isSafeInteger(tokens) || tokens > (main.trigger.longContextTest ? 160000 : 128000))
+            fail('ANSWER_REWRITE_CAPACITY', 'Metered rewrite exceeded the verified input limit');
+        }
+        this.#rewriteRequests.set(signal, { options, job, identity, agent });
+        this.rewriteIdentity(options);
+        runtime.repo.recordAnswerRewrite(job.id, { status: 'started', requestId: identity.requestId, provider, model,
+          reasoningEffort: options.reasoningEffort ?? null });
+        started = true;
+
+        const chunks = [];
+        for await (const chunk of prepared.stream(options)) {
+          if (chunks.at(-1)?.type === 'finish' || chunk.type === 'block-start' && chunk.blockType === 'tool-call')
+            fail('ANSWER_REWRITE_PROTOCOL', 'Answer rewrite must return a single text response');
+          chunks.push(chunk);
+        }
+        this.rewriteIdentity(options);
+        runtime.owner.assertRequest(request);
+        if (!runtime.nativeModels && runtime.owner.ledgerLookup(identity.requestId)?.status !== 'settled')
+          fail('ANSWER_REWRITE_USAGE', 'Metered rewrite requires its own settled request receipt');
+        const answer = completedText(chunks);
+        if (!answer.trim()) fail('ANSWER_REWRITE_INCOMPLETE', 'No complete rewritten answer');
+        const usage = chunks.findLast(chunk => chunk.type === 'usage')?.usage ?? null;
+        runtime.repo.recordAnswerRewrite(job.id, { status: 'completed', answerHash: digest(answer), usage });
+        return answer;
+      });
+    } catch (error) {
+      const code = signal.reason?.name === 'TimeoutError' ? 'ANSWER_REWRITE_TIMEOUT' : error.code ?? error.name;
+      if (started) runtime.repo.recordAnswerRewrite(job.id, { status: 'fallback', code });
+      if (code === 'ANSWER_REWRITE_TIMEOUT') fail(code, 'Answer rewrite exceeded its deadline');
+      throw error;
+    } finally {
+      // Keep the live signal bound for any transport cleanup after the deadline.
+      // An aborted signal can no longer authorize dispatch.
+      if (!signal.aborted) this.#rewriteRequests.delete(signal);
+      release();
+    }
   }
 }

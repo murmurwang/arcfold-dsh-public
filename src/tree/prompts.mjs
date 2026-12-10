@@ -61,7 +61,10 @@ const fieldsWithExamples = Object.fromEntries(['facts', 'understandings', 'metho
 const exampleCheckpointSchema = { ...checkpointSchema, properties: { ...checkpointSchema.properties, ...fieldsWithExamples } };
 const checkpointOutputSchema = envelope => envelope?.learningExamples ? exampleCheckpointSchema :
   envelope?.signalFormat === MEASUREMENT_SIGNAL_FORMAT ? checkpointSchema : legacyCheckpointSchema;
-const answerReviewSchema = obj({ decision: en(['keep', 'revise']), answer: str(null, 1) });
+const answerReviewSchema = union(
+  obj({ decision: literal('pass') }),
+  obj({ decision: literal('fail'), violations: arr(obj({ itemId: str(512, 1), quote: str(null, 1), reason: str(null, 1) }), Number.MAX_SAFE_INTEGER, 1) }),
+);
 
 const expectation = obj({ category: en(CATEGORIES), change: en(['gone', 'less', 'more']), text: str(40, 1) });
 const understanding = obj({ content: str(2000, 1), source: en(['user_expressed', 'assistant_inferred', 'unknown']), sourceIds: sources });
@@ -225,8 +228,13 @@ export function validateOutput(role, output, envelope) {
   if (induction) validateInductionJudgments(value, envelope.understandings);
   if (reflection || induction) return value;
   if (role === 'answer_review') {
-    if (!value.answer.trim() || value.decision === 'revise' && !envelope.review?.items?.length)
-      fail('INVALID_OUTPUT', 'Answer review must provide a complete answer and may revise only against supplied items');
+    if (value.decision === 'fail') {
+      const ids = new Set(envelope.review.items.map(item => item.id));
+      for (const { itemId, quote, reason } of value.violations) {
+        if (!ids.has(itemId) || !quote.trim() || !envelope.review.draft.includes(quote) || !reason.trim())
+          fail('INVALID_OUTPUT', 'Answer review violations must cite a supplied item and verbatim draft text');
+      }
+    }
     return value;
   }
   references(schema, value, envelope);
