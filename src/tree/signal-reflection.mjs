@@ -111,7 +111,17 @@ export class SignalReflectionService {
     const key = digest(['signal-reflection', nodeId, cursors]), old = this.repo.get('tree_jobs', digest(['model_job', 'verification', key]));
     if (old && (old.status !== 'stale' || old.submittedAt || old.invocationIds.length)) return old;
     const path = this.repo.ancestors(nodeId), nodes = relatedGoals(this.repo, path), nodeIds = nodes.map(node => node.id);
-    const catalog = this.learning.catalog(nodeIds), candidateIds = new Set(catalog.map(row => row.id));
+    const catalog = this.learning.catalog(nodeIds).map(row => {
+      const previous = this.repo.get('tree_items', row.id).scopePromotion;
+      if (previous?.toNodeId !== row.nodeId) return row;
+      const from = this.repo.get('tree_nodes', previous.fromNodeId);
+      if (!from || from.deleted || from.parentId !== row.nodeId) return row;
+      if (!nodeIds.includes(from.id)) {
+        nodes.push({ id: from.id, name: from.name, parentId: from.parentId });
+        nodeIds.push(from.id);
+      }
+      return { ...row, previousScopeNodeId: from.id };
+    }), candidateIds = new Set(catalog.map(row => row.id));
     const turnsById = new Map(pending.map(row => [row.turnId, row.turn]));
     const turns = [...turnsById.values()].map(turn => {
       const material = this.experience.material(turn);

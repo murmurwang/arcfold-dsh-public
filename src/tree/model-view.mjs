@@ -68,7 +68,8 @@ export function modelView(input) {
       hasScripts: item.implementation.scripts.length > 0,
     }));
     return { ...pick(input, ['role', 'jobId', 'outputProtocol', 'nodes']),
-      trigger: { reason: input.trigger.reason }, understandings, methods };
+      trigger: { reason: input.trigger.reason }, understandings, methods,
+      ...(input.scopeCheck ? { scopeCheck: input.scopeCheck } : {}) };
   }
   if (input.role === 'verification' && input.outputProtocol === REFLECTION_PROTOCOL) {
     const candidates = new Map(input.catalog.map(item => [item.id, item.version]));

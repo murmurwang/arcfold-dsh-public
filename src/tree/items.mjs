@@ -1,5 +1,6 @@
 import { MEASUREMENT_LABEL_IDS } from './measurement-signals.mjs';
 import { randomUUID } from 'node:crypto';
+import { INDUCTION_PROTOCOL } from './induction-prompt.mjs';
 import { REFLECTION_PROTOCOL } from './reflection-prompt.mjs';
 import { array, canonicalJson, digest, fail, integer, oneOf, shape, text, validateLong, validateMethodLink, validateShort, validateSignalSubject, LEGACY_CATEGORIES } from './contracts.mjs';
 import { DomainService } from './tree.mjs';
@@ -8,6 +9,12 @@ const versionId = (id, version) => digest(['item_version', id, version]);
 const methodId = (id, version) => digest(['method', id, version]);
 const linkedFields = ({ servesItemId, extra }) => servesItemId ? { servesItemId, extra } : {};
 const METHOD_FIELDS = ['kind', 'short', 'long', 'hooks', 'scriptRequests', 'sourceRefs'];
+
+export function isScopePromotionCandidate(item, version, nodeId) {
+  return item?.nodeId === nodeId && ['understanding', 'method'].includes(item.kind) &&
+    item.lifecycle === 'active' && !item.stale && !item.userProtected && item.validation !== 'refuted' &&
+    !!version?.sourceRefs?.length && ['assistant_inferred', 'user_expressed'].includes(version.sourceKind);
+}
 
 function validateExpectation(effect, legacy) {
   if (effect == null && !legacy) return;
@@ -410,11 +417,30 @@ export class ItemService extends DomainService {
       // A verification transaction may change several items from the same
       // actual exposure. Its trusted adapter validates every snapshot before
       // any mutation and supplies those exact snapshots for this transaction.
+      // A scope promotion instead binds the frozen job's validated judgment,
+      // without pretending the item was exposed to the main model.
       // No command/model field can provide this authority.
       const reviewContext = this.context(), exposure = input.exposureId
         ? reviewContext.reviewExposure?.(input.exposureId) ?? this.repo.get('tree_exposures', input.exposureId) : null;
       const reflection = reviewContext.reflectionJob && this.repo.get('tree_jobs', reviewContext.reflectionJob);
-      if (reviewContext.reflectionJob) {
+      const promotion = reviewContext.scopePromotionJob && this.repo.get('tree_jobs', reviewContext.scopePromotionJob);
+      if (reviewContext.scopePromotionJob) {
+        const check = promotion?.input?.scopeCheck, old = this.version(item.id, item.activeVersion);
+        const frozen = promotion?.input?.knownItems.find(row => row.id === item.id);
+        if (reviewContext.actor.kind !== 'model' || reviewContext.actor.role !== 'consolidation' ||
+            promotion?.id !== reviewContext.actor.id || promotion?.status !== 'validated' ||
+            promotion.input.outputProtocol !== INDUCTION_PROTOCOL || !check || !check.itemIds.includes(item.id) ||
+            !['node_leave', 'node_complete'].includes(promotion.trigger.reason) ||
+            frozen?.version !== item.activeVersion || frozen.nodeId !== item.nodeId ||
+            input.operation !== 'promote' || input.windowId !== promotion.id || input.exposureId !== null ||
+            input.opportunityRefs?.length !== 0 || !isScopePromotionCandidate(item, old, check.nodeId) ||
+            input.toNodeId !== check.parentId || this.node(item.nodeId).parentId !== input.toNodeId ||
+            canonicalJson(input.sourceRefs) !== canonicalJson(old.sourceRefs) ||
+            !promotion.validatedResult.scope.some(row => row.itemId === item.id && row.promote &&
+              row.reason === input.reason && row.content === (input.replacement ?? null)))
+          fail('INDUCTION_SCOPE_AUTHORITY', 'Promotion requires a validated decision for this item and its immediate parent');
+        this.scoped(item.nodeId); this.scoped(input.toNodeId);
+      } else if (reviewContext.reflectionJob) {
         const candidate = reflection?.input?.catalog?.find(row => row.id === item.id);
         if (reviewContext.actor.role !== 'verification' || reflection?.id !== reviewContext.actor.id ||
             reflection?.status !== 'validated' || reflection?.input?.outputProtocol !== REFLECTION_PROTOCOL ||
@@ -431,8 +457,8 @@ export class ItemService extends DomainService {
       }
       this.refs(input.sourceRefs); this.refs(input.opportunityRefs, { required: false });
       if (item.userProtected && reviewContext.actor.kind !== 'user' && input.operation !== 'support') fail('USER_PROTECTED', 'A model cannot modify protected content');
-      if (!reflection && reviewContext.actor.kind === 'model' && !exposure.nodeIds.some(id => (reviewContext.nodeIds ?? []).includes(id))) fail('OUT_OF_SCOPE', 'Exposure is outside reviewer scope');
-      const allowedDestinations = reflection?.input.allowedIds.nodeIds ?? exposure.nodeIds;
+      if (!reflection && !promotion && reviewContext.actor.kind === 'model' && !exposure.nodeIds.some(id => (reviewContext.nodeIds ?? []).includes(id))) fail('OUT_OF_SCOPE', 'Exposure is outside reviewer scope');
+      const allowedDestinations = reflection?.input.allowedIds.nodeIds ?? promotion?.input.allowedIds.nodeIds ?? exposure.nodeIds;
       const result = input.opportunityRefs.length ? oneOf(input.result ?? 'unclear', ['met', 'not_met', 'unclear'], 'verification result') : 'unclear';
       const reviewId = digest(['review', item.id, input.version, input.windowId]);
       if ((item.reviews ?? []).some(r => r.id === reviewId)) return { itemId: item.id, duplicateWindow: true };
@@ -459,7 +485,24 @@ export class ItemService extends DomainService {
         if (input.operation === 'demote' && (input.toNodeId === item.nodeId || !chain.includes(input.toNodeId) || !this.repo.ancestors(input.toNodeId).some(n => n.id === item.nodeId))) fail('INVALID_DEMOTION', 'Demotion requires a recorded origin below current scope');
         if (input.operation === 'move' && !allowedDestinations.includes(input.toNodeId)) fail('OUT_OF_SCOPE', 'Move requires evidence in its target scope');
         updates = { ...updates, nodeId: input.toNodeId, validation: 'unverified', originChain: [...new Set([...chain, input.toNodeId])] };
-        for (const h of this.repo.list('tree_hooks', h => h.methodId === item.id && h.enabled)) this.replace('tree_hooks', h, { scopeNodeId: input.toNodeId });
+        if (promotion) {
+          updates.promotionReason = input.reason;
+          updates.scopePromotion = { fromNodeId: item.nodeId, toNodeId: input.toNodeId };
+          if (input.replacement !== undefined) {
+            if (item.kind !== 'understanding') fail('INDUCTION_SCOPE_REWRITE', 'Only an understanding can be rewritten during promotion');
+            text(input.replacement, 'replacement', 2000);
+            if (input.replacement !== this.version(item.id, item.activeVersion).content) {
+              const version = item.activeVersion + 1;
+              this.repo.save('tree_item_versions', { id: versionId(item.id, version), itemId: item.id, version,
+                content: input.replacement, sourceKind: 'assistant_inferred', sourceRefs: input.sourceRefs,
+                supersedes: item.activeVersion, reason: input.reason });
+              updates.activeVersion = version;
+            }
+          }
+        }
+        for (const h of this.repo.list('tree_hooks', h => h.methodId === item.id &&
+          (h.enabled || h.version === item.activeVersion)))
+          this.replace('tree_hooks', h, { scopeNodeId: input.toNodeId });
       } else if (['rewrite', 'harden', 'merge'].includes(input.operation)) {
         let merged = null;
         if (input.operation === 'merge') {
