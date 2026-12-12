@@ -38,11 +38,76 @@ test('S14 exclusions are visible; symlink/credential/unprotected targets refuse 
   await assert.rejects(preview(f, snapshot), { code: 'SNAPSHOT_UNCOVERED' }); assert.equal(f.repo.list('tree_snapshots').length, 1);
 });
 test('stable scan retries at most twice and never commits mixed file state', async t => {
-  const f = snapshotFixture(t); write(f, 'changing', 'start'); const scan = f.io.scan.bind(f.io); let scans = 0;
-  f.io.scan = async options => { const value = await scan(options); scans++; if (scans === 1) write(f, 'changing', 'stable'); return value; };
-  const snapshot = await f.snapshots.capture({ requestId: 'stabilizes', reason: 'main_turn' }); assert.equal(scans, 4); assert.equal(snapshot.manifest.files[0].sha256, (await scan({ copy: false })).manifest.files[0].sha256);
-  scans = 0; f.io.scan = async options => { const value = await scan(options); write(f, 'changing', 'continually ' + ++scans); return value; };
-  await assert.rejects(f.snapshots.capture({ requestId: 'busy', reason: 'main_turn' }), { code: 'SNAPSHOT_BUSY' }); assert.equal(scans, 4); assert.equal(f.repo.list('tree_snapshots').length, 1);
+  const f = snapshotFixture(t); write(f, 'changing', 'start');
+  const scan = f.io.scan.bind(f.io);
+  let attempts = 0, changed = true;
+  f.io.scan = async options => {
+    assert.equal(options.verify, true);
+    attempts++;
+    if (changed) throw Object.assign(new Error('Synthetic unstable workspace'), { code: 'SNAPSHOT_BUSY' });
+    return scan(options);
+  };
+  await assert.rejects(f.snapshots.capture({ requestId: 'busy', reason: 'main_turn' }), { code: 'SNAPSHOT_BUSY' });
+  assert.equal(attempts, 2);
+  assert.equal(f.repo.list('tree_snapshots').length, 0);
+  changed = false;
+  const snapshot = await f.snapshots.capture({ requestId: 'stable', reason: 'main_turn' });
+  assert.equal(attempts, 3);
+  assert.deepEqual(snapshot.manifest.files.map(row => row.path), ['changing']);
+});
+
+test('the fixed worker rejects a file changed between copying and checking', t => {
+  const f = snapshotFixture(t); write(f, 'changing', 'start');
+  const request = f.io.prepare('scan', { copy: true, verify: true });
+  const child = spawnSync(process.execPath, ['--input-type=module', '--eval', `
+    import fs from 'node:fs';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { join } from 'node:path';
+    const request = JSON.parse(process.argv[1]);
+    const readdir = fs.readdirSync;
+    let scans = 0;
+    fs.readdirSync = function (path, ...args) {
+      if (path === request.workspace && ++scans === 2) fs.writeFileSync(join(path, 'changing'), 'updated');
+      return readdir.call(this, path, ...args);
+    };
+    syncBuiltinESMExports();
+    const worker = process.argv[2];
+    process.argv.splice(1, Infinity, worker, '--input', join(request.runDirectory, 'input.json'));
+    await import(worker);
+  `, JSON.stringify(request), join(request.runDirectory, 'worker.mjs')], {
+    encoding: 'utf8', cwd: f.workspace, timeout: 10000,
+    env: { PATH: '/usr/bin:/bin' },
+  });
+  assert.equal(child.status, 1, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout), { ok: false,
+    error: { code: 'SNAPSHOT_BUSY', message: 'Workspace changed between capture and verification' } });
+  assert.equal(read(f, 'changing'), 'updated');
+});
+
+test('a combined scan timeout falls back to two separately bounded scans', async t => {
+  const f = snapshotFixture(t); write(f, 'file', 'original');
+  const execute = f.io.execute.bind(f.io), requests = [];
+  f.io.execute = (request, options) => {
+    requests.push([request.copy, request.verify]);
+    return request.verify ? { code: null, reason: 'timeout' } : execute(request, options);
+  };
+  const snapshot = await f.snapshots.capture({ requestId: 'slow', reason: 'main_turn' });
+  assert.deepEqual(requests, [[true, true], [true, false], [false, false]]);
+  assert.deepEqual(snapshot.manifest.files.map(row => row.path), ['file']);
+});
+
+test('cancellation after scanning does not record a snapshot', async t => {
+  const f = snapshotFixture(t), controller = new AbortController();
+  write(f, 'file', 'original');
+  const execute = f.io.execute.bind(f.io);
+  f.io.execute = async (request, options) => {
+    const result = await execute(request, options);
+    controller.abort();
+    return result;
+  };
+  await assert.rejects(f.snapshots.capture({ requestId: 'cancelled', reason: 'main_turn', signal: controller.signal }),
+    { name: 'AbortError' });
+  assert.equal(f.repo.list('tree_snapshots').length, 0);
 });
 test('workspace device/inode replacement and shared cross-session lock refuse conflicting work', async t => {
   const f = snapshotFixture(t), other = new SnapshotService(f.options);

@@ -38,11 +38,13 @@ import { digest } from '../../../src/tree/contracts.mjs';
 
 /** Actual entry points. Default is synthetic loopback only. The explicit real
  * branch is restricted to the single authorized experiment and native guards. */
-export async function bootstrapFixture(t, script, { nativeHost = false, realExperiment = null, webOnly = false, webMainModel = null, desktop = false, nativeModels = false, mainEffort = 'off', beforeInstall = async () => {} } = {}) {
+export async function bootstrapFixture(t, script, { nativeHost = false, realExperiment = null, webOnly = false, webMainModel = null, desktop = false, nativeModels = false, mainEffort = 'off', fixtureRoot = null, beforeInstall = async () => {} } = {}) {
   assert.ok(!(webOnly && realExperiment), 'Real test budget and live website accounting are distinct');
   assert.ok(!(desktop && realExperiment), 'Desktop fixture is synthetic only');
   assert.equal(realExperiment, null, 'Public test fixtures support synthetic loopback only');
-  const root = realExperiment?.resumeRoot ? realpathSync(realExperiment.resumeRoot) : realpathSync(mkdtempSync(join(realExperiment?.workspaceParent ?? tmpdir(), 'tree-bootstrap-'))), ctx = new Context(); ctx.baseUrl = import.meta.url;
+  const existing = fixtureRoot ?? realExperiment?.resumeRoot;
+  const root = realpathSync(existing ?? mkdtempSync(join(realExperiment?.workspaceParent ?? tmpdir(), 'tree-bootstrap-')));
+  const ctx = new Context(); ctx.baseUrl = import.meta.url;
   const workspace = join(root, 'workspace'), privateRoot = realExperiment?.root ?? join(root, 'private'), runtimeRoot = join(root, 'processes');
   for (const path of [workspace, privateRoot, runtimeRoot]) mkdirSync(path, { recursive: true });
   const requests = [], handles = [];
