@@ -22,10 +22,10 @@ function fixture(t) {
     assert.equal(f.complete(f.learning.enqueue(turn.id, nodeId), checkpointResult()).status, 'committed');
     return turn;
   }
-  function claim(nodeId, content, { refs = [f.ref], kind = 'understanding', protectedItem = false } = {}) {
+  function claim(nodeId, content, { refs = [f.ref], kind = 'understanding', protectedItem = false, source = 'user_expressed' } = {}) {
     if (protectedItem) f.asUser(); else f.asModel('learning', [nodeId]);
     const partition = kind === 'understanding' ? 'understandings' : 'facts';
-    return items.commitProposal(f.cmd({ nodeId, [partition]: [{ content, source: 'user_expressed', sourceRefs: refs }] }))
+    return items.commitProposal(f.cmd({ nodeId, [partition]: [{ content, source, sourceRefs: refs }] }))
       .result[partition].itemIds[0];
   }
   function legacyMethod(nodeId, action, hooks = []) {
@@ -53,6 +53,153 @@ const principle = (sourceIds, content = '他需要先核对已有资料，才能
 const judgment = (itemId, inducible) => ({ itemId, inducible,
   reason: inducible ? '当时的要求能从该理由推出。' : '背后的理由推不出这个具体安排。' });
 
+const scopeDecision = (itemId, promote = false, content = null) =>
+  ({ itemId, promote, content, reason: promote ? '上一层下面的其他事情也需要。' : '只用于当前事情。' });
+
+test('completion promotes a rewritten understanding atomically, persists a keep reason and diagnoses an omitted item', async t => {
+  const f = fixture(t), parent = f.seedGoal('撰写申请材料'), child = f.seedGoal('写项目文章', parent), sibling = f.seedGoal('写个人文章', parent);
+  const { userSourceRefs } = await f.learn(child);
+  const original = '这篇项目文章开头要交代背景，但已有导语时不重复。';
+  const revised = '申请文章开头要交代背景，但已有导语时不重复。';
+  const moved = f.claim(child, original, { refs: userSourceRefs });
+  const kept = f.claim(child, '只在这篇项目文章里用案例甲。');
+  const omitted = f.claim(child, '项目文章里的术语用原拼写。');
+  const parentOnly = f.claim(parent, '此条挂在申请材料本身。');
+  f.asUser(); f.tree.setStatus(f.cmd({ nodeId: child, status: 'completed', sourceRefs: [] }, f.expected('tree_nodes', child)));
+  const job = f.induction.enqueue(f.plan(child, 'node_complete'));
+  const check = modelView(job.input).scopeCheck;
+  assert.equal(check.nodeId, child);
+  assert.equal(check.parentId, parent);
+  assert.deepEqual(new Set(check.itemIds), new Set([moved, kept, omitted]));
+  assert.ok(!check.itemIds.includes(parentOnly));
+  const { scope: ignored, ...withoutScope } = inductionResult(job.input);
+  assert.deepEqual(validateOutput('consolidation', withoutScope, job.input).scope, []);
+  const output = [scopeDecision(moved, true, revised), scopeDecision(kept)];
+  const result = f.commit(job, inductionResult(job.input, { scope: output })).resultRef;
+  assert.deepEqual(result.scope, [{ ...output[0], nodeId: parent }, { ...output[1], nodeId: child }]);
+  assert.deepEqual(result.rejected.map(({ code, jobId, itemId }) => ({ code, jobId, itemId })),
+    [{ code: 'INDUCTION_SCOPE_MISSING', jobId: job.id, itemId: omitted }]);
+  const item = f.items.item(moved);
+  assert.equal(item.nodeId, parent);
+  assert.equal(item.activeVersion, 2);
+  assert.equal(item.validation, 'unverified');
+  assert.deepEqual(item.originChain, [child, parent]);
+  assert.deepEqual(item.scopePromotion, { fromNodeId: child, toNodeId: parent });
+  assert.equal(item.promotionReason, output[0].reason);
+  assert.equal(f.items.version(moved, 1).content, original);
+  assert.equal(f.items.version(moved, 2).content, revised);
+  assert.deepEqual(f.items.version(moved, 2).sourceRefs, userSourceRefs);
+  assert.equal(f.items.item(kept).nodeId, child);
+  assert.equal(f.items.item(omitted).nodeId, child);
+  for (const nodeId of [parent, sibling]) {
+    const input = f.builder.build([nodeId], 'main');
+    assert.ok(input.itemVersions.some(row => row.itemId === moved && row.version === 2));
+    assert.ok(input.segments.find(segment => segment.nodeId === parent).text.includes(revised));
+    assert.ok(!input.itemVersions.some(row => row.itemId === kept || row.itemId === omitted));
+  }
+});
+
+test('a departure promotion rejects non-parent destinations, user-protected items and unknown sources', async t => {
+  const f = fixture(t), root = f.repo.rootId(), parent = f.seedGoal('合成上级'), child = f.seedGoal('合成子事', parent);
+  await f.learn(child);
+  const eligible = f.claim(child, '可移动的理解。');
+  const protectedItem = f.claim(child, '用户写的理解。', { protectedItem: true });
+  const unknown = f.claim(child, '来源不明的理解。', { source: 'unknown' });
+  const job = f.induction.enqueue(f.plan(child, 'node_leave'));
+  const output = [scopeDecision(eligible, true), scopeDecision(protectedItem, true), scopeDecision(unknown, true)];
+  assert.deepEqual(job.input.scopeCheck.itemIds, [eligible]);
+  const augmented = inductionResult(job.input, { scope: [{ ...output[0], toNodeId: root }] });
+  assert.throws(() => validateOutput('consolidation', augmented, job.input), { code: 'INVALID_OUTPUT' });
+  const validated = f.receive(job, inductionResult(job.input, { scope: output }));
+  assert.equal(validated.status, 'validated');
+  const items = new ItemService({ repository: f.repo, resolveSource: f.resolveSource, context: () => ({
+    actor: { kind: 'model', id: job.id, role: 'consolidation' }, nodeIds: job.input.allowedIds.nodeIds, scopePromotionJob: job.id,
+  }) });
+  assert.throws(() => items.review(f.cmd({ itemId: eligible, version: 1, operation: 'promote', toNodeId: root,
+    windowId: job.id, reason: output[0].reason, exposureId: null, sourceRefs: [f.ref], opportunityRefs: [] }, f.expected('tree_items', eligible))),
+  { code: 'INDUCTION_SCOPE_AUTHORITY' });
+  const { resultRef } = f.jobs.commit(job.id, (result, context) => f.induction.applyResult(result, context));
+  assert.deepEqual(resultRef.rejected.map(row => row.code), ['INDUCTION_SCOPE_ITEM', 'INDUCTION_SCOPE_ITEM']);
+  assert.deepEqual(resultRef.scope, [{ ...output[0], nodeId: parent }]);
+  assert.equal(f.items.item(eligible).activeVersion, 1, 'a pure move does not rewrite the original');
+  for (const id of [protectedItem, unknown]) assert.equal(f.items.item(id).nodeId, child);
+});
+
+test('a method moves unchanged with its active and manually disabled hooks, while scope rewrites cannot change a method', async t => {
+  const f = fixture(t), parent = f.seedGoal('上级'), child = f.seedGoal('当前事', parent);
+  await f.learn(child);
+  const hooks = [{ moment: 'user_message', conditions: [], action: 'add_context', message: '核对资料' },
+    { moment: 'turn_end', conditions: [], action: 'remind_user', message: '列出结果' }];
+  const id = f.legacyMethod(child, '先核对已有资料', hooks);
+  const wrong = f.legacyMethod(child, '用当前方法核对', []);
+  const original = f.items.version(id, 1);
+  const disabled = f.repo.list('tree_hooks', row => row.methodId === id).find(row => row.moment === 'turn_end');
+  f.repo.transaction(() => f.repo.save('tree_hooks', { ...disabled, enabled: false, manuallyDisabled: true }, disabled.revision));
+  const job = f.induction.enqueue(f.plan(child, 'node_leave'));
+  const result = f.commit(job, inductionResult(job.input, { scope: [scopeDecision(id, true), scopeDecision(wrong, true, '不能改')] })).resultRef;
+  assert.equal(result.rejected[0].code, 'INDUCTION_SCOPE_REWRITE');
+  assert.equal(f.items.item(wrong).nodeId, child);
+  assert.equal(f.items.item(id).nodeId, parent);
+  assert.equal(f.items.item(id).activeVersion, 1);
+  assert.deepEqual(f.items.version(id, 1), original);
+  assert.deepEqual(f.repo.list('tree_hooks', row => row.methodId === id).map(row => [row.scopeNodeId, row.enabled]).sort((a, b) => Number(a[1]) - Number(b[1])),
+    [[parent, false], [parent, true]]);
+});
+
+test('successful merge and principle source items are not promoted again in the same job', async t => {
+  const f = fixture(t), parent = f.seedGoal('上级'), child = f.seedGoal('当前事', parent);
+  await f.learn(child);
+  const [keep, duplicate, first, second] = ['重复安排', '同一重复安排', '条目甲', '条目乙'].map(content => f.claim(child, content));
+  const job = f.induction.enqueue(f.plan(child, 'node_leave'));
+  const result = f.commit(job, inductionResult(job.input, {
+    judgments: [judgment(keep, false), judgment(duplicate, false), judgment(first, true), judgment(second, true)],
+    merges: [{ keepId: keep, mergeIds: [duplicate], reason: '同义。' }],
+    principles: [principle([first, second])],
+    scope: [keep, duplicate, first, second].map(id => scopeDecision(id, true)),
+  })).resultRef;
+  assert.equal(result.merges.length, 1);
+  assert.equal(result.principles.length, 1);
+  assert.deepEqual(result.scope, []);
+  assert.deepEqual(result.rejected, []);
+  assert.equal(f.items.item(keep).nodeId, child);
+  assert.equal(f.items.item(duplicate).lifecycle, 'withdrawn');
+  assert.equal(f.items.item(first).lifecycle, 'subsumed');
+  assert.equal(f.items.item(second).lifecycle, 'subsumed');
+});
+
+test('a failure saving the move cannot leave a rewritten version behind', async t => {
+  const f = fixture(t), child = f.seedGoal('当前事', f.seedGoal('上级'));
+  await f.learn(child);
+  const id = f.claim(child, '旧内容。');
+  const job = f.induction.enqueue(f.plan(child, 'node_leave'));
+  const save = f.repo.save.bind(f.repo);
+  f.repo.save = (kind, row, ...args) => {
+    if (kind === 'tree_items' && row.id === id && row.activeVersion === 2) {
+      assert.equal(f.items.version(id, 2).content, '新内容。');
+      throw Object.assign(new Error('Injected move failure'), { code: 'SYNTHETIC_FAILURE' });
+    }
+    return save(kind, row, ...args);
+  };
+  const { resultRef } = f.commit(job, inductionResult(job.input, { scope: [scopeDecision(id, true, '新内容。')] }));
+  assert.equal(resultRef.rejected[0].code, 'SYNTHETIC_FAILURE');
+  assert.equal(f.items.item(id).nodeId, child);
+  assert.equal(f.items.item(id).activeVersion, 1);
+  assert.throws(() => f.items.version(id, 2), { code: 'ITEM_VERSION_NOT_FOUND' });
+});
+
+test('a root departure has no scope judgments', async t => {
+  const f = fixture(t), root = f.repo.rootId();
+  const id = f.claim(root, '根目标的条目。');
+  await f.learn(root);
+  const job = f.induction.enqueue(f.plan(root, 'node_leave'));
+  assert.equal(modelView(job.input).scopeCheck, undefined);
+  assert.throws(() => validateOutput('consolidation', inductionResult(job.input, { scope: [scopeDecision(id, true)] }), job.input),
+    { code: 'INVALID_OUTPUT' });
+  const { resultRef } = f.commit(job);
+  assert.deepEqual(resultRef.scope, []);
+  assert.deepEqual(resultRef.rejected, []);
+});
+
 test('lowest common goal uses the actual ancestry, including a source goal that is itself the parent', t => {
   const f = fixture(t), root = f.repo.rootId(), parent = f.seedGoal('合成上层'), a = f.seedGoal('甲', parent), b = f.seedGoal('乙', parent);
   assert.equal(lowestCommonGoal(f.repo, [a, b]), parent);
@@ -74,7 +221,7 @@ test('induction keeps concrete and protected items and records a shared reason a
   assert.ok(!f.builder.build([b], 'main').itemVersions.some(row => row.itemId === ids[0]));
   const job = f.induction.enqueue(f.plan(a, 'node_complete'));
   assert.ok(job.input.understandings.some(item => item.nodeId === a && item.id === ids[2]), 'completed goals remain induction candidates');
-  assert.equal(job.prompt.version, 'arcfold.tree.consolidation/7.0.0');
+  assert.equal(job.prompt.version, 'arcfold.tree.consolidation/7.1.0');
   assert.deepEqual(modelView(job.input).trigger, { reason: 'node_complete' });
   assert.doesNotMatch(JSON.stringify(modelView(job.input)), /sourceRefs|"ref"|甲：原件需要校对/);
   const sources = [ids[0], ids[1], ids[3]];
@@ -238,7 +385,7 @@ test('legacy frozen induction cannot write with the new rules, and unsent work c
   f.jobs.transition(job.id, 'stale', { error: { code: 'JOB_STALE' } });
   const updated = f.induction.enqueue(plan);
   assert.equal(updated.id, job.id);
-  assert.equal(updated.prompt.version, 'arcfold.tree.consolidation/7.0.0');
+  assert.equal(updated.prompt.version, 'arcfold.tree.consolidation/7.1.0');
   assert.equal(f.commit(updated).status, 'committed');
 });
 
@@ -275,7 +422,10 @@ test('budget requires over six thousand mounted characters and tracks one-fifth 
   const job = f.induction.enqueue(plan);
   assert.equal(f.induction.active(own), true);
   assert.equal(f.induction.active(parent), true);
-  f.commit(job);
+  assert.equal(modelView(job.input).scopeCheck, undefined);
+  assert.throws(() => validateOutput('consolidation', inductionResult(job.input, { scope: [scopeDecision(job.input.understandings[0].id)] }), job.input),
+    { code: 'INVALID_OUTPUT' });
+  assert.deepEqual(f.commit(job).resultRef.scope, []);
   assert.equal(f.repo.get('tree_nodes', own).inductionBudget[plan.pathKey], 6600);
   for (let i = 0; i < 2; i++) f.claim(own, String(i) + '新'.repeat(650));
   await f.learn(own);

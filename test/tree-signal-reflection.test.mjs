@@ -177,6 +177,26 @@ for (const op of ['write', 'rewrite', 'move', 'withdraw', 'mark_changed', 'resto
   });
 }
 
+test('after widening a scope, reflection can move it back even from a deeper sibling', async t => {
+  const f = setup(t), root = f.repo.rootId(), origin = f.seedGoal('原先的事');
+  const middle = f.seedGoal('其他分支', f.node), deep = f.seedGoal('其他分支下的工作', middle);
+  const id = f.claim(origin), item = f.items.item(id);
+  f.repo.transaction(() => f.repo.save('tree_items', { ...item, nodeId: root, originChain: [origin, root],
+    scopePromotion: { fromNodeId: origin, toNodeId: root } }, item.revision));
+  const mounted = [{ itemId: id, version: 1 }];
+  f.service.appearances = () => ({ pathNodeIds: [root, f.node, middle, deep], exposureIds: [],
+    visibleItemVersions: mounted, fullItemVersions: mounted, truncatedItemVersions: [], readItemVersions: [] });
+  await f.signal('used_out_of_scope', deep); await f.signal('used_out_of_scope', deep);
+  const job = f.service.enqueue(deep), [first] = job.input.signals;
+  assert.ok(job.input.allowedIds.nodeIds.includes(origin));
+  assert.equal(modelView(job.input).catalog.find(row => row.id === id).previousScopeNodeId, origin);
+  const { resultRef } = f.commit(job, { ...omitted, attributions: job.input.signals.map(row => attr(row, id, false)),
+    fixes: [fix(first, first.sourceId, 'move', id, { toNodeId: origin })] });
+  assert.deepEqual(resultRef.rejected, []);
+  assert.equal(f.items.item(id).nodeId, origin);
+  assert.equal(f.items.item(id).validation, 'unverified');
+});
+
 test('a rejected repair leaves protected, unsupported and outside-scope targets intact and lets valid siblings commit', async t => {
   const f = setup(t), root = f.repo.rootId(), protectedId = f.claim(f.node), factId = f.claim(f.node, 'fact'), remoteId = f.claim(f.seedGoal('待挪目标'));
   f.asUser();

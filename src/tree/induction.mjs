@@ -1,9 +1,10 @@
 import { canonicalJson, digest, fail } from './contracts.mjs';
-import { ItemService } from './items.mjs';
+import { isScopePromotionCandidate, ItemService } from './items.mjs';
 import { relatedGoals } from './signal-reflection.mjs';
 import { INDUCTION_PROTOCOL } from './induction-prompt.mjs';
 
 export const INDUCTION_BUDGET_CHARS = 6000;
+const departureReasons = ['node_complete', 'node_leave'];
 const terminal = new Set(['committed', 'failed', 'invalid_output', 'stale', 'cancelled']);
 const versionKey = (id, version) => digest(['item_version', id, version]);
 const unique = values => [...new Map(values.map(value => [canonicalJson(value), value])).values()];
@@ -67,10 +68,13 @@ export class InductionService {
     const turn = this.repo.get('tree_turns', turnId);
     if (turn?.status !== 'settled' || !turn.nodeIds.includes(pathNodeId)) fail('JOB_STALE', 'Induction requires this goal’s learned turn');
     const understandings = [], methods = [], refs = [], revisions = { ['tree_turns:' + turnId]: turn.revision };
+    const parentId = departureReasons.includes(reason) && nodeId === pathNodeId ? path.at(-2)?.id : null;
+    const itemIds = [];
     for (const item of records) {
       const row = this.repo.get('tree_items', item.id), version = this.repo.get('tree_item_versions', versionKey(item.id, item.version));
       revisions['tree_items:' + item.id] = row.revision;
       refs.push(...version.sourceRefs);
+      if (parentId && isScopePromotionCandidate(row, version, nodeId)) itemIds.push(item.id);
       if (item.kind === 'understanding') {
         const chars = [...version.content];
         understandings.push({ ...item, content: chars.slice(0, 600).join(''), truncated: chars.length > 600,
@@ -84,7 +88,8 @@ export class InductionService {
     const input = { role: 'consolidation', outputProtocol: INDUCTION_PROTOCOL, scope, nodes, understandings, methods, sources: unique(refs).map(ref => ({ ref })),
       knownItems: records.map(({ id, version, kind, nodeId }) => ({ id, version, kind, nodeId })),
       allowedIds: { nodeIds: ids, subjectIds: records.map(item => item.id), fileIds: [] }, changeReceipts: [],
-      induction: { pathNodeId, turnId, reason, pathKey, pathChars } };
+      induction: { pathNodeId, turnId, reason, pathKey, pathChars },
+      ...(parentId ? { scopeCheck: { nodeId, parentId, itemIds } } : {}) };
     return this.jobs.enqueue({ role: 'consolidation', key, nodeIds: [nodeId], input, revisionSet: revisions,
       config: this.config('consolidation', { turnId, nodeIds: [nodeId] }),
       trigger: { kind: 'induction', reason, pathNodeId, producerRole: 'program', modelSourceTurnId: turnId } });
@@ -95,7 +100,7 @@ export class InductionService {
     const { induction } = job.input, [nodeId] = job.nodeIds;
     const actor = { kind: 'model', id: job.id, role: 'consolidation' };
     const service = new ItemService({ repository: this.repo, resolveSource: this.resolveSource,
-      context: () => ({ actor, nodeIds: job.input.allowedIds.nodeIds }) });
+      context: () => ({ actor, nodeIds: job.input.allowedIds.nodeIds, scopePromotionJob: job.id }) });
     const allowed = new Map([...job.input.understandings, ...job.input.methods].map(row => [row.id, row]));
     // Frozen revisions bind the original node. A preceding merge in this
     // transaction may have moved the survivor to its common goal.
@@ -114,14 +119,14 @@ export class InductionService {
     };
     return this.repo.command('applyInduction', { requestId, expected: job.inputRevisionSet,
       input: { jobId: job.id, nodeId, sourceRefs: job.input.sources.map(row => row.ref) } }, actor, () => {
-      const merges = [], principles = [], rejected = [];
+      const merges = [], principles = [], scope = [], rejected = [], placed = new Set();
       // An omitted judgment is ineligible for this run, even if its merge fails.
       const inducible = new Set(output.judgments.filter(row => row.inducible).map(row => row.itemId));
       const mergedRefs = new Map();
       const refs = original => mergedRefs.get(original.item.id) ?? original.snapshot.sourceRefs;
-      const record = (partition, index, error) => {
+      const record = (partition, index, error, detail = {}) => {
         if (!(error instanceof Error) || typeof error.code !== 'string') throw error;
-        rejected.push({ partition, index, code: error.code, message: error.message });
+        rejected.push({ partition, index, code: error.code, message: error.message, ...detail });
       };
       for (const [index, row] of output.merges.entries()) {
         const { keepId, mergeIds, reason } = row;
@@ -146,6 +151,7 @@ export class InductionService {
             return { result: { keepId, mergeIds, nodeId: target, reason }, sourceRefs };
           });
           merges.push(result);
+          for (const id of [keepId, ...mergeIds]) placed.add(id);
           mergedRefs.set(keepId, sourceRefs);
           // Preserve concrete arrangements when any merged source lacks a positive judgment.
           if (mergeIds.some(id => !inducible.has(id))) inducible.delete(keepId);
@@ -176,13 +182,44 @@ export class InductionService {
             return { itemId: item.id, nodeId: target, ...evidence };
           });
           principles.push(result);
+          for (const id of row.sourceIds) placed.add(id);
         } catch (error) { record('principles', index, error); }
       }
+      const check = job.input.scopeCheck;
+      const pending = new Set(check?.itemIds.filter(id => !placed.has(id)) ?? []);
+      const judgmentCounts = new Map();
+      for (const { itemId } of output.scope) judgmentCounts.set(itemId, (judgmentCounts.get(itemId) ?? 0) + 1);
+      for (const [index, row] of output.scope.entries()) {
+        const { itemId, promote, content, reason } = row;
+        if (placed.has(itemId)) continue;
+        try {
+          if (!pending.has(itemId) || judgmentCounts.get(itemId) !== 1 || !reason.trim())
+            fail('INDUCTION_SCOPE_ITEM', 'Scope decisions require one nonempty reason for each eligible item');
+          const { item, snapshot } = current(itemId);
+          const version = service.version(itemId, item.activeVersion);
+          if (!isScopePromotionCandidate(item, version, check.nodeId))
+            fail('INDUCTION_SCOPE_ITEM', 'Item is not eligible for scope promotion');
+          if ((content !== null && (!promote || item.kind !== 'understanding')) || (promote && snapshot.truncated))
+            fail('INDUCTION_SCOPE_REWRITE', 'Only a complete understanding being promoted can be rewritten; excerpts cannot be promoted');
+          if (promote) {
+            service.review({ requestId: digest([requestId, 'scope', itemId]),
+              expected: { ['tree_items:' + itemId]: item.revision },
+              input: { itemId, version: item.activeVersion, operation: 'promote', toNodeId: check.parentId,
+                sourceRefs: version.sourceRefs, reason, windowId: job.id, exposureId: null, opportunityRefs: [],
+                ...(content !== null ? { replacement: content } : {}) } });
+          }
+          scope.push({ ...row, nodeId: promote ? check.parentId : check.nodeId });
+          pending.delete(itemId);
+        } catch (error) { record('scope', index, error, { jobId: job.id, itemId }); }
+      }
+      for (const itemId of pending) if (!judgmentCounts.has(itemId))
+        rejected.push({ partition: 'scope', jobId: job.id, itemId,
+          code: 'INDUCTION_SCOPE_MISSING', message: 'Eligible item has no scope decision; left in place' });
       const node = this.builder.node(induction.pathNodeId);
       this.repo.save('tree_nodes', { ...node, inductionThroughTurnId: induction.turnId,
         ...(induction.pathChars > INDUCTION_BUDGET_CHARS ? { inductionBudget: { ...node.inductionBudget, [induction.pathKey]: induction.pathChars } } : {}),
-        ...(['node_complete', 'node_leave'].includes(induction.reason) ? { inductionExit: { turnId: induction.turnId, reason: induction.reason } } : {}) }, node.revision);
-      return { merges, judgments: output.judgments, principles, rejected, pathNodeId: node.id, pathChars: induction.pathChars };
+        ...(departureReasons.includes(induction.reason) ? { inductionExit: { turnId: induction.turnId, reason: induction.reason } } : {}) }, node.revision);
+      return { merges, judgments: output.judgments, principles, scope, rejected, pathNodeId: node.id, pathChars: induction.pathChars };
     }).result;
   }
 }

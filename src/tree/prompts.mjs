@@ -45,6 +45,8 @@ const inductionSchema = obj({
   merges: arr(obj({ keepId: id('item'), mergeIds: arr(id('item'), 20), reason: str(2000, 1) }), 100),
   judgments: arr(obj({ itemId: id('item'), inducible: { type: 'boolean' }, reason: str(2000, 1) }), Number.MAX_SAFE_INTEGER),
   principles: arr(obj({ sourceIds: arr(id('item'), 50), content: str(600, 1), reason: str(2000, 1) }), 100),
+  scope: arr(obj({ itemId: id('item'), promote: { type: 'boolean' }, content: nullable(str(2000, 1)),
+    reason: str(2000, 1) }), Number.MAX_SAFE_INTEGER),
 });
 const hook = union(...Object.entries(HOOK_RULES).map(([moment, rule]) => obj({ moment: literal(moment), conditions: arr(obj({ field: en(rule.fields), op: en(['equals', 'contains', 'not_contains', 'starts_with', 'ends_with']), value: union(str(512), { type: 'boolean' }) }), 16), action: en(rule.actions), message: str(80) })));
 const scriptRequest = obj({ purpose: str(2000, 1), evidence, files: arr(id('file'), 20) });
@@ -222,10 +224,17 @@ export function validateOutput(role, output, envelope) {
   const schema = induction ? inductionSchema : reflection ? reflectionSchema : measurementRecheck ? measurementRecheckSchema
     : role === 'learning' ? checkpointOutputSchema(envelope) : role === 'answer_review' ? answerReviewSchema : OUTPUT_SCHEMAS[role];
   if (!schema) fail('OUTPUT_ROLE', 'This role has no structured auxiliary output');
-  const value = jsonClone(output), errors = []; check(schema, value, '$', errors);
+  const value = jsonClone(output), errors = [];
+  // Treat an omitted scope array as zero scope judgments. The committed
+  // result still diagnoses each omitted candidate instead of losing merges.
+  if (induction && value && typeof value === 'object' && !Array.isArray(value) && !Object.hasOwn(value, 'scope')) value.scope = [];
+  check(schema, value, '$', errors);
   if (errors.length) { const e = new Error('Model output failed its closed schema'); e.code = 'INVALID_OUTPUT'; e.errors = errors; throw e; }
   if (!envelope || envelope.role !== role || !Array.isArray(envelope.sources) || !Array.isArray(envelope.knownItems) || !envelope.allowedIds) fail('INPUT_CONTRACT', 'Frozen reference envelope required');
-  if (induction) validateInductionJudgments(value, envelope.understandings);
+  if (induction) {
+    validateInductionJudgments(value, envelope.understandings);
+    if (!envelope.scopeCheck && value.scope.length) fail('INVALID_OUTPUT', 'Scope decisions are only allowed on non-root goal departure');
+  }
   if (reflection || induction) return value;
   if (role === 'answer_review') {
     if (value.decision === 'fail') {

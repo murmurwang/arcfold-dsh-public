@@ -1,10 +1,12 @@
 import { MEASUREMENT_SIGNAL_FORMAT } from '../../../src/tree/measurement-signals.mjs';
 import { CHECKPOINT_LEARNING } from '../../../src/tree/checkpoint-prompt.mjs';
-export const inductionResult = ({ understandings }, overrides = {}) => ({
+export const inductionResult = ({ understandings, scopeCheck }, overrides = {}) => ({
   merges: [],
   judgments: understandings.filter(item => !item.subsumed).map(({ id }) =>
     ({ itemId: id, inducible: false, reason: '合成条目保留其具体安排。' })),
   principles: [],
+  scope: (scopeCheck?.itemIds ?? []).map(itemId =>
+    ({ itemId, promote: false, content: null, reason: '合成条目只用于当前事。' })),
   ...overrides,
 });
 
