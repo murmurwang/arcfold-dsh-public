@@ -2,6 +2,10 @@
   "name": "@arcfold/dsh",
   "version": "0.8.2",
   "private": true,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/murmurwang/arcfold-dsh-public.git"
+  },
   "type": "module",
   "main": "./src/index.mjs",
   "exports": {

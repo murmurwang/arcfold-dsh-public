@@ -2,6 +2,11 @@
   "name": "@arcfold/dsh-method-ui",
   "version": "0.8.2",
   "private": true,
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/murmurwang/arcfold-dsh-public.git",
+    "directory": "packages/method-ui"
+  },
   "type": "module",
   "main": "./src/index.mjs",
   "exports": {
