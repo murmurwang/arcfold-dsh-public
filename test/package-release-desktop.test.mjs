@@ -46,6 +46,9 @@ test('Desktop distribution builds an installable pair with a working offline cou
     const actual = desktopBuilder.validateReleasePackage(unpackedRoot, kind, [], 'desktop');
     assert.deepEqual(actual.files, pkg.files);
     assert.equal(actual.metadata.private, undefined);
+    const repository = { type: 'git', url: 'git+https://github.com/murmurwang/arcfold-dsh-public.git' };
+    if (kind === 'ui') repository.directory = 'packages/method-ui';
+    assert.deepEqual(actual.metadata.repository, repository, `Unexpected repository metadata in the ${kind} archive`);
     for (const notice of ['LICENSE', 'THIRD_PARTY_NOTICES.md']) {
       assert.deepEqual(readFileSync(join(unpackedRoot, notice)), readFileSync(join(sourceRoot, notice)));
     }
