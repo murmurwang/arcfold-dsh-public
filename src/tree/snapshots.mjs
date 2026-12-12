@@ -133,6 +133,37 @@ export async function workspaceWorker(request) {
 }
 
 const workerSource = `await (${workspaceWorker.toString()})(JSON.parse((await import('node:fs')).readFileSync(process.argv[3], 'utf8')));\n`;
+// Run the exact fixed scan twice in one process. Keep its serialized source
+// unchanged, so a restore interrupted under either version can still reconcile.
+async function verifyWorkspaceScan(request, run) {
+  if (request.operation !== 'scan' || request.copy !== true) throw new Error('Invalid verified scan');
+  let manifest;
+  for (const copy of [true, false]) {
+    let receipt;
+    const output = { stdout: { write(text) { receipt = JSON.parse(text); } } };
+    await run({ ...request, copy }, output);
+    if (!receipt.ok) {
+      process.stdout.write(JSON.stringify(receipt));
+      process.exitCode = output.exitCode ?? 1;
+      return;
+    }
+    if (copy) manifest = receipt.manifest;
+    else if (JSON.stringify(manifest) !== JSON.stringify(receipt.manifest)) {
+      process.stdout.write(JSON.stringify({ ok: false, error: {
+        code: 'SNAPSHOT_BUSY', message: 'Workspace changed between capture and verification',
+      } }));
+      process.exitCode = 1;
+      return;
+    }
+  }
+  process.stdout.write(JSON.stringify({ ok: true, manifest }));
+}
+
+const verifiedScanSource = `await (${verifyWorkspaceScan.toString()})(
+  JSON.parse((await import('node:fs')).readFileSync(process.argv[3], 'utf8')),
+  (request, process) => (${workspaceWorker.toString()})(request));\n`;
+const sourceFor = request => request.operation === 'scan' && request.verify ? verifiedScanSource : workerSource;
+
 /** The same deny-by-default OS boundary as generated scripts, with fixed code. */
 export class ConfinedWorkspaceIO {
   constructor({ workspace, runtimeRoot, protectedRoots }) {
@@ -143,7 +174,7 @@ export class ConfinedWorkspaceIO {
     const directory = mkdtempSync(join(this.runtimeRoot, 'snapshot-')), request = { operation, workspace: this.workspace, workspaceIdentity: workspaceIdentity(this.workspace), runDirectory: directory,
       runtimeRoot: this.runtimeRoot, protectedRoots: this.protectedRoots, limits: SNAPSHOT_LIMITS, ...extras };
     request.requestHash = digest(request); mkdirSync(join(directory, 'files'), { mode: 0o700 });
-    writeFileSync(join(directory, 'worker.mjs'), workerSource, { flag: 'wx', mode: 0o400 }); writeFileSync(join(directory, 'input.json'), canonicalJson(request), { flag: 'wx', mode: 0o400 });
+    writeFileSync(join(directory, 'worker.mjs'), sourceFor(request), { flag: 'wx', mode: 0o400 }); writeFileSync(join(directory, 'input.json'), canonicalJson(request), { flag: 'wx', mode: 0o400 });
     return request;
   }
   async execute(request, { sessionPolicy = { mode: 'read-only', workspaceRoot: this.workspace }, signal } = {}) {
@@ -158,15 +189,19 @@ export class ConfinedWorkspaceIO {
       wrapped = confinedArgv({ policy, runDirectory: request.runDirectory, argv: [process.execPath, join(request.runDirectory, 'worker.mjs'), '--input', join(request.runDirectory, 'input.json')] });
     } catch (error) { error.beforeSpawn = true; throw error; }
     const result = await spawnConfined(wrapped, { cwd: this.workspace, runDirectory: request.runDirectory, signal, timeoutMs: 120000, assertCurrent: () => {
-      if (digest(workspaceIdentity(this.workspace)) !== digest(request.workspaceIdentity) || readFileSync(join(request.runDirectory, 'worker.mjs'), 'utf8') !== workerSource || readFileSync(join(request.runDirectory, 'input.json'), 'utf8') !== canonicalJson(request)) throw Object.assign(new Error('Fixed worker input or workspace changed'), { code: 'SNAPSHOT_IDENTITY', beforeSpawn: true });
+      if (digest(workspaceIdentity(this.workspace)) !== digest(request.workspaceIdentity) || readFileSync(join(request.runDirectory, 'worker.mjs'), 'utf8') !== sourceFor(request) || readFileSync(join(request.runDirectory, 'input.json'), 'utf8') !== canonicalJson(request)) throw Object.assign(new Error('Fixed worker input or workspace changed'), { code: 'SNAPSHOT_IDENTITY', beforeSpawn: true });
     } });
     let output; try { output = JSON.parse(result.stdout); } catch { output = { ok: false, error: { code: 'SNAPSHOT_WORKER', message: result.stderr || 'No complete fixed-worker receipt' } }; }
     return { ...result, output };
   }
-  async scan({ copy = false, signal } = {}) {
-    const request = this.prepare('scan', { copy });
+  scanVerified(signal) { return this.scan({ copy: true, verify: true, signal }); }
+  async scan({ copy = false, verify = false, signal } = {}) {
+    const request = this.prepare('scan', { copy, verify });
     try {
-      const result = await this.execute(request, { signal }); if (result.code !== 0 || !result.output.ok || result.truncated) fail(result.output.error?.code ?? 'SNAPSHOT_WORKER', result.output.error?.message ?? 'Incomplete scan');
+      const result = await this.execute(request, { signal });
+      if (verify) signal?.throwIfAborted();
+      if (verify && result.reason === 'timeout') fail('SNAPSHOT_VERIFY_TIMEOUT', 'Two scans exceeded the worker deadline');
+      if (result.code !== 0 || !result.output.ok || result.truncated) fail(result.output.error?.code ?? 'SNAPSHOT_WORKER', result.output.error?.message ?? 'Incomplete scan');
       const { manifest } = result.output, contents = new Map();
       if (copy) for (const file of manifest.files) { const bytes = readFileSync(join(request.runDirectory, 'files', file.sha256)); if (contentHash(bytes) !== file.sha256) fail('SNAPSHOT_HASH', 'Captured bytes changed'); contents.set(file.path, bytes); }
       return { manifest, contents };
@@ -253,7 +288,17 @@ export class SnapshotService {
   async stableScan(signal) {
     for (let attempt = 0; attempt < SNAPSHOT_LIMITS.scanAttempts; attempt++) {
       try {
-        const first = await this.io.scan({ copy: true, signal }), second = await this.io.scan({ copy: false, signal }); this.assertIdentity();
+        if (this.io.scanVerified) {
+          try {
+            const captured = await this.io.scanVerified(signal);
+            this.assertIdentity();
+            return captured;
+          } catch (error) { if (error.code !== 'SNAPSHOT_VERIFY_TIMEOUT') throw error; }
+        }
+        // Custom I/O and slow filesystems retain two separately bounded scans.
+        const first = await this.io.scan({ copy: true, signal });
+        const second = await this.io.scan({ copy: false, signal });
+        this.assertIdentity();
         if (digest(first.manifest) === digest(second.manifest)) return first;
       } catch (error) { if (!['SNAPSHOT_BUSY', 'ENOENT'].includes(error.code)) throw error; }
     }
