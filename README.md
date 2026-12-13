@@ -13,6 +13,8 @@ Arcfold 是 DSH Desktop 上的插件，给长期协作加一棵目标树：每�
 
 还没验证的：学习、检验和整理在真实长期使用中是否真的有用；这些只做过离线模拟和开发者本人的少量使用。费用只记录服务商返回的用量，缺失时记为未知。
 
+开发中的 macOS 版本可在模型设置选择「使用 ChatGPT 订阅」。登录并授予套餐权限后，可分别选择新对话与后台学习的模型。后台学习会把所需的对话内容发给 OpenAI，并消耗与 Codex 共享的额度。实际套餐用量以 [ChatGPT 用量设置](https://chatgpt.com/settings/usage) 为准。
+
 当前只在 macOS Apple Silicon、DSH 0.2.2-rc.1、Node.js 24.15 上测试。模型配置机制见 [模型配置途径](docs/native-model-configuration.md)，开发和离线检查见 [参与开发](CONTRIBUTING.md)。
 
 本项目采用 MIT 许可证，见 [LICENSE](LICENSE)。第三方组件的版权和许可声明保留在其对应目录。

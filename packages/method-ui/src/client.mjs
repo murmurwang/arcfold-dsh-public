@@ -16,6 +16,7 @@ import { zh, en } from './locales.mjs';
 import { installTreeClient } from './tree-client.mjs';
 import { DesktopSetup } from './DesktopSetup.mjs';
 import { DesktopModels } from './DesktopModels.mjs';
+import { ChatGPTPlanSettings, ChatGPTPlanUsage } from './ChatGPTPlan.mjs';
 import { openDesktopWorkspaceAndRefresh } from './desktop-ui-transition.mjs';
 export const inject = ['slots', 'connection', 'locale', 'fileUpload'];
 const NS = 'arcfold-methods';
@@ -26,6 +27,16 @@ export async function apply(ctx) {
     ctx.effect(() => { const style = document.createElement('style'); style.dataset.plugin = 'arcfold-desktop-setup';
       style.textContent = '.arcfold-desktop-setup{max-width:42rem;margin:1rem auto;padding:1.5rem;line-height:1.6}.arcfold-desktop-setup code{overflow-wrap:anywhere}.arcfold-desktop-setup button{margin-top:1rem;padding:.5rem .9rem}.arcfold-desktop-setup label{display:block}';
       document.head.append(style); return () => style.remove(); }, 'Arcfold Desktop setup style');
+    if (desktop.value.modelRouting === 'dsh-native-v1' && desktop.value.chatGPTPlan === true) {
+      const rpc = ctx.connection.rpc;
+      ctx.slots.inject('settings.models.footer', () => ctx.slots.register({ name: 'settings.models.footer',
+        id: 'arcfold-chatgpt-plan', order: 13, inject: () => ({ rpc }) }, ChatGPTPlanSettings));
+      ctx.slots.inject('conversation.input.dock', () => ctx.slots.register({ name: 'conversation.input.dock',
+        id: 'arcfold-chatgpt-plan-usage', order: 7, inject: sessionId => ({
+          rpc, sessionId, readModel: listener => ctx.get('sessions')?.binding(sessionId)?.session.projections
+            .faceOf('modelSelection').subscribe(listener),
+        }) }, ChatGPTPlanUsage));
+    }
     if (desktop.value.modelRouting !== 'dsh-native-v1') ctx.slots.inject('settings.models.footer', () => ctx.slots.register({ name: 'settings.models.footer', id: 'arcfold-deepseek-credential',
       order: 11, inject: () => ({ rpc: ctx.connection.rpc }) }, DesktopModels));
   }
