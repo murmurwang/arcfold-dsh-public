@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { OPENAI_MODELS } from '../openai-models.mjs';
+import { CHATGPT_PLAN_MODELS } from '../openai-models.mjs';
 import { allowsPlan, chatGPTPlanError } from './chatgpt-plan-oauth.mjs';
 
 const modelEndpoint = 'https://api.openai.com/v1/models';
@@ -93,7 +93,7 @@ export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch }) {
       bound.throwIfAborted();
       const seen = new Set();
       const models = body.models
-        .filter(item => item?.visibility === 'list' && OPENAI_MODELS.includes(item.slug)
+        .filter(item => item?.visibility === 'list' && CHATGPT_PLAN_MODELS.includes(item.slug)
           && typeof item.display_name === 'string' && !seen.has(item.slug) && seen.add(item.slug))
         .map(item => ({ id: item.slug, label: item.display_name }));
       return { models, sessionId };
