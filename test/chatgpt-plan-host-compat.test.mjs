@@ -52,7 +52,7 @@ test('older AnswerReview still uses the normal job guard for subscription dispat
   assert.equal(requests, 1);
 });
 
-test('only learning and consolidation get the longer reply deadline', async t => {
+test('main, learning and consolidation get the longer total deadline', async t => {
   let role = 'main';
   const deadlines = [];
   t.mock.method(AbortSignal, 'timeout', ms => {
@@ -95,7 +95,7 @@ test('only learning and consolidation get the longer reply deadline', async t =>
     role = selectedRole;
     await assert.rejects(stream, { code: 'CHATGPT_RESPONSE_TIMEOUT' });
   }
-  assert.deepEqual(deadlines, [120_000, 300_000, 300_000, 120_000]);
+  assert.deepEqual(deadlines, [300_000, 300_000, 300_000, 120_000]);
 });
 
 test('desktop proxy configuration is local, optional and never logged verbatim',
