@@ -311,8 +311,7 @@ const drain = async (adapter, options, onChunk = () => {}) => {
   for await (const chunk of adapter.stream(options)) onChunk(chunk);
 };
 
-function completedPlanResponse(id, output) {
-  const model = networkOptions.model;
+function completedPlanResponse(id, output, model = networkOptions.model) {
   const events = [
     { type: 'response.created', response: { id, model } },
     { type: 'response.completed', response: { id, model, status: 'completed', output,
@@ -500,4 +499,56 @@ test('a connection reset after partial streamed output is reported without redis
     { code: 'CHATGPT_STREAM_INTERRUPTED', message: /回复中断.*ECONNRESET/ });
   assert.deepEqual(chunks.map(chunk => chunk.type), ['block-start', 'text-delta']);
   assert.equal(sends, 1);
+});
+
+test('only main subscription calls mark a stable user block before replaceable history', async () => {
+  const requests = [];
+  let role = 'main';
+  const adapter = new ChatGPTPlanAdapter({
+    session: { request: (_account, _model, send) => send('synthetic', new AbortController().signal) },
+    assertRequest: () => role,
+    fetcher(_url, { body }) {
+      const request = JSON.parse(body);
+      requests.push(request);
+      return completedPlanResponse('resp_history', [
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ready' }] },
+      ], request.model);
+    },
+  });
+  const user = (text, key) => ({ role: 'user', content: [{ type: 'text', text }],
+    ...(key ? { source: { kind: 'arcfold/tree-context', componentKey: key } } : {}) });
+  const prefix = [user('overview', 'global-overview'), user('synthetic history '.repeat(400)), user('stable')];
+  const messages = [...prefix, user('current', 'node:goal'), user('later')];
+  const original = structuredClone(messages);
+  const send = async (history, model = networkOptions.model) => {
+    const chunks = [];
+    await drain(adapter, { ...networkOptions, messages: history, model }, chunk => chunks.push(chunk));
+    assert.equal(chunks.filter(chunk => chunk.type === 'usage').length, 1);
+    return requests.at(-1);
+  };
+  const first = await send(messages);
+  assert.deepEqual(first.prompt_cache_options, { mode: 'implicit' });
+  assert.deepEqual(first.input[3].content, [
+    { type: 'input_text', text: 'stable', prompt_cache_breakpoint: { mode: 'explicit' } },
+  ]);
+  assert.equal(JSON.stringify(first).match(/prompt_cache_breakpoint/g).length, 1);
+  assert.deepEqual(messages, original);
+  const call = { type: 'tool-call', id: 'call_test', name: 'write', arguments: '{}' };
+  const next = await send([...messages, { role: 'assistant', content: [call] },
+    { role: 'tool', toolCallId: call.id, content: [{ type: 'text', text: 'written' }] }]);
+  assert.deepEqual(next.input.slice(0, first.input.length), first.input);
+  assert.equal(next.input.at(-1).output, 'written');
+  for (const model of ['gpt-6-astra', 'gpt-6.1-sol', 'gpt-6.3-astra']) {
+    const updated = await send([...prefix, user('updated', 'turn-authority:goal')], model);
+    assert.deepEqual(updated.input.slice(0, 4), first.input.slice(0, 4));
+  }
+  for (const history of [prefix, [user('short'), user('current', 'node:goal')], messages.slice(3)]) {
+    assert.doesNotMatch(JSON.stringify(await send(history)), /prompt_cache/);
+  }
+  for (role of ['learning', 'consolidation', undefined]) {
+    const unmarked = await send(messages);
+    assert.doesNotMatch(JSON.stringify(unmarked), /prompt_cache/);
+    assert.equal(unmarked.input[3].content, 'stable');
+  }
+  assert.equal(requests.length, 11);
 });

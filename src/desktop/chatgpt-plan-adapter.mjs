@@ -4,6 +4,7 @@ import { createParser } from 'eventsource-parser';
 import { validateNativeModelInput } from '../metered-transport.mjs';
 import { validateResponsesInput } from '../openai-transport.mjs';
 import { responsesUsage } from '../openai-receipt.mjs';
+import { TREE_CONTEXT_SOURCE } from '../tree/host-context.mjs';
 import { CHATGPT_PLAN_MODELS } from '../openai-models.mjs';
 
 const providerPrefix = 'chatgpt-plan-';
@@ -22,11 +23,32 @@ const diagnosticCodes = new Set([
 export const chatGPTPlanProvider = accountId => providerPrefix + accountId;
 export const isChatGPTPlanProvider = provider => typeof provider === 'string' && provider.startsWith(providerPrefix);
 
+// Keep one reusable boundary before the first live, replaceable layer.
+// The overview is normally extended in place by appending changes. Skip it
+// when choosing a boundary so an early overview cannot pin it to turn one.
+function historyBoundary(messages) {
+  let candidate, bytes = 0;
+  for (const message of messages) {
+    if (message.source?.kind === TREE_CONTEXT_SOURCE) {
+      if (message.source.componentKey !== 'global-overview') return candidate;
+      continue;
+    }
+    for (const block of message.content) {
+      if (block.type !== 'text') continue;
+      bytes += Buffer.byteLength(block.text);
+      // A size heuristic only. The provider checks the actual token minimum.
+      if (bytes >= 4096 && message.role === 'user') candidate = block;
+    }
+  }
+}
+
 function wireRequest(options) {
   if (!CHATGPT_PLAN_MODELS.includes(options.model) || options.temperature !== undefined || options.stop !== undefined
       || options.reasoningEffort !== undefined && options.reasoningEffort !== 'medium')
     throw new LlmError('此 ChatGPT 订阅模型无法使用当前请求参数。', 'CHATGPT_REQUEST_UNSUPPORTED');
   validateNativeModelInput(options);
+  const boundary = historyBoundary(options.messages);
+  let marker;
   const input = [];
   if (options.system) input.push({ role: 'developer', content: options.system });
   const tools = (options.tools ?? []).map(({ name, description, parameters }) => ({
@@ -52,19 +74,30 @@ function wireRequest(options) {
       if (block.type === 'tool-call') {
         input.push({ type: 'function_call', name: block.name, call_id: block.id, arguments: block.arguments });
       } else if (block.type === 'text') {
-        input.push({ role: message.role === 'system' ? 'developer' : message.role, content: block.text });
+        const item = { role: message.role === 'system' ? 'developer' : message.role, content: block.text };
+        if (block === boundary && message.role === 'user' && !marker) marker = item;
+        input.push(item);
       }
     }
   }
   // Request the full current set. DSH retains ownership of tools and their approval.
   if (tools.length) input.unshift({ type: 'additional_tools', role: 'developer', tools });
   validateResponsesInput(input);
-  const body = JSON.stringify({ model: options.model, input, stream: true, store: false,
+  const payload = { model: options.model, input, stream: true, store: false,
     include: ['reasoning.encrypted_content'],
-    ...(options.reasoningEffort ? { reasoning: { effort: options.reasoningEffort } } : {}) });
+    ...(options.reasoningEffort ? { reasoning: { effort: options.reasoningEffort } } : {}) };
+  const body = JSON.stringify(payload);
   if (Buffer.byteLength(body) > 16 * 1024 * 1024)
     throw new LlmError('本轮内容超出 ChatGPT 订阅接入支持的大小。', 'CHATGPT_REQUEST_UNSUPPORTED');
-  return { body, toolNames: new Set(tools.map(tool => tool.name)) };
+  // Only decorate a validated native text block. Never accept cache controls
+  // from history or weaken the shared transport validator.
+  let mainBody = body;
+  if (marker) {
+    marker.content = [{ type: 'input_text', text: marker.content, prompt_cache_breakpoint: { mode: 'explicit' } }];
+    const marked = JSON.stringify({ ...payload, prompt_cache_options: { mode: 'implicit' } });
+    if (Buffer.byteLength(marked) <= 16 * 1024 * 1024) mainBody = marked;
+  }
+  return { body, mainBody, toolNames: new Set(tools.map(tool => tool.name)) };
 }
 
 function remoteFailure(code, status, param, requestId) {
@@ -268,7 +301,7 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
     const accountId = options.provider.slice(providerPrefix.length);
     let dispatchedSession, deadline, requestSignal, receiving = false;
     try {
-      const { body, toolNames } = wireRequest(options);
+      const { body, mainBody, toolNames } = wireRequest(options);
       const request = (parentSignal, canRetry) => this.session.request(accountId, options.model, async (token, bound, sessionId) => {
         dispatchedSession = sessionId;
         bound.throwIfAborted();
@@ -283,7 +316,7 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
         const signal = requestSignal = AbortSignal.any([bound, deadline]);
         signal.throwIfAborted();
         try {
-          const response = await this.fetcher(endpoint, { method: 'POST', redirect: 'error', body, signal, headers: {
+          const response = await this.fetcher(endpoint, { method: 'POST', redirect: 'error', body: role === 'main' ? mainBody : body, signal, headers: {
             ...attributionHeaders(), Accept: 'text/event-stream', 'Content-Type': 'application/json', Authorization: 'Bearer ' + token,
           } });
           return { response, signal };
