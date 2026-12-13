@@ -190,7 +190,7 @@ export function planTreeContext(snapshot, messages, reusable) {
         for (const id of previousLayer.rows.keys()) if (!currentIds.has(id)) changes.push({ id, text: id + ' 撤回', removed: true });
         if (!changes.length) { previous.forEach(m => kept.add(m)); continue; }
         const delta = writeLayer(segment, changes, 'changes');
-        if (previousLayer.changeBytes + Buffer.byteLength(delta.content[0].text) <= Buffer.byteLength(segment.text) / 2) {
+        if (previousLayer.changeBytes + Buffer.byteLength(delta.content[0].text) <= Buffer.byteLength(segment.text)) {
           previous.forEach(m => kept.add(m));
           additions.push(delta);
           continue;
@@ -207,7 +207,7 @@ export function planTreeContext(snapshot, messages, reusable) {
       }
       if (last) {
         const text = canonicalJson(authorityChanges(last.table, JSON.parse(segment.text)));
-        if (last.changeBytes + Buffer.byteLength(text) <= Buffer.byteLength(segment.text) / 2) {
+        if (last.changeBytes + Buffer.byteLength(text) <= Buffer.byteLength(segment.text)) {
           previous.forEach(message => kept.add(message));
           additions.push(textMessage({ ...source, authorityMode: 'changes' }, text));
           continue;

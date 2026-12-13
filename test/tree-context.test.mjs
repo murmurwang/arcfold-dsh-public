@@ -50,7 +50,7 @@ test('only changed rows are appended and their effective versions match the full
   assert.deepEqual(planTreeContext(after, retained(plan), () => true).additions, []);
 });
 
-test('accumulated changes over half a layer replace just that layer and restart its byte count', () => {
+test('accumulated changes over one full layer replace just that layer and restart its byte count', () => {
   const root = selectedLayer('root', []);
   const steady = understandingRow('steady', 'stable text '.repeat(90));
   const snapshot = (value, version) => selected(root, selectedLayer('goal', [steady, understandingRow('changing', value.repeat(38), version)]));
@@ -60,14 +60,25 @@ test('accumulated changes over half a layer replace just that layer and restart 
   const third = snapshot('updated more ', 3);
   const firstChangeBytes = Buffer.byteLength(firstChange.additions[0].content[0].text), half = Buffer.byteLength(third.segments[1].text) / 2;
   assert.ok(firstChangeBytes <= half && firstChangeBytes * 2 > half, 'one change fits; two cross the threshold');
-  const resend = planTreeContext(third, retained(firstChange), () => true);
-  assert.deepEqual(resend.retained, [firstMessages[0]]);
-  assert.strictEqual(resend.retained[0], firstMessages[0]);
-  assert.deepEqual(resend.retire, [firstMessages[1], ...firstChange.additions]);
-  assert.equal(resend.additions[0].source.layer.mode, 'full');
-  assert.deepEqual(visibleTreeItems(third, retained(resend)), third.itemVersions);
-  const fourth = snapshot('after resend ', 4);
-  assert.equal(planTreeContext(fourth, retained(resend), () => true).additions[0].source.layer.mode, 'changes');
+  let plan = planTreeContext(third, retained(firstChange), () => true);
+  assert.equal(plan.additions[0].source.layer.mode, 'changes', 'no rebuild at the old half-layer limit');
+  assert.deepEqual(plan.retire, []);
+  let version = 4;
+  for (; version <= 8; version++) {
+    const next = snapshot('next update ' + version, version);
+    const previous = retained(plan);
+    plan = planTreeContext(next, previous, () => true);
+    if (plan.retire.length) {
+      assert.deepEqual(plan.retained, [firstMessages[0]]);
+      assert.deepEqual(plan.retire, previous.slice(1));
+      assert.equal(plan.additions[0].source.layer.mode, 'full');
+      assert.deepEqual(visibleTreeItems(next, retained(plan)), next.itemVersions);
+      break;
+    }
+  }
+  assert.ok(version <= 8);
+  const after = snapshot('after resend ', version + 1);
+  assert.equal(planTreeContext(after, retained(plan), () => true).additions[0].source.layer.mode, 'changes');
   const partial = planTreeContext(second, [firstMessages[0], ...firstChange.additions], () => true);
   assert.deepEqual(partial.retire, firstChange.additions);
   assert.equal(partial.additions[0].source.layer.mode, 'full');
@@ -345,7 +356,7 @@ test('the turn table retains a bounded prefix across 30 turns and supplies curre
   for (const { body } of mains) {
     const [base, ...changes] = tables(body);
     assert.equal(base.value.turnAuthorityUpdate, undefined);
-    assert.ok(changes.reduce((total, row) => total + row.bytes, 0) <= base.bytes / 2);
+    assert.ok(changes.reduce((total, row) => total + row.bytes, 0) <= base.bytes);
   }
   const toolResults = agent.session.snapshotEvents().filter(e => e.type === 'tool/result').map(e => e.data.message);
   assert.deepEqual(toolResults.map(result => [result.toolCallId, result.isError]), [['table-evidence', false], ['table-revision', false]]);
