@@ -225,12 +225,12 @@ test('uses original wording, marks a missing first response and quotes only sele
 test('stock standard and installed arcfold-main expose tools in both the native header and model request', t => {
   const parent = realpathSync(mkdtempSync(join(tmpdir(), 'answer-review-tools-')));
   t.after(() => rmSync(parent, { recursive: true, force: true }));
-  const run = preset => {
-    const root = join(parent, preset);
+  const run = (preset, route = 'api') => {
+    const root = join(parent, preset + '-' + route);
     const result = spawnSync(process.execPath, ['--expose-internals',
-      fileURLToPath(new URL('./fixtures/answer-review-tools/run.mjs', import.meta.url)), root, preset], {
+      fileURLToPath(new URL('./fixtures/answer-review-tools/run.mjs', import.meta.url)), root, preset, route], {
       cwd: parent, timeout: 30_000, encoding: 'utf8',
-      env: { PATH: process.env.PATH, DSH_HOME: join(root, 'home'), DSH_TELEMETRY_DISABLED: '1', SYNTHETIC_TOOL_TEST_KEY: 'loopback-only' },
+      env: { PATH: process.env.PATH, DSH_HOME: join(root, 'home'), DSH_TELEMETRY_DISABLED: '1', ...(route === 'subscription' ? {} : { SYNTHETIC_TOOL_TEST_KEY: 'loopback-only' }) },
     });
     assert.equal(result.status, 0, result.stderr || String(result.error));
     return JSON.parse(result.stdout.trim().split('\n').at(-1));
@@ -258,4 +258,27 @@ test('stock standard and installed arcfold-main expose tools in both the native 
   assert.equal(installed.final, installed.draft);
   assert.equal(installed.final, '已写入。');
   t.diagnostic(JSON.stringify({ stockTools: stock.headers[0], installedTools: installed.headers[0] }));
+
+  for (const route of ['subscription', 'mixed', 'inverse']) {
+    const sample = run('arcfold-main', route);
+    assert.equal(sample.learned, 'committed', JSON.stringify(sample.learningError));
+    const main = sample.seen.filter(row => row.role === 'main');
+    assert.equal(main.length, 3);
+    assert.deepEqual(sample.headers, installed.headers);
+    assert.ok(main.every(row => JSON.stringify(row.tools) === JSON.stringify(sample.headers[0])));
+    if (route !== 'mixed') {
+      assert.equal(main[1].continuedTool, true);
+      assert.equal(main[1].continuedReasoning, true);
+    }
+    assert.equal(main[2].usedLearnedFact, true);
+    assert.deepEqual(sample.toolErrors, [false]);
+    assert.equal(sample.final, installed.final);
+    for (const row of sample.seen) {
+      const background = ['learning', 'answer_review', 'verification', 'consolidation'].includes(row.role) && !row.isCompaction;
+      const expected = route === 'subscription' || background === (route === 'mixed') ? 'subscription' : 'api';
+      assert.equal(row.transport, expected, row.role);
+    }
+    assert.ok(sample.seen.some(row => row.role === 'learning'));
+    assert.equal(sample.seen.filter(row => row.isCompaction).length, 1);
+  }
 });

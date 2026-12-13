@@ -65,6 +65,38 @@ function freezeJson(value) {
 
 export { fail, object, positive, text, keys, hash };
 
+export function validateNativeModelInput(options, validateNativeImage) {
+  if (!Array.isArray(options.messages) || !options.messages.length ||
+      options.system !== undefined && !text(options.system))
+    throw fail('unsupported_model_content', 'Native conversation input is required.');
+  for (const message of options.messages) {
+    if (!object(message) || !['system', 'developer', 'user', 'assistant', 'tool'].includes(message.role) || !Array.isArray(message.content))
+      throw fail('unsupported_model_content', 'Only native conversation messages are supported.');
+    for (const block of message.content) {
+      if (block?.type === 'text' || block?.type === 'reasoning' && message.role === 'assistant') {
+        keys(block, ['type', 'text']);
+        if (!text(block.text)) throw fail('unsupported_model_content', 'Text blocks must contain text.');
+      } else if (block?.type === 'tool-call' && message.role === 'assistant') {
+        keys(block, ['type', 'id', 'name', 'arguments']);
+        if (!text(block.id) || !text(block.name) || !text(block.arguments))
+          throw fail('unsupported_model_content', 'Client tool calls must contain text arguments.');
+      } else if (['tool-addition', 'tool-removal'].includes(block?.type) && message.role === 'developer') {
+        keys(block, ['type', 'toolName']);
+        if (!text(block.toolName)) throw fail('unsupported_model_content', 'Client tool updates require a name.');
+      } else if (block?.type === 'image' && ['user', 'tool'].includes(message.role) && validateNativeImage) {
+        validateNativeImage(block);
+      } else throw fail('unsupported_model_content', 'This content is not supported by the selected model route.');
+    }
+  }
+  toolSchemas(options.tools);
+  if (options.toolHistory !== undefined) {
+    keys(options.toolHistory, ['tools', 'updates']); toolSchemas(options.toolHistory.tools);
+    if (!Array.isArray(options.toolHistory.updates)) throw fail('unsupported_model_content', 'Tool history is invalid.');
+    for (const update of options.toolHistory.updates) toolSchemas(update.additions);
+  }
+  return true;
+}
+
 /** One lifecycle for all paid protocol boundaries. */
 export class MeteredTransport {
   constructor({ ledger, artifactDirectory, provider, modelPolicies, requestIdentity, beforeDispatch = () => {},
@@ -98,35 +130,7 @@ export class MeteredTransport {
     if (!policy.reasoningEfforts.includes(options.reasoningEffort) || !positive(options.maxTokens) ||
         options.maxTokens > (policy.requestMaxTokens ?? policy.maxOutputTokens))
       throw fail('unfrozen_model_configuration', 'Reasoning effort and output limit must match the explicit model policy.');
-    if (!Array.isArray(options.messages) || !options.messages.length ||
-        options.system !== undefined && !text(options.system))
-      throw fail('unsupported_model_content', 'Native conversation input is required.');
-    for (const message of options.messages) {
-      if (!object(message) || !['system', 'developer', 'user', 'assistant', 'tool'].includes(message.role) || !Array.isArray(message.content))
-        throw fail('unsupported_model_content', 'Only native conversation messages are supported.');
-      for (const block of message.content) {
-        if (block?.type === 'text' || block?.type === 'reasoning' && message.role === 'assistant') {
-          keys(block, ['type', 'text']);
-          if (!text(block.text)) throw fail('unsupported_model_content', 'Text blocks must contain text.');
-        } else if (block?.type === 'tool-call' && message.role === 'assistant') {
-          keys(block, ['type', 'id', 'name', 'arguments']);
-          if (!text(block.id) || !text(block.name) || !text(block.arguments))
-            throw fail('unsupported_model_content', 'Client tool calls must contain text arguments.');
-        } else if (['tool-addition', 'tool-removal'].includes(block?.type) && message.role === 'developer') {
-          keys(block, ['type', 'toolName']);
-          if (!text(block.toolName)) throw fail('unsupported_model_content', 'Client tool updates require a name.');
-        } else if (block?.type === 'image' && ['user', 'tool'].includes(message.role) && this.protocol.validateNativeImage) {
-          this.protocol.validateNativeImage(block);
-        } else throw fail('unsupported_model_content', 'This content is not supported by the selected model route.');
-      }
-    }
-    toolSchemas(options.tools);
-    if (options.toolHistory !== undefined) {
-      keys(options.toolHistory, ['tools', 'updates']); toolSchemas(options.toolHistory.tools);
-      if (!Array.isArray(options.toolHistory.updates)) throw fail('unsupported_model_content', 'Tool history is invalid.');
-      for (const update of options.toolHistory.updates) toolSchemas(update.additions);
-    }
-    return true;
+    return validateNativeModelInput(options, this.protocol.validateNativeImage);
   }
 
   persistJson(path, value) { return atomicJson(path, value); }

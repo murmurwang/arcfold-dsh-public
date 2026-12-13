@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths';
 import { isBundledDesktopPython } from './python-runtime.mjs';
 import { createNativeDesktopSetup } from './native-setup.mjs';
+import { installChatGPTPlan } from './chatgpt-plan-host.mjs';
 
 export const name = 'arcfold-desktop-bootstrap';
 export const inject = ['loader'];
@@ -168,6 +169,7 @@ export function apply(ctx) {
   let setup;
   try {
     const home = realpathSync(resolveDshHome());
+    installChatGPTPlan(ctx, home);
     setup = createNativeDesktopSetup({ home, activate: result => activateNativeDesktop(ctx.root, result, { home }),
       isActive: () => nativeRuntimeReady(ctx.root) });
   } catch (error) {

@@ -1,0 +1,237 @@
+import assert from 'node:assert/strict';
+import { createHash, generateKeyPairSync, randomBytes, sign } from 'node:crypto';
+import test from 'node:test';
+import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createChatGPTPlanVault } from '../src/desktop/chatgpt-plan-vault.mjs';
+import { ChatGPTPlanAdapter, chatGPTPlanProvider } from '../src/desktop/chatgpt-plan-adapter.mjs';
+import { createChatGPTPlanOAuth } from '../src/desktop/chatgpt-plan-oauth.mjs';
+import { createChatGPTPlanSession } from '../src/desktop/chatgpt-plan-session.mjs';
+import { chatGPTPlanRequest } from '../packages/method-ui/src/desktop-setup-host.mjs';
+
+const issuer = 'https://auth.openai.com';
+const clientId = 'oaiapp_synthetic';
+const tokenURL = issuer + '/api/accounts/oauth/token';
+const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const jwk = { ...publicKey.export({ format: 'jwk' }), kid: 'test-signing-key', alg: 'RS256', use: 'sig' };
+const scope = 'openid profile email resource.invoke chatgpt.tokens.use.direct offline_access';
+const syntheticToken = () => randomBytes(24).toString('base64url');
+const tokenData = { access_token: syntheticToken(), token_type: 'Bearer', refresh_token: syntheticToken(), expires_in: 3600 };
+const renewed = { ...tokenData, access_token: syntheticToken(), refresh_token: syntheticToken() };
+function makeIdToken(claims) {
+  const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+  const body = [encode({ alg: 'RS256', kid: jwk.kid }), encode({ iss: issuer, aud: clientId, sub: 'synthetic-subject',
+    exp: Math.floor(Date.now() / 1000) + 600, ...claims })].join('.');
+  return body + '.' + sign('RSA-SHA256', Buffer.from(body), privateKey).toString('base64url');
+}
+
+function fixture({ oddIdentity, identityOnly, cancel } = {}) {
+  let authorize, persisted = { active: null, accounts: {}, hostId: 'urn:uuid:00000000-0000-4000-8000-000000000001' };
+  let lock = Promise.resolve(), exchanges = 0, refreshed = 0;
+  const transactions = {
+    transaction(action) {
+      const next = lock.then(async () => {
+        const state = structuredClone(persisted);
+        return action(state, async () => { persisted = structuredClone(state); });
+      });
+      lock = next.catch(() => {});
+      return next;
+    },
+  };
+  const fetcher = async (url, init) => {
+    assert.equal(init.redirect, 'error');
+    if (url === tokenURL) {
+      if (init.body.get('grant_type') === 'refresh_token') {
+        refreshed++;
+        assert.equal(init.body.get('refresh_token'), tokenData.refresh_token);
+        return Response.json({ ...renewed, scope });
+      }
+      exchanges++;
+      assert.equal(init.body.get('client_id'), clientId);
+      assert.equal(init.body.get('resource'), 'https://api.openai.com/v1');
+      assert.equal(init.body.get('redirect_uri'), authorize.searchParams.get('redirect_uri'));
+      assert.equal(createHash('sha256').update(init.body.get('code_verifier')).digest('base64url'),
+        authorize.searchParams.get('code_challenge'));
+      return Response.json({ ...tokenData, scope: identityOnly ? 'openid profile' : scope,
+        id_token: makeIdToken({ nonce: authorize.searchParams.get('nonce'), ...oddIdentity }) });
+    }
+    if (url === issuer + '/.well-known/jwks.json') return Response.json({ keys: [jwk] });
+    if (url === issuer + '/.well-known/openid-configuration') return Response.json({ revocation_endpoint: issuer + '/revoke' });
+    if (url === issuer + '/revoke') {
+      assert.equal(init.body.get('token'), persisted.active ? tokenData.refresh_token : renewed.refresh_token);
+      return new Response(null, { status: 200 });
+    }
+    assert.equal(url, 'https://api.openai.com/v1/models');
+    return Response.json({ models: [
+      { slug: 'unadapted-model', display_name: 'Excluded', visibility: 'list' },
+      { slug: 'gpt-6-astra', display_name: 'Dormant', visibility: 'hidden' },
+      { slug: 'gpt-6.1-sol', display_name: 'Synthetic Sol', visibility: 'list' },
+    ] });
+  };
+  const oauth = createChatGPTPlanOAuth({ fetcher, async openBrowser(url) {
+    authorize = new URL(url);
+    assert.equal(authorize.origin, issuer);
+    assert.equal(authorize.searchParams.get('ext_agent_host_id'), persisted.hostId);
+    assert.equal(authorize.searchParams.get('code_challenge_method'), 'S256');
+    const expectedState = authorize.searchParams.get('state');
+    const callback = new URL(authorize.searchParams.get('redirect_uri'));
+    assert.equal(callback.hostname, '127.0.0.1');
+    assert.equal(callback.pathname, '/auth/callback');
+    callback.search = new URLSearchParams({ state: 'wrong-state', code: 'ignored' }).toString();
+    assert.equal((await fetch(callback)).status, 400);
+    callback.search = new URLSearchParams({ state: expectedState, ...(cancel ? { error: 'access_denied' }
+      : { code: 'synthetic-code', ...(authorize.searchParams.get('client_id') === 'dynamic_agent_client' ? { client_id: clientId } : {}) }) }).toString();
+    assert.equal((await fetch(callback)).status, 200);
+  } });
+  const restart = () => createChatGPTPlanSession({ vault: transactions, oauth, fetcher });
+  return { restart, get persisted() { return persisted; }, get exchanges() { return exchanges; }, get refreshed() { return refreshed; } };
+}
+
+test('validates sign-in, resumes after restart, serializes renewal and stops after sign-out', async () => {
+  const f = fixture(), first = f.restart();
+  await first.signIn();
+  const status = await first.status(), accountId = status.selected;
+  assert.equal(status.accounts[0].planAuthorized, true);
+  for (const sensitive of [tokenData.access_token, tokenData.refresh_token, 'synthetic-subject'])
+    assert.equal(JSON.stringify(status).includes(sensitive), false);
+  assert.equal(f.exchanges, 1);
+  const second = f.restart();
+  assert.equal((await second.status()).selected, accountId);
+  f.persisted.accounts[accountId].expiresAt = Date.now() - 1;
+  const calls = await Promise.all([second.models(accountId), second.models(accountId)]);
+  assert.deepEqual(calls[0], [{ id: 'gpt-6.1-sol', label: 'Synthetic Sol' }]);
+  assert.equal(f.refreshed, 1);
+  assert.equal(await second.request(accountId, 'gpt-6.1-sol', token => token), renewed.access_token);
+  assert.deepEqual(await second.disconnect(), { disconnected: true, remoteRevoked: true });
+  await assert.rejects(second.request(accountId, 'gpt-6.1-sol', assert.fail), { code: 'chatgpt_account_changed' });
+  assert.deepEqual(Object.keys(f.persisted.accounts[accountId]).sort(), ['clientId', 'email', 'subject']);
+  await second.signIn({ accountId });
+  assert.equal((await second.status()).selected, accountId);
+});
+
+test('cancellation and invalid identity never publish a login, and identity alone cannot invoke models', async () => {
+  for (const [options, expected] of [[{ cancel: true }, 'chatgpt_login_cancelled'],
+    [{ oddIdentity: { nonce: 'wrong' } }, 'chatgpt_identity_invalid'], [{ oddIdentity: { aud: 'wrong' } }, 'chatgpt_identity_invalid']]) {
+    const f = fixture(options), session = f.restart();
+    await session.signIn();
+    const status = await session.status();
+    assert.equal(status.selected, null);
+    assert.equal(status.error, expected);
+    assert.equal(f.exchanges, options.cancel ? 0 : 1);
+  }
+  const f = fixture({ identityOnly: true }), session = f.restart();
+  await session.signIn();
+  const status = await session.status();
+  assert.ok(status.selected);
+  assert.equal(status.accounts[0].planAuthorized, false);
+  await assert.rejects(session.request(status.selected, 'gpt-6.1-sol', assert.fail),
+    { code: 'chatgpt_plan_permission_required' });
+});
+
+test('a switched account cannot reuse the old route or let its in-flight request finish', async () => {
+  const account = id => ({ clientId: 'oaiapp_' + id, subject: id, email: null, accessToken: id,
+    expiresAt: Date.now() + 3600000, scopes: scope.split(' ') });
+  let count = 0;
+  const state = { active: null, accounts: {}, hostId: 'synthetic-host' };
+  const session = createChatGPTPlanSession({ vault: { transaction: action => action(state, async () => {}) },
+    oauth: { signIn: () => account('account-' + ++count) },
+    fetcher: () => Response.json({ models: [{ visibility: 'list', slug: 'gpt-6.1-sol', display_name: 'Sol' }] }) });
+  await session.signIn();
+  const first = (await session.status()).selected;
+  const signal = await session.request(first, 'gpt-6.1-sol', (token, signal) => { assert.equal(token, 'account-1'); return signal; });
+  await session.signIn();
+  const second = (await session.status()).selected;
+  assert.notEqual(first, second);
+  assert.equal(signal.aborted, true);
+  await assert.rejects(session.request(first, 'gpt-6.1-sol', assert.fail), { code: 'chatgpt_account_changed' });
+  assert.equal(await session.request(second, 'gpt-6.1-sol', token => token), 'account-2');
+});
+
+test('incomplete, disconnected and quota streams produce no tool calls and never retry', async () => {
+  const model = 'gpt-6.1-sol', provider = chatGPTPlanProvider('synthetic');
+  const started = { type: 'response.created', response: { id: 'resp_test', model } };
+  const tool = { type: 'response.output_item.done', item: { type: 'function_call', name: 'write', call_id: 'call_test', arguments: '{}' } };
+  const options = { model, provider, reasoningEffort: 'medium', maxTokens: 4096,
+    messages: [{ role: 'system', content: [{ type: 'text', text: 'Synthetic instructions' }] },
+      { role: 'user', content: [{ type: 'text', text: 'Synthetic task' }] }],
+    tools: [{ name: 'write', description: 'Synthetic write tool', parameters: { type: 'object' } }] };
+  for (const [outcome, code] of [[undefined, 'CHATGPT_STREAM_INTERRUPTED'],
+    [{ type: 'response.incomplete' }, 'CHATGPT_STREAM_INTERRUPTED'],
+    [{ type: 'response.failed', response: { error: { code: 'subscription_sharing_usage_limit_exceeded' } } }, 'CHATGPT_PLAN_LIMIT'],
+    [404, 'CHATGPT_MODEL_UNAVAILABLE'], [403, 'CHATGPT_PLAN_PERMISSION_REQUIRED']]) {
+    let sends = 0;
+    const adapter = new ChatGPTPlanAdapter({
+      session: { request: (id, selected, send) => { assert.equal(id, 'synthetic'); return send('test-only', new AbortController().signal); } },
+      assertRequest: value => assert.equal(value, options),
+      fetcher(url, init) {
+        sends++;
+        assert.equal(url, 'https://api.openai.com/v1/responses');
+        assert.equal(init.headers.Authorization, 'Bearer test-only');
+        const body = JSON.parse(init.body);
+        assert.equal(body.store, false);
+        assert.equal(body.stream, true);
+        assert.equal(body.input[1].role, 'developer');
+        assert.deepEqual(body.input[0].tools.map(tool => tool.name), ['write']);
+        if (typeof outcome === 'number') return Response.json({}, { status: outcome });
+        const events = [started, tool, ...(outcome ? [outcome] : [])].map(event => 'data: ' + JSON.stringify(event) + '\n\n');
+        return new Response(events.join(''), { headers: { 'content-type': 'text/event-stream' } });
+      },
+    });
+    const chunks = [];
+    await assert.rejects(async () => { for await (const chunk of adapter.stream(options)) chunks.push(chunk); }, { code });
+    assert.deepEqual(chunks, []);
+    assert.equal(sends, 1);
+  }
+});
+
+test('browser methods only accept the owning local peer and the published settings fields', async () => {
+  const signal = new AbortController().signal;
+  const peer = { principal: { kind: 'owner' }, interactions: 'answer', signal };
+  const calls = [];
+  const host = { connection: { browserPeer: peer }, plan: { signIn: value => calls.push(value) } };
+  await assert.rejects(chatGPTPlanRequest(host, 'planSignIn', {}, signal, { ...peer }));
+  await assert.rejects(chatGPTPlanRequest(host, 'planSignIn', { accessToken: 'arbitrary' }, signal, peer));
+  await chatGPTPlanRequest(host, 'planSignIn', {}, signal, peer);
+  assert.deepEqual(calls, [{}]);
+});
+
+test('holds subscription tokens in an encrypted owner-only vault across independent instances', { skip: process.platform !== 'darwin' }, async t => {
+  const home = await mkdtemp(join(tmpdir(), 'arcfold-plan-vault-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const key = randomBytes(32), keyForInstallation = async () => Buffer.from(key);
+  const vault = createChatGPTPlanVault(home, keyForInstallation);
+  const access = syntheticToken(), refresh = syntheticToken();
+  assert.equal(await vault.exists(), false);
+  const hostId = await vault.transaction(async (state, save) => {
+    state.accounts.synthetic = { accessToken: access, refreshToken: refresh };
+    await save();
+    return state.hostId;
+  });
+  assert.match(hostId, /^urn:uuid:/);
+  const filename = join(home, 'arcfold-chatgpt-plan', 'vault');
+  const encrypted = await readFile(filename);
+  assert.equal(encrypted.includes(access) || encrypted.includes(refresh), false);
+  assert.equal((await stat(filename)).mode & 0o777, 0o600);
+  const restarted = createChatGPTPlanVault(home, keyForInstallation);
+  assert.deepEqual(await restarted.transaction(current => [current.hostId, current.accounts.synthetic.refreshToken]),
+    [hostId, refresh]);
+  const wrongInstallation = createChatGPTPlanVault(home, async () => randomBytes(32));
+  await assert.rejects(wrongInstallation.transaction(assert.fail), { code: 'chatgpt_vault_unavailable' });
+});
+
+test('confirmed quota and permission errors block further requests until an explicit recovery', async () => {
+  const f = fixture(), session = f.restart();
+  await session.signIn();
+  const { selected } = await session.status();
+  const sessionId = await session.request(selected, 'gpt-6.1-sol', (_token, _signal, id) => id);
+  await session.recordFailure(selected, sessionId, 'CHATGPT_PLAN_LIMIT');
+  await assert.rejects(f.restart().request(selected, 'gpt-6.1-sol', assert.fail), { code: 'chatgpt_plan_limit' });
+  await session.resumeAfterLimit(selected);
+  assert.equal(await session.request(selected, 'gpt-6.1-sol', (_token, _signal, id) => id), sessionId);
+  await session.recordFailure(selected, sessionId, 'CHATGPT_PLAN_PERMISSION_REQUIRED');
+  await assert.rejects(session.request(selected, 'gpt-6.1-sol', assert.fail), { code: 'chatgpt_plan_permission_required' });
+  await session.signIn({ accountId: selected });
+  await session.recordFailure(selected, sessionId, 'CHATGPT_PLAN_PERMISSION_REQUIRED');
+  assert.equal(await session.request(selected, 'gpt-6.1-sol', token => token), tokenData.access_token);
+});

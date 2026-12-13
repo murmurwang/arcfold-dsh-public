@@ -1,0 +1,167 @@
+import { randomUUID } from 'node:crypto';
+import { OPENAI_MODELS } from '../openai-models.mjs';
+import { allowsPlan, chatGPTPlanError } from './chatgpt-plan-oauth.mjs';
+
+const modelEndpoint = 'https://api.openai.com/v1/models';
+const denied = () => chatGPTPlanError('chatgpt_plan_permission_required', '请在 ChatGPT 授权 Arcfold 使用套餐额度。');
+const changed = () => chatGPTPlanError('chatgpt_account_changed', 'ChatGPT 账号或授权已变更，请重新发起本次请求。');
+const refreshing = () => chatGPTPlanError('chatgpt_login_required', 'ChatGPT 登录已失效，请重新登录。');
+const describeAccount = (id, account) => ({ id, email: account.email, signedIn: Boolean(account.accessToken),
+  planAuthorized: allowsPlan(account), blocked: account.blocked ?? null });
+const durableIdentity = ({ clientId, subject, email }) => ({ clientId, subject, email });
+
+export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch }) {
+  let attempt, lastError, activeSession = new AbortController();
+  let catalog = new Map();
+  const invalidate = () => {
+    activeSession.abort(changed());
+    activeSession = new AbortController();
+    catalog = new Map();
+  };
+
+  async function signIn({ accountId } = {}) {
+    if (attempt) throw chatGPTPlanError('chatgpt_login_pending', '已有一个 ChatGPT 登录窗口。');
+    const operation = new AbortController();
+    attempt = operation;
+    lastError = null;
+    try {
+      const seed = await vault.transaction(current => {
+        const account = accountId && current.accounts[accountId];
+        if (accountId && !account) throw changed();
+        return { account: account ? durableIdentity(account) : null, hostId: current.hostId, active: current.active,
+          registration: current.active && current.accounts[current.active]?.sessionId };
+      }, operation.signal);
+      const signed = await oauth.signIn(seed.hostId, seed.account, operation.signal);
+      await vault.transaction(async (current, save) => {
+        operation.signal.throwIfAborted();
+        if (current.active !== seed.active || (current.active && current.accounts[current.active]?.sessionId) !== seed.registration)
+          throw changed();
+        const id = accountId || Object.keys(current.accounts).find(id => current.accounts[id].clientId === signed.clientId
+          && current.accounts[id].subject === signed.subject) || randomUUID();
+        invalidate();
+        current.accounts[id] = { ...signed, sessionId: randomUUID() };
+        current.active = id;
+        await save();
+      }, operation.signal);
+    } catch (error) {
+      lastError = operation.signal.aborted ? 'chatgpt_login_cancelled' : error.code?.startsWith('chatgpt_') ? error.code : 'chatgpt_login_failed';
+    } finally { attempt = undefined; }
+  }
+
+  async function authorized(accountId, operation, signal) {
+    const live = activeSession;
+    const bound = signal ? AbortSignal.any([signal, live.signal]) : live.signal;
+    return vault.transaction(async (current, save) => {
+      bound.throwIfAborted();
+      if (!accountId || current.active !== accountId) throw changed();
+      let account = current.accounts[accountId];
+      if (!allowsPlan(account) || account.blocked === 'CHATGPT_PLAN_PERMISSION_REQUIRED') throw denied();
+      if (account.blocked === 'CHATGPT_PLAN_LIMIT')
+        throw chatGPTPlanError('chatgpt_plan_limit', 'ChatGPT 套餐额度已暂停。请查看用量后，在模型设置中重新启用。');
+      if (account.expiresAt - Date.now() <= 60000) {
+        if (!account.refreshToken) throw refreshing();
+        try {
+          account = await oauth.refresh(account, bound);
+          current.accounts[accountId] = account;
+          await save(); // A rotating refresh token must survive cancellation.
+        } catch (error) {
+          if (error.code !== 'chatgpt_grant_invalid') throw error;
+          current.accounts[accountId] = durableIdentity(account);
+          current.active = null;
+          await save();
+          invalidate();
+          throw refreshing();
+        }
+      }
+      bound.throwIfAborted();
+      if (!allowsPlan(account)) throw denied();
+      // Dispatch only while the selected account and its refresh token are current.
+      return operation(account.accessToken, bound, account.sessionId);
+    }, bound);
+  }
+
+  async function models(accountId, signal) {
+    const { models, sessionId } = await authorized(accountId, async (token, bound, sessionId) => {
+      let response;
+      try { response = await fetcher(modelEndpoint, { redirect: 'error',
+        headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.any([bound, AbortSignal.timeout(15000)]) }); }
+      catch { throw chatGPTPlanError('chatgpt_models_unavailable', '暂时无法读取 ChatGPT 可用模型。'); }
+      if (response.status === 401 || response.status === 403) throw denied();
+      if (!response.ok) throw chatGPTPlanError('chatgpt_models_unavailable', '暂时无法读取 ChatGPT 可用模型。');
+      const body = await response.json().catch(() => null);
+      if (!Array.isArray(body?.models)) throw chatGPTPlanError('chatgpt_models_unavailable', 'ChatGPT 模型列表格式不可用。');
+      bound.throwIfAborted();
+      const seen = new Set();
+      const models = body.models
+        .filter(item => item?.visibility === 'list' && OPENAI_MODELS.includes(item.slug)
+          && typeof item.display_name === 'string' && !seen.has(item.slug) && seen.add(item.slug))
+        .map(item => ({ id: item.slug, label: item.display_name }));
+      return { models, sessionId };
+    }, signal);
+    catalog.set(accountId, { models, sessionId });
+    return models;
+  }
+
+  return Object.freeze({
+    signIn,
+    async recordFailure(accountId, sessionId, code) {
+      if (code === 'CHATGPT_MODEL_UNAVAILABLE') { catalog.delete(accountId); return; }
+      if (!['CHATGPT_PLAN_LIMIT', 'CHATGPT_PLAN_PERMISSION_REQUIRED'].includes(code)) return;
+      await vault.transaction(async (current, save) => {
+        if (current.active !== accountId) return;
+        const account = current.accounts[accountId];
+        if (account.sessionId !== sessionId) return;
+        current.accounts[accountId] = { ...account, blocked: code };
+        await save();
+        invalidate();
+      }).catch(() => {});
+    },
+    async resumeAfterLimit(accountId) {
+      await vault.transaction(async (current, save) => {
+        if (current.active !== accountId || current.accounts[accountId].blocked !== 'CHATGPT_PLAN_LIMIT') throw changed();
+        delete current.accounts[accountId].blocked;
+        await save();
+      });
+    },
+    async saveLearning(selection, signal) {
+      await vault.transaction(async (current, save) => {
+        signal?.throwIfAborted();
+        if (selection?.accountId && (current.active !== selection.accountId || !allowsPlan(current.accounts[current.active]))) throw changed();
+        current.learning = selection;
+        await save();
+      }, signal);
+    },
+    cancel() { attempt?.abort(); },
+    close() { attempt?.abort(); invalidate(); },
+    async status() {
+      if (vault.exists && !(await vault.exists())) return { signingIn: Boolean(attempt), error: lastError, selected: null, accounts: [], learning: null };
+      return vault.transaction(current => ({
+        signingIn: Boolean(attempt), error: lastError, selected: current.active,
+        learning: current.learning ?? null, accounts: Object.entries(current.accounts).map(([id, account]) => describeAccount(id, account)),
+      }));
+    },
+    models,
+    async disconnect() {
+      attempt?.abort();
+      invalidate();
+      const removed = await vault.transaction(async (current, save) => {
+        if (!current.active) return null;
+        const account = current.accounts[current.active];
+        current.accounts[current.active] = durableIdentity(account);
+        current.active = null;
+        await save();
+        return account;
+      });
+      return { disconnected: true, remoteRevoked: removed ? await oauth.revoke(removed) : null };
+    },
+    async request(accountId, model, send, signal) {
+      if (!catalog.has(accountId)) await models(accountId, signal);
+      return authorized(accountId, (token, bound, sessionId) => {
+        const available = catalog.get(accountId);
+        if (available?.sessionId !== sessionId || !available.models.some(item => item.id === model))
+          throw chatGPTPlanError('chatgpt_model_unavailable', '此模型已不在 ChatGPT 订阅的可用列表中，请重新选择。');
+        return send(token, bound, sessionId);
+      }, signal);
+    },
+  });
+}

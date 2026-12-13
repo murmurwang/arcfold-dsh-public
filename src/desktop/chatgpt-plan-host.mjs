@@ -1,0 +1,181 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { ChatGPTPlanAdapter, chatGPTPlanProvider, isChatGPTPlanProvider } from './chatgpt-plan-adapter.mjs';
+import { createChatGPTPlanOAuth, chatGPTPlanError } from './chatgpt-plan-oauth.mjs';
+import { createChatGPTPlanSession } from './chatgpt-plan-session.mjs';
+import { createChatGPTPlanVault } from './chatgpt-plan-vault.mjs';
+
+const run = promisify(execFile);
+const usageURL = 'https://chatgpt.com/settings/usage';
+const blocked = () => chatGPTPlanError('chatgpt_background_paused', '后台学习已暂停，请在模型设置中选择并授权后台用量。');
+const accountIdFormat = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
+async function openBrowser(url) {
+  try { await run('/usr/bin/open', [url], { timeout: 10000 }); }
+  catch { throw chatGPTPlanError('chatgpt_browser_unavailable', '无法打开系统浏览器，请检查默认浏览器设置。'); }
+}
+
+export function installChatGPTPlan(ctx, home) {
+  if (process.platform !== 'darwin') return;
+  const oauth = createChatGPTPlanOAuth({ openBrowser });
+  return mountChatGPTPlan(ctx, { session: createChatGPTPlanSession({ vault: createChatGPTPlanVault(home), oauth }) });
+}
+
+export function mountChatGPTPlan(ctx, { session, fetcher }) {
+  const host = ctx.root;
+  let stateReady = false;
+  let state = { selected: null, accounts: [], learning: null }, registration, llm, registered = [];
+  const adapter = new ChatGPTPlanAdapter({ session: {
+    async request(...args) {
+      try { return await session.request(...args); }
+      catch (error) {
+        await refresh().catch(() => {});
+        throw error;
+      }
+    },
+    models: (...args) => session.models(...args),
+    async recordFailure(...args) { await session.recordFailure(...args); await refresh().catch(() => {}); syncRegistration(); },
+  }, fetcher, assertRequest: options => {
+    const runtime = host.get('arcfoldTreeRuntime');
+    if (!runtime || !runtime.nativeModels) throw blocked();
+    if (runtime.answerReview.rewriteIdentity(options)) return;
+    const identity = runtime.owner.assertRequest(options);
+    const job = runtime.jobs.get(identity.metadata.treeJobId);
+    if (!runtime.backgroundCanRun(job)) throw blocked();
+  } });
+  function syncRegistration(notify = true) {
+    if (!llm) return;
+    const next = state.accounts.map(account => chatGPTPlanProvider(account.id));
+    if (next.join() !== registered.join()) {
+      if (registration) registration.replace(next);
+      else if (next.length) registration = llm.registerAdapter(next, adapter);
+      registered = next;
+    }
+    if (notify) for (const provider of registered) host.emit('llm/models-updated', provider);
+  }
+  async function refresh() {
+    state = await session.status();
+    syncRegistration(false);
+    if (!stateReady) { stateReady = true; runtime()?.kick(); }
+    return state;
+  }
+  const active = () => state.accounts.find(account => account.id === state.selected && account.planAuthorized && !account.blocked);
+  function backgroundSelection(source) {
+    if (!stateReady) throw blocked();
+    const selected = state.learning;
+    if (!selected && !isChatGPTPlanProvider(source?.provider)) return source;
+    if (!selected || selected.mode === 'paused') throw blocked();
+    if (selected.mode === 'conversation') {
+      if (isChatGPTPlanProvider(source?.provider)) throw blocked();
+      return source;
+    }
+    if (selected.accountId && (active()?.id !== selected.accountId ||
+        isChatGPTPlanProvider(source?.provider) && source.provider !== selected.provider)) throw blocked();
+    return selected;
+  }
+  const canRunBackground = (selection, source) => {
+    if (!stateReady) return false;
+    if (!isChatGPTPlanProvider(selection?.provider) && !state.learning && !isChatGPTPlanProvider(source?.provider)) return true;
+    try {
+      const chosen = backgroundSelection(source);
+      return chosen?.provider === selection?.provider && chosen?.model === selection?.model;
+    } catch { return false; }
+  };
+  const runtime = () => host.get('arcfoldTreeRuntime');
+  const service = Object.freeze({
+    backgroundSelection, canRunBackground, isProvider: isChatGPTPlanProvider,
+    reviewSelection(main, configured) {
+      if (!state.learning && !isChatGPTPlanProvider(main.provider)) return configured;
+      return backgroundSelection(main);
+    },
+    async status({ sessionId } = {}) {
+      const current = await refresh(), mainDefault = host.get('agentDefaultModel')?.currentSelection();
+      const chat = sessionId && runtime()?.mainAgents.get(sessionId);
+      const main = sessionId ? chat?.model.current() : mainDefault;
+      const learning = current.learning;
+      return { ...current, learning, main: main ? { provider: main.provider, model: main.model } : null,
+        activeAccount: active()?.id ?? null, usingPlan: isChatGPTPlanProvider(main?.provider),
+        backgroundPaused: !canRunBackground(learning?.provider ? learning : main, main), usageURL };
+    },
+    async signIn({ accountId } = {}) {
+      if (accountId !== undefined && (typeof accountId !== 'string' || !accountIdFormat.test(accountId))) throw blocked();
+      // Poll status in the settings panel; the browser invocation never carries tokens.
+      const task = session.signIn({ accountId });
+      void task.catch(() => {}).finally(async () => { await refresh().catch(() => {}); syncRegistration(); runtime()?.kick(); });
+      return { started: true };
+    },
+    cancel() { session.cancel(); return { cancelled: true }; },
+    async disconnect() {
+      const result = await session.disconnect();
+      await refresh();
+      syncRegistration();
+      return result;
+    },
+    async resumeAfterLimit() {
+      await refresh();
+      await session.resumeAfterLimit(state.selected);
+      await refresh();
+      syncRegistration();
+      runtime()?.kick();
+      return { resumed: true };
+    },
+    async models() {
+      await refresh();
+      const account = active();
+      if (!account) return [];
+      return session.models(account.id);
+    },
+    async apiModels() {
+      if (!llm) return [];
+      const providers = llm.listProviders().filter(row => !isChatGPTPlanProvider(row.id));
+      const groups = await Promise.allSettled(providers.map(async ({ id }) => (await llm.listModels(id))
+        .map(model => ({ provider: id, model: model.id, label: model.name }))));
+      return groups.flatMap(group => group.status === 'fulfilled' ? group.value : []);
+    },
+    async setChoices({ model, main, background, backgroundModel = model, apiProvider, apiModel }, signal) {
+      if (typeof main !== 'boolean' || !['keep', 'plan', 'paused', 'conversation', 'api'].includes(background)
+          || !main && background === 'keep') throw blocked();
+      if (main && typeof model !== 'string' || background === 'plan' && typeof backgroundModel !== 'string') throw blocked();
+      await refresh();
+      const account = active(), defaults = main && host.get('agentDefaultModel');
+      const usePlan = main || background === 'plan';
+      if (main && !defaults || usePlan && !account) throw blocked();
+      if (usePlan) {
+        const available = await session.models(account.id, signal);
+        if (main && !available.some(row => row.id === model)
+            || background === 'plan' && !available.some(row => row.id === backgroundModel)) throw blocked();
+      }
+      signal?.throwIfAborted();
+      const planSelection = selected => ({ provider: chatGPTPlanProvider(account.id), model: selected, reasoningEffort: 'medium' });
+      const api = background === 'api' ? (await service.apiModels()).find(row => row.provider === apiProvider && row.model === apiModel) : null;
+      if (background === 'api' && !api) throw blocked();
+      if (background !== 'keep') {
+        let next = { mode: background };
+        if (background === 'plan') next = { ...next, ...planSelection(backgroundModel), accountId: account.id, contextWindow: 272000 };
+        if (api) {
+          const prepared = await host.llm.prepareCall({ provider: api.provider, model: api.model }, signal);
+          next = { ...next, ...prepared.config, contextWindow: prepared.context?.contextWindow ?? null };
+        }
+        await session.saveLearning(next, signal);
+      }
+      try {
+        if (main) {
+          signal?.throwIfAborted();
+          await defaults.saveSelection(planSelection(model));
+        }
+      } finally {
+        await refresh();
+        runtime()?.kick();
+      }
+      return { saved: true };
+    },
+    async manage() { await openBrowser(usageURL); return { opened: true }; },
+  });
+  ctx.inject(['llm'], owner => {
+    llm = owner.llm;
+    void refresh().catch(() => {});
+    owner.effect(() => () => { registration?.(); registration = undefined; llm = undefined; registered = []; }, 'Retire ChatGPT subscription routes');
+  });
+  ctx.effect(() => () => session.close(), 'Stop ChatGPT subscription requests');
+  ctx.provide('arcfoldChatGPTPlan', service);
+  return service;
+}

@@ -43,7 +43,7 @@ import { StartupTiming, untimed } from '../startup-timing.mjs';
 
 const program = { kind: 'program', id: 'tree-runtime' };
 const done = new Set(['committed', 'failed', 'invalid_output', 'stale', 'cancelled']);
-const busy = new Set(['NODE_BUSY', 'NODE_ORDER', 'LEARNING_UNKNOWN', 'LEARNING_PAUSED', 'WORKER_BUSY', 'WRITER_BUSY']);
+const busy = new Set(['NODE_BUSY', 'NODE_ORDER', 'LEARNING_UNKNOWN', 'LEARNING_PAUSED', 'chatgpt_background_paused', 'WORKER_BUSY', 'WRITER_BUSY']);
 
 // Keep preparation and the last synchronous dispatch check in one admission
 // interval. Requests already on the wire may overlap; no paid request is retried.
@@ -148,8 +148,11 @@ export class TreeRuntime {
     };
     this.backgroundModelConfig = (role, origin = {}) => {
       if (!followConversationModel) return modelConfig(role);
-      if (origin.agent) return modelConfig(role, origin.agent, origin.selection ?? origin.agent.model?.current?.() ?? origin.agent.model);
-      return modelConfig(role, undefined, sourceForBackground(origin)?.modelConfig);
+      const source = origin.agent ? origin.selection ?? origin.agent.model?.current?.() ?? origin.agent.model
+        : sourceForBackground(origin)?.modelConfig;
+      const plan = this.nativeModels && this.host.get('arcfoldChatGPTPlan');
+      const selected = plan && role !== 'attribution' && !origin.nativeCompaction ? plan.backgroundSelection(source) : source;
+      return modelConfig(role, origin.agent, selected);
     };
     this.backgroundModelConfig.source = sourceForBackground;
     this.writers = new WriterRouter({ repository, jobs: this.jobs, modelConfig: this.backgroundModelConfig, artifacts, createWriterOptions, defineTool });
@@ -259,7 +262,9 @@ export class TreeRuntime {
   async answerReviewModelConfig(agent, main, model, signal) {
     const selection = model && this.nativeModels ? await captureNativeSelection(this.host, agent, model, signal) :
       model ? { ...main.modelConfig, ...model } : main.modelConfig;
-    return this.modelConfig('answer_review', agent, selection);
+    const plan = this.nativeModels && this.host.get('arcfoldChatGPTPlan');
+    const selected = plan ? plan.reviewSelection(main.modelConfig, selection) : selection;
+    return this.modelConfig('answer_review', agent, selected);
   }
   mainJob(sessionId, nativeTurn) { return this.repo.list('tree_jobs', j => j.role === 'main' && j.trigger.nativeSessionId === sessionId && j.trigger.nativeTurn === nativeTurn)[0]; }
   verifyMainInput(job, request, { recordFailure = true } = {}) {
@@ -641,7 +646,7 @@ export class TreeRuntime {
     const scope = this.builder.scope(agent.session.id), nodeIds = scope?.nodeIds ?? [this.repo.rootId()];
     const key = digest(['native-compaction', agent.session.id, start.data.compactionId]), existing = this.repo.get('tree_jobs', digest(['model_job', 'consolidation', key]));
     const selection = this.nativeModels ? await captureNativeSelection(this.host, agent, agent.model.current(), signal) : undefined;
-    const job = existing ?? this.jobs.enqueue({ role: 'consolidation', key, nodeIds, revisionSet: {}, config: this.backgroundModelConfig('consolidation', { agent, selection }),
+    const job = existing ?? this.jobs.enqueue({ role: 'consolidation', key, nodeIds, revisionSet: {}, config: this.backgroundModelConfig('consolidation', { agent, selection, nativeCompaction: true }),
       trigger: { kind: 'threshold', reason: 'threshold', nativeCompaction: true },
       input: { scope: { nodeIds, ancestorPaths: nodeIds.map(id => this.repo.ancestors(id).map(n => n.id)), treeRevision: this.repo.meta().treeRevision }, sources, knownItems: [], changeReceipts: [],
         allowedIds: { nodeIds, subjectIds: [], fileIds: [] }, nativeCompaction: { sessionId: agent.session.id, inputHash: digest(input), previous,
@@ -697,6 +702,7 @@ export class TreeRuntime {
         !job.trigger?.nativeCompaction && !retiredConsolidation(job));
     let started = false;
     for (const job of ready.filter(j => !['main', 'attribution'].includes(j.role))) {
+      if (!this.backgroundCanRun(job)) continue;
       if (this.workers.size >= 2 || this.workers.has(job.id)) continue;
       if (job.role === 'script_writer' && [...this.workers.keys()].some(id => this.jobs.get(id).role === 'script_writer')) continue;
       try { this.jobs.prepare(job.id); }
@@ -720,6 +726,20 @@ export class TreeRuntime {
       started = true;
     }
     return started;
+  }
+  backgroundCanRun(job) {
+    const plan = this.nativeModels && this.host.get('arcfoldChatGPTPlan');
+    if (!plan || ['main', 'attribution'].includes(job.role) || job.trigger?.nativeCompaction) return true;
+    const origin = job.trigger ?? {};
+    let source = origin.mainModel;
+    try { source ??= this.backgroundModelConfig.source({ ...origin, nodeIds: job.nodeIds })?.modelConfig; }
+    catch { /* Older queued jobs may have lost their originating conversation. */ }
+    if (!plan.canRunBackground(job.modelConfig, source)) return false;
+    if (!plan.isProvider(job.modelConfig.provider)) return true;
+    const turnIds = new Set((job.input.turns ?? []).map(turn => turn.turnId));
+    if (!turnIds.size) return true;
+    return !this.repo.list('tree_jobs', row => row.role === 'main' && turnIds.has(row.trigger?.turnId))
+      .some(row => plan.isProvider(row.modelConfig.provider) && row.modelConfig.provider !== job.modelConfig.provider);
   }
   planScan() {
     this.learning.planCorrections((error, detail) => { if (!busy.has(error.code)) this.diagnostic('learning_checkpoint', error, detail); });

@@ -27,7 +27,7 @@ function wireImage(block) {
   if (block.detail !== 'auto' || !data || Buffer.from(data, 'base64').toString('base64') !== data)
     throw fail('unsupported_model_content', 'Only embedded native image bytes with automatic detail are supported.');
 }
-function functions(tools) {
+function validateResponsesFunctions(tools) {
   if (!Array.isArray(tools)) throw fail('unsupported_model_content', 'Client functions must be an array.');
   for (const tool of tools) {
     keys(tool, ['type', 'name', 'description', 'parameters', 'strict', 'defer_loading']);
@@ -48,7 +48,7 @@ function content(blocks, types) {
       throw fail('unsupported_model_content', 'Only text content is supported.');
   }
 }
-function inputItems(items) {
+export function validateResponsesInput(items) {
   if (!Array.isArray(items) || !items.length) throw fail('unsupported_model_content', 'Responses input is required.');
   for (const item of items) {
     if (item.type === 'additional_tools') {
@@ -56,7 +56,7 @@ function inputItems(items) {
       // order. Accept its exact declaration shape; never re-encode the history.
       keys(item, ['type', 'role', 'tools']);
       if (item.role !== 'developer') throw fail('unsupported_model_content', 'Local tool declarations require the developer role.');
-      functions(item.tools);
+      validateResponsesFunctions(item.tools);
     } else if (item.type === 'configuration_update') {
       keys(item, ['type', 'reasoning']); keys(item.reasoning, ['effort']);
       if (!efforts.includes(item.reasoning.effort)) throw fail('unsupported_model_content', 'Invalid historical reasoning configuration.');
@@ -84,7 +84,7 @@ function inputItems(items) {
       keys(item, ['type', 'call_id', 'execution', 'status', output ? 'tools' : 'arguments']);
       if (item.execution !== 'client' || item.status !== 'completed' || !text(item.call_id))
         throw fail('unsupported_model_content', 'Only completed local tool discovery history is supported.');
-      if (output) functions(item.tools);
+      if (output) validateResponsesFunctions(item.tools);
       else { keys(item.arguments, ['query', 'limit']);
         if (!text(item.arguments.query) || !positive(item.arguments.limit)) throw fail('unsupported_model_content', 'Invalid local tool history.'); }
     } else {
@@ -150,8 +150,8 @@ export class OpenAITransport extends MeteredTransport {
         last?.type !== 'configuration_update' || last.reasoning?.effort !== fixed.reasoningEffort ||
         JSON.stringify(body.include) !== JSON.stringify(['reasoning.encrypted_content']))
       throw fail('wire_configuration_changed', 'Pinned GPT-6 reasoning configuration changed.');
-    inputItems(body.input);
-    if (body.tools !== undefined) functions(body.tools);
+    validateResponsesInput(body.input);
+    if (body.tools !== undefined) validateResponsesFunctions(body.tools);
     // Fixed short retention preserves the pinned official default. Long/explicit
     // cache modes cannot be introduced by a request or ambient environment.
     if (body.prompt_cache_key !== undefined && (!text(body.prompt_cache_key) || body.prompt_cache_key.length > 64))
