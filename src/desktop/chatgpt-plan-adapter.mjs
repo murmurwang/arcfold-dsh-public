@@ -12,7 +12,7 @@ const noRetry = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'ChatGPT p
 const replayVersion = 'arcfold-chatgpt-plan-v1';
 const maxResponseBytes = 32 * 1024 * 1024;
 const replyTimeoutMs = 120_000;
-const consolidationTimeoutMs = 300_000;
+const backgroundTimeoutMs = 300_000;
 const connectionRetryDelayMs = 250;
 const diagnosticCodes = new Set([
   'EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT',
@@ -277,8 +277,9 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
           const code = typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{0,70}$/.test(error.code) ? '（' + error.code + '）' : '';
           throw new LlmError('本机会话检查未通过，请求未发送。' + code, 'CHATGPT_LOCAL_REQUEST_REJECTED');
         }
-        // Consolidation can review substantially more past turns than a chat reply.
-        deadline ??= AbortSignal.timeout(role === 'consolidation' ? consolidationTimeoutMs : replyTimeoutMs);
+        // Learning and consolidation can process large batches of past material.
+        const longBackgroundTask = role === 'learning' || role === 'consolidation';
+        deadline ??= AbortSignal.timeout(longBackgroundTask ? backgroundTimeoutMs : replyTimeoutMs);
         const signal = requestSignal = AbortSignal.any([bound, deadline]);
         signal.throwIfAborted();
         try {

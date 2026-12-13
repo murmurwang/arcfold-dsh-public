@@ -323,6 +323,52 @@ function completedPlanResponse(id, output) {
     { headers: { 'content-type': 'text/event-stream' } });
 }
 
+test('learning can finish after two minutes and times out at five without a resend', async t => {
+  const reply = await completedPlanResponse('resp_learning',
+    [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ready' }] }]).arrayBuffer();
+  for (const finish of ['complete', 'timeout']) {
+    await t.test(finish, async t => {
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      t.mock.method(AbortSignal, 'timeout', ms => {
+        const controller = new AbortController();
+        setTimeout(() => controller.abort(new DOMException('synthetic deadline', 'TimeoutError')), ms);
+        return controller.signal;
+      });
+      const entered = Promise.withResolvers();
+      let sends = 0;
+      const adapter = new ChatGPTPlanAdapter({
+        session: { request: (_account, _model, send) => send('synthetic', new AbortController().signal) },
+        assertRequest: () => 'learning',
+        fetcher(_url, { signal }) {
+          sends++;
+          const body = new ReadableStream({ start(controller) {
+            signal.addEventListener('abort', () => controller.error(signal.reason), { once: true });
+            if (finish === 'complete') setTimeout(() => {
+              controller.enqueue(new Uint8Array(reply));
+              controller.close();
+            }, 175_000);
+          } });
+          entered.resolve(signal);
+          return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+        },
+      });
+      const chunks = [];
+      const result = drain(adapter, networkOptions, chunk => chunks.push(chunk));
+      const checked = finish === 'complete' ? result : assert.rejects(result,
+        { code: 'CHATGPT_RESPONSE_TIMEOUT', message: /接收 ChatGPT 订阅回复超时/ });
+      const signal = await entered.promise;
+      const lastBeforeTerminal = finish === 'complete' ? 174_999 : 299_999;
+      t.mock.timers.tick(lastBeforeTerminal);
+      assert.equal(signal.aborted, false);
+      assert.deepEqual(chunks, []);
+      t.mock.timers.tick(1);
+      await checked;
+      assert.equal(sends, 1);
+      if (finish === 'complete') assert.equal(chunks.at(-1).reason.kind, 'stop');
+    });
+  }
+});
+
 test('a pre-send failure retries only the current model call under the same deadline', async t => {
   const deadlines = [];
   t.mock.method(AbortSignal, 'timeout', ms => {
