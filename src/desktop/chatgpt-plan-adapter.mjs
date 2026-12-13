@@ -3,18 +3,20 @@ import { createParser } from 'eventsource-parser';
 import { validateNativeModelInput } from '../metered-transport.mjs';
 import { validateResponsesInput } from '../openai-transport.mjs';
 import { responsesUsage } from '../openai-receipt.mjs';
-import { OPENAI_MODELS } from '../openai-models.mjs';
+import { CHATGPT_PLAN_MODELS } from '../openai-models.mjs';
 
 const providerPrefix = 'chatgpt-plan-';
 const endpoint = 'https://api.openai.com/v1/responses';
 const noRetry = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'ChatGPT plan');
 const replayVersion = 'arcfold-chatgpt-plan-v1';
 const maxResponseBytes = 32 * 1024 * 1024;
+const replyTimeoutMs = 120_000;
+const consolidationTimeoutMs = 300_000;
 export const chatGPTPlanProvider = accountId => providerPrefix + accountId;
 export const isChatGPTPlanProvider = provider => typeof provider === 'string' && provider.startsWith(providerPrefix);
 
 function wireRequest(options) {
-  if (!OPENAI_MODELS.includes(options.model) || options.temperature !== undefined || options.stop !== undefined
+  if (!CHATGPT_PLAN_MODELS.includes(options.model) || options.temperature !== undefined || options.stop !== undefined
       || options.reasoningEffort !== undefined && options.reasoningEffort !== 'medium')
     throw new LlmError('此 ChatGPT 订阅模型无法使用当前请求参数。', 'CHATGPT_REQUEST_UNSUPPORTED');
   validateNativeModelInput(options);
@@ -58,20 +60,35 @@ function wireRequest(options) {
   return { body, toolNames: new Set(tools.map(tool => tool.name)) };
 }
 
-function remoteFailure(code, status) {
+function remoteFailure(code, status, param, requestId) {
+  // Keep structured identifiers only. Provider messages can contain prompt
+  // fragments and must not reach the session log or UI.
+  const safeCode = typeof code === 'string' && /^[a-z][a-z0-9_]{0,95}$/.test(code) ? code : null;
+  const safeParam = typeof param === 'string' && /^[a-z][a-z0-9_.\[\]]{0,95}$/i.test(param) ? param : null;
+  const safeId = typeof requestId === 'string' && /^req_[a-z0-9]{8,100}$/i.test(requestId) ? requestId : undefined;
+  const detail = [status ? 'HTTP ' + status : null, safeCode, safeParam].filter(Boolean).join(' · ');
+  const failure = (message, id) => new LlmError(detail ? message + '（' + detail + '）' : message,
+    id, { status, requestId: safeId });
   if (status === 401 || status === 403 && code !== 'subscription_sharing_route_not_supported')
-    return new LlmError('ChatGPT 套餐权限当前不可用。请在 ChatGPT 设置中检查授权。', 'CHATGPT_PLAN_PERMISSION_REQUIRED');
+    return failure('ChatGPT 套餐权限当前不可用。请在 ChatGPT 设置中检查授权。', 'CHATGPT_PLAN_PERMISSION_REQUIRED');
   if (code === 'subscription_sharing_usage_unavailable')
-    return new LlmError('OpenAI 暂时无法确认套餐用量，请稍后重试。', 'CHATGPT_USAGE_UNAVAILABLE');
+    return failure('OpenAI 暂时无法确认套餐用量，请稍后重试。', 'CHATGPT_USAGE_UNAVAILABLE');
   if (status === 429 || code === 'subscription_sharing_usage_limit_exceeded')
-    return new LlmError('ChatGPT 套餐额度暂不可用。请在 ChatGPT 设置中查看额度后再发起。', 'CHATGPT_PLAN_LIMIT');
+    return failure('ChatGPT 套餐额度暂不可用。请在 ChatGPT 设置中查看额度后再发起。', 'CHATGPT_PLAN_LIMIT');
   if (status === 404 || code === 'model_not_found')
-    return new LlmError('此订阅模型当前不可用。请刷新可用模型并重新选择。', 'CHATGPT_MODEL_UNAVAILABLE');
-  return new LlmError('ChatGPT 订阅请求未完成。请检查模型和套餐权限。', 'CHATGPT_REQUEST_FAILED');
+    return failure('此订阅模型当前不可用。请刷新可用模型并重新选择。', 'CHATGPT_MODEL_UNAVAILABLE');
+  if (status === 400 || status === 422)
+    return failure('OpenAI 拒绝了本轮请求的参数。', 'CHATGPT_REQUEST_REJECTED');
+  if (status >= 500)
+    return failure('OpenAI 订阅服务暂未完成请求。', 'CHATGPT_SERVICE_UNAVAILABLE');
+  return failure('ChatGPT 订阅请求未完成。请检查模型和套餐权限。', 'CHATGPT_REQUEST_FAILED');
 }
 
+const timedOut = () => new LlmError('ChatGPT 订阅回复超时，结果未确认。', 'CHATGPT_RESPONSE_TIMEOUT');
 const interrupted = () => new LlmError('ChatGPT 订阅回复中断，工具请求未执行。', 'CHATGPT_STREAM_INTERRUPTED');
-const malformed = () => new LlmError('ChatGPT 订阅返回了无法识别的结果。', 'CHATGPT_RESPONSE_INVALID');
+const malformed = (stage = 'output') => new LlmError(
+  'ChatGPT 订阅返回了无法识别的结果（' + stage + '）。', 'CHATGPT_RESPONSE_INVALID');
+const responseRequestId = headers => headers.get('x-request-id') ?? headers.get('x-oai-request-id');
 
 function completedBlocks(response, toolNames) {
   if (!Array.isArray(response.output)) throw malformed();
@@ -120,14 +137,17 @@ function replayOutput(output) {
 }
 
 async function* responseChunks(response, model, toolNames, signal) {
-  if (!response.body || !response.headers.get('content-type')?.includes('text/event-stream')) throw malformed();
+  const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+  // Plan inference can return SSE without Content-Type. In that case the
+  // stream must still pass the same event, model, terminal and usage checks.
+  if (!response.body || contentType && contentType !== 'text/event-stream') throw malformed('content-type');
   const decoder = new TextDecoder('utf-8', { fatal: true });
   let identity, completed, bytes = 0, nextIndex = 0;
   const liveText = new Map();
   const pending = [];
   const textDelta = value => {
     if (!identity || !Number.isSafeInteger(value.output_index) || value.output_index < 0
-        || !Number.isSafeInteger(value.content_index) || value.content_index < 0 || typeof value.delta !== 'string') throw malformed();
+        || !Number.isSafeInteger(value.content_index) || value.content_index < 0 || typeof value.delta !== 'string') throw malformed('text-delta');
     const key = value.output_index + ':' + value.content_index;
     if (!liveText.has(key)) {
       const index = nextIndex++;
@@ -138,22 +158,23 @@ async function* responseChunks(response, model, toolNames, signal) {
     row.parts.push(value.delta);
     pending.push({ type: 'text-delta', index: row.index, text: value.delta });
   };
-  const parser = createParser({ maxBufferSize: maxResponseBytes, onError: () => { throw malformed(); }, onEvent(event) {
+  const parser = createParser({ maxBufferSize: maxResponseBytes, onError: () => { throw malformed('event-stream'); }, onEvent(event) {
     let value;
-    try { value = JSON.parse(event.data); } catch { throw malformed(); }
-    if (completed || !value || typeof value.type !== 'string' || event.event && event.event !== value.type) throw malformed();
+    try { value = JSON.parse(event.data); } catch { throw malformed('event-json'); }
+    if (completed || !value || typeof value.type !== 'string' || event.event && event.event !== value.type) throw malformed('event-type');
     if (value.type === 'error' || value.type === 'response.failed')
-      throw remoteFailure(value.code ?? value.response?.error?.code);
+      throw remoteFailure(value.code ?? value.response?.error?.code, undefined,
+        value.param ?? value.response?.error?.param, responseRequestId(response.headers));
     if (value.type === 'response.incomplete') throw interrupted();
     if (value.type === 'response.created') {
       if (identity || typeof value.response?.id !== 'string' || !value.response.id || value.response.model !== model)
-        throw malformed();
+        throw malformed('created');
       identity = value.response.id;
     }
     if (value.type === 'response.output_text.delta') textDelta(value);
     if (value.type === 'response.completed') {
       if (!identity || value.response?.id !== identity || value.response.model !== model
-          || value.response.status !== 'completed' || value.response.error != null) throw malformed();
+          || value.response.status !== 'completed' || value.response.error != null) throw malformed('completed');
       completed = value.response;
     }
   } });
@@ -161,7 +182,7 @@ async function* responseChunks(response, model, toolNames, signal) {
     for await (const chunk of response.body) {
       signal.throwIfAborted();
       bytes += chunk.length;
-      if (bytes > maxResponseBytes) throw malformed();
+      if (bytes > maxResponseBytes) throw malformed('size');
       parser.feed(decoder.decode(chunk, { stream: true }));
       for (const entry of pending.splice(0)) yield entry;
       if (completed) break;
@@ -175,10 +196,10 @@ async function* responseChunks(response, model, toolNames, signal) {
   const output = replayOutput(completed.output);
   if (output.length) validateResponsesInput(output);
   let usage;
-  try { usage = responsesUsage(completed.usage); } catch { throw malformed(); }
+  try { usage = responsesUsage(completed.usage); } catch { throw malformed('usage'); }
   const byKey = new Map(blocks.filter(row => row.key).map(row => [row.key, row.block]));
   for (const [key, { parts }] of liveText) {
-    if (byKey.get(key)?.text !== parts.join('')) throw malformed();
+    if (byKey.get(key)?.text !== parts.join('')) throw malformed('text-mismatch');
   }
   for (const { key, block } of blocks) {
     signal.throwIfAborted();
@@ -209,7 +230,7 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
     } catch { return []; }
   }
   async resolveModel(provider, id) {
-    if (!isChatGPTPlanProvider(provider) || !OPENAI_MODELS.includes(id))
+    if (!isChatGPTPlanProvider(provider) || !CHATGPT_PLAN_MODELS.includes(id))
       throw new LlmError('所选模型尚未适配 ChatGPT 订阅。', 'CHATGPT_MODEL_UNAVAILABLE');
     return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 272000 },
       reasoning: { efforts: [{ id: 'medium', name: 'Medium' }], defaultEffort: 'medium' } };
@@ -217,30 +238,44 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
   async *stream(options) {
     if (!isChatGPTPlanProvider(options.provider)) throw remoteFailure('model_not_found');
     const accountId = options.provider.slice(providerPrefix.length);
-    let dispatchedSession;
+    let dispatchedSession, deadline, requestSignal;
     try {
       const { body, toolNames } = wireRequest(options);
       const { response, signal } = await this.session.request(accountId, options.model, async (token, bound, sessionId) => {
         dispatchedSession = sessionId;
-        const signal = AbortSignal.any([bound, AbortSignal.timeout(120000)]);
-        signal.throwIfAborted();
-        this.assertRequest(options);
-        const response = await this.fetcher(endpoint, { method: 'POST', redirect: 'error', body, signal, headers: {
-          ...attributionHeaders(), 'Content-Type': 'application/json', Authorization: 'Bearer ' + token,
-        } });
+        bound.throwIfAborted();
+        let role;
+        try { role = this.assertRequest(options); } catch (error) {
+          const code = typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{0,70}$/.test(error.code) ? '（' + error.code + '）' : '';
+          throw new LlmError('本机会话检查未通过，请求未发送。' + code, 'CHATGPT_LOCAL_REQUEST_REJECTED');
+        }
+        // Consolidation can review substantially more past turns than a chat reply.
+        deadline = AbortSignal.timeout(role === 'consolidation' ? consolidationTimeoutMs : replyTimeoutMs);
+        const signal = requestSignal = AbortSignal.any([bound, deadline]);
+        let response;
+        try {
+          response = await this.fetcher(endpoint, { method: 'POST', redirect: 'error', body, signal, headers: {
+            ...attributionHeaders(), Accept: 'text/event-stream', 'Content-Type': 'application/json', Authorization: 'Bearer ' + token,
+          } });
+        } catch {
+          if (signal.aborted) throw interrupted();
+          throw new LlmError('未能连接 OpenAI 的订阅回复服务。请检查网络连接。', 'CHATGPT_NETWORK_FAILED');
+        }
         return { response, signal };
       }, options.signal);
       if (!response.ok) {
         const content = await response.json().catch(() => null);
-        throw remoteFailure(content?.error?.code, response.status);
+        throw remoteFailure(content?.error?.code ?? content?.code, response.status,
+          content?.error?.param, responseRequestId(response.headers));
       }
       yield* responseChunks(response, options.model, toolNames, signal);
     } catch (error) {
+      if (deadline?.aborted && requestSignal?.reason === deadline.reason) throw timedOut();
       if (error instanceof LlmError) {
         if (dispatchedSession) await this.session.recordFailure?.(accountId, dispatchedSession, error.code);
         throw error;
       }
-      if (typeof error.code === 'string' && /^chatgpt_[a-z_]+$/.test(error.code)) throw new LlmError(error.message, error.code.toUpperCase());
+      if (typeof error?.code === 'string' && /^chatgpt_[a-z_]+$/.test(error.code)) throw new LlmError(error.message, error.code.toUpperCase());
       throw new LlmError('ChatGPT 订阅请求未完成。请检查当前连接、模型和授权状态。', 'CHATGPT_REQUEST_FAILED');
     }
   }

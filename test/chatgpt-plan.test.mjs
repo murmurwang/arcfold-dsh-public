@@ -65,6 +65,7 @@ function fixture({ oddIdentity, identityOnly, cancel } = {}) {
     assert.equal(url, 'https://api.openai.com/v1/models');
     return Response.json({ models: [
       { slug: 'unadapted-model', display_name: 'Excluded', visibility: 'list' },
+      { slug: 'gpt-6.3-astra', display_name: 'Synthetic Astra 6.3', visibility: 'list' },
       { slug: 'gpt-6-astra', display_name: 'Dormant', visibility: 'hidden' },
       { slug: 'gpt-6.1-sol', display_name: 'Synthetic Sol', visibility: 'list' },
     ] });
@@ -100,7 +101,7 @@ test('validates sign-in, resumes after restart, serializes renewal and stops aft
   assert.equal((await second.status()).selected, accountId);
   f.persisted.accounts[accountId].expiresAt = Date.now() - 1;
   const calls = await Promise.all([second.models(accountId), second.models(accountId)]);
-  assert.deepEqual(calls[0], [{ id: 'gpt-6.1-sol', label: 'Synthetic Sol' }]);
+  assert.deepEqual(calls[0], [{ id: 'gpt-6.3-astra', label: 'Synthetic Astra 6.3' }, { id: 'gpt-6.1-sol', label: 'Synthetic Sol' }]);
   assert.equal(f.refreshed, 1);
   assert.equal(await second.request(accountId, 'gpt-6.1-sol', token => token), renewed.access_token);
   assert.deepEqual(await second.disconnect(), { disconnected: true, remoteRevoked: true });
@@ -234,4 +235,65 @@ test('confirmed quota and permission errors block further requests until an expl
   await session.signIn({ accountId: selected });
   await session.recordFailure(selected, sessionId, 'CHATGPT_PLAN_PERMISSION_REQUIRED');
   assert.equal(await session.request(selected, 'gpt-6.1-sol', token => token), tokenData.access_token);
+});
+
+test('Astra 6.3 uses the subscription transport and preserves sanitized upstream rejections', async () => {
+  const model = 'gpt-6.3-astra', provider = chatGPTPlanProvider('synthetic');
+  let called = 0;
+  const adapter = new ChatGPTPlanAdapter({ session: {request: (_a, _m, send) => send('synthetic', new AbortController().signal)},
+    assertRequest() {}, fetcher(url, request) {
+      called += 1;
+      assert.equal(url, 'https://api.openai.com/v1/responses');
+      assert.equal(JSON.parse(request.body).model, model);
+      const body = {error: {code:'subscription_sharing_unsupported_capability', param:'tools[0].type', message:'SYNTHETIC PRIVATE PROMPT'}};
+      return Response.json(body, {status:400, headers:{'x-request-id':'req_012345678901'}});
+    } });
+  assert.equal((await adapter.resolveModel(provider, model)).id, model);
+  await assert.rejects(async () => {
+    for await (const _ of adapter.stream({provider, model, reasoningEffort:'medium',
+      messages:[{role:'user',content:[{type:'text',text:'synthetic'}]}]})) {}
+  }, error => error.code === 'CHATGPT_REQUEST_REJECTED' && error.failure.status === 400 &&
+    error.failure.requestId === 'req_012345678901' && error.message.includes('tools[0].type') &&
+    !error.message.includes('SYNTHETIC PRIVATE PROMPT'));
+  assert.equal(called, 1);
+});
+
+test('plan SSE without a Content-Type still requires a completed response with usage', async () => {
+  const model = 'gpt-6.3-astra', provider = chatGPTPlanProvider('synthetic');
+  const id = 'resp_test';
+  const events = [
+    { type: 'response.created', response: { id, model } },
+    { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'ready' },
+    { type: 'response.completed', response: { id, model, status: 'completed', error: null,
+      output: [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ready' }] }],
+      usage: { input_tokens: 6, input_tokens_details: { cached_tokens: 0 },
+        output_tokens: 2, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 8 },
+    } },
+  ];
+  const frame = event => 'event: ' + event.type + '\ndata: ' + JSON.stringify(event) + '\n\n';
+  for (const [sequence, headers, error] of [
+    [events, {}, null],
+    [events, { 'content-type': 'text/html' }, 'CHATGPT_RESPONSE_INVALID'],
+    [events.slice(0, 1), {}, 'CHATGPT_STREAM_INTERRUPTED'],
+  ]) {
+    const adapter = new ChatGPTPlanAdapter({
+      session: { request: (_a, _m, send) => send('synthetic', new AbortController().signal) },
+      assertRequest() {},
+      fetcher: () => new Response(new TextEncoder().encode(sequence.map(frame).join('')), { headers }),
+    });
+    const chunks = [];
+    const read = async () => {
+      for await (const chunk of adapter.stream({ provider, model,
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'synthetic' }] }] })) chunks.push(chunk);
+    };
+    if (error) {
+      await assert.rejects(read, { code: error });
+      assert.deepEqual(chunks, []);
+      continue;
+    }
+    await read();
+    assert.equal(chunks.find(row => row.type === 'block-end').block.text, 'ready');
+    assert.equal(chunks.find(row => row.type === 'usage').usage.inputTokens, 6);
+    assert.equal(chunks.at(-1).reason.kind, 'stop');
+  }
 });

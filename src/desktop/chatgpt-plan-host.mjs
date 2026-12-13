@@ -1,5 +1,8 @@
 import { execFile } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { promisify } from 'node:util';
+import { ProxyAgent, fetch as undiciFetch } from 'undici';
 import { ChatGPTPlanAdapter, chatGPTPlanProvider, isChatGPTPlanProvider } from './chatgpt-plan-adapter.mjs';
 import { createChatGPTPlanOAuth, chatGPTPlanError } from './chatgpt-plan-oauth.mjs';
 import { createChatGPTPlanSession } from './chatgpt-plan-session.mjs';
@@ -14,10 +17,33 @@ async function openBrowser(url) {
   catch { throw chatGPTPlanError('chatgpt_browser_unavailable', '无法打开系统浏览器，请检查默认浏览器设置。'); }
 }
 
+function configuredPlanFetch(ctx, home) {
+  try {
+    const address = readFileSync(join(home, 'arcfold-chatgpt-plan', 'local-http-proxy'), 'utf8').trim();
+    const target = URL.parse(address);
+    if (target?.protocol !== 'http:' || target.hostname !== '127.0.0.1' || !target.port ||
+        target.pathname !== '/' || target.username || target.password || target.search || target.hash)
+      throw new Error('Invalid local ChatGPT proxy');
+    const dispatcher = new ProxyAgent({ uri: target.href });
+    ctx.effect(() => () => dispatcher.close(), 'Close the ChatGPT subscription connection');
+    return (url, init) => undiciFetch(url, { ...init, dispatcher });
+  } catch (error) {
+    if (error.code === 'ENOENT') return undefined;
+    // Leave the desktop usable, but do not silently switch an explicit route to direct.
+    ctx.logger?.warn('ChatGPT 订阅的本机代理配置无法使用，请检查 local-http-proxy。');
+    return async () => {
+      throw chatGPTPlanError('chatgpt_proxy_invalid', 'ChatGPT 订阅的本机代理配置无法使用。');
+    };
+  }
+}
+
 export function installChatGPTPlan(ctx, home) {
   if (process.platform !== 'darwin') return;
-  const oauth = createChatGPTPlanOAuth({ openBrowser });
-  return mountChatGPTPlan(ctx, { session: createChatGPTPlanSession({ vault: createChatGPTPlanVault(home), oauth }) });
+  const fetcher = configuredPlanFetch(ctx, home);
+  const oauth = createChatGPTPlanOAuth({ openBrowser, fetcher });
+  return mountChatGPTPlan(ctx, {
+    fetcher, session: createChatGPTPlanSession({ vault: createChatGPTPlanVault(home), oauth, fetcher }),
+  });
 }
 
 export function mountChatGPTPlan(ctx, { session, fetcher }) {
@@ -37,10 +63,11 @@ export function mountChatGPTPlan(ctx, { session, fetcher }) {
   }, fetcher, assertRequest: options => {
     const runtime = host.get('arcfoldTreeRuntime');
     if (!runtime || !runtime.nativeModels) throw blocked();
-    if (runtime.answerReview.rewriteIdentity(options)) return;
+    if (runtime.answerReview?.rewriteIdentity?.(options)) return;
     const identity = runtime.owner.assertRequest(options);
     const job = runtime.jobs.get(identity.metadata.treeJobId);
     if (!runtime.backgroundCanRun(job)) throw blocked();
+    return job.role;
   } });
   function syncRegistration(notify = true) {
     if (!llm) return;
