@@ -118,20 +118,3 @@ export function ChatGPTPlanSettings({ rpc }) {
     action('保存模型选择', () => void submit(), disabled || !main && background === 'keep' || main && !model || background === 'plan' && !backgroundModel || background === 'api' && apiIndex === ''),
     message && h('p', { role: 'status' }, message));
 }
-
-export function ChatGPTPlanUsage({ rpc, sessionId, readModel }) {
-  const [status, setStatus] = useState(null);
-  useEffect(() => {
-    let live = true;
-    const read = () => void request(rpc, 'planStatus', { sessionId }).then(next => { if (live) setStatus(next); }).catch(() => {});
-    read();
-    const stop = readModel?.(read);
-    window.addEventListener('focus', read);
-    return () => { live = false; stop?.(); window.removeEventListener('focus', read); };
-  }, [rpc, sessionId, readModel]);
-  if (!status?.usingPlan) return null;
-  const available = status.activeAccount && status.main?.provider === 'chatgpt-plan-' + status.activeAccount;
-  return h('div', null, available ? '用量来源 · ChatGPT 订阅' : 'ChatGPT 订阅已暂停',
-    ' ', h('a', { href: status.usageURL, target: '_blank', rel: 'noopener noreferrer' }, '管理套餐额度'),
-    status.backgroundPaused && h('span', null, ' · 后台学习已暂停'));
-}
