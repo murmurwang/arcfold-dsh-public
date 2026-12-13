@@ -13,7 +13,7 @@ const noRetry = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'ChatGPT p
 const replayVersion = 'arcfold-chatgpt-plan-v1';
 const maxResponseBytes = 32 * 1024 * 1024;
 const replyTimeoutMs = 120_000;
-const backgroundTimeoutMs = 300_000;
+const longReplyTimeoutMs = 300_000;
 const connectionRetryDelayMs = 250;
 const diagnosticCodes = new Set([
   'EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT',
@@ -299,7 +299,7 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
   async *stream(options) {
     if (!isChatGPTPlanProvider(options.provider)) throw remoteFailure('model_not_found');
     const accountId = options.provider.slice(providerPrefix.length);
-    let dispatchedSession, deadline, requestSignal, receiving = false;
+    let dispatchedSession, deadline, headerTimer, requestSignal, receiving = false;
     try {
       const { body, mainBody, toolNames } = wireRequest(options);
       const request = (parentSignal, canRetry) => this.session.request(accountId, options.model, async (token, bound, sessionId) => {
@@ -310,15 +310,25 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
           const code = typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{0,70}$/.test(error.code) ? '（' + error.code + '）' : '';
           throw new LlmError('本机会话检查未通过，请求未发送。' + code, 'CHATGPT_LOCAL_REQUEST_REJECTED');
         }
-        // Learning and consolidation can process large batches of past material.
-        const longBackgroundTask = role === 'learning' || role === 'consolidation';
-        deadline ??= AbortSignal.timeout(longBackgroundTask ? backgroundTimeoutMs : replyTimeoutMs);
+        // Both limits start on the first send and include any safe connection retry.
+        if (!deadline) {
+          const main = role === 'main';
+          const long = main || role === 'learning' || role === 'consolidation';
+          deadline = AbortSignal.timeout(long ? longReplyTimeoutMs : replyTimeoutMs);
+          if (main) {
+            const headers = new AbortController();
+            headerTimer = setTimeout(() => headers.abort(new DOMException('Response headers timed out', 'TimeoutError')), replyTimeoutMs);
+            headerTimer.unref?.();
+            deadline = AbortSignal.any([deadline, headers.signal]);
+          }
+        }
         const signal = requestSignal = AbortSignal.any([bound, deadline]);
         signal.throwIfAborted();
         try {
           const response = await this.fetcher(endpoint, { method: 'POST', redirect: 'error', body: role === 'main' ? mainBody : body, signal, headers: {
             ...attributionHeaders(), Accept: 'text/event-stream', 'Content-Type': 'application/json', Authorization: 'Bearer ' + token,
           } });
+          if (response.ok) clearTimeout(headerTimer);
           return { response, signal };
         } catch (error) {
           signal.throwIfAborted();
@@ -352,6 +362,8 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
       }
       if (typeof error?.code === 'string' && /^chatgpt_[a-z_]+$/.test(error.code)) throw new LlmError(error.message, error.code.toUpperCase());
       throw new LlmError('ChatGPT 订阅请求未完成。请检查当前连接、模型和授权状态。', 'CHATGPT_REQUEST_FAILED');
+    } finally {
+      clearTimeout(headerTimer);
     }
   }
 }

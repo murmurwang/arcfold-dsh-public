@@ -322,10 +322,33 @@ function completedPlanResponse(id, output, model = networkOptions.model) {
     { headers: { 'content-type': 'text/event-stream' } });
 }
 
-test('learning can finish after two minutes and times out at five without a resend', async t => {
+test('main still stops at two minutes without headers', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const entered = Promise.withResolvers();
+  let sends = 0;
+  const adapter = new ChatGPTPlanAdapter({
+    session: { request: (_account, _model, send) => send('synthetic', new AbortController().signal) },
+    assertRequest: () => 'main',
+    fetcher(_url, { signal }) {
+      sends++;
+      entered.resolve(signal);
+      return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+    },
+  });
+  const checked = assert.rejects(drain(adapter, networkOptions),
+    { code: 'CHATGPT_RESPONSE_TIMEOUT', message: /等待 ChatGPT 订阅回复超时/ });
+  const signal = await entered.promise;
+  t.mock.timers.tick(119_999);
+  assert.equal(signal.aborted, false);
+  t.mock.timers.tick(1);
+  await checked;
+  assert.equal(sends, 1);
+});
+
+for (const role of ['learning', 'main']) test(role + ' can finish after two minutes and times out at five without a resend', async t => {
   const reply = await completedPlanResponse('resp_learning',
     [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ready' }] }]).arrayBuffer();
-  for (const finish of ['complete', 'timeout']) {
+  for (const finish of ['complete', 'timeout', 'cancel']) {
     await t.test(finish, async t => {
       t.mock.timers.enable({ apis: ['setTimeout'] });
       t.mock.method(AbortSignal, 'timeout', ms => {
@@ -334,10 +357,11 @@ test('learning can finish after two minutes and times out at five without a rese
         return controller.signal;
       });
       const entered = Promise.withResolvers();
+      const account = new AbortController();
       let sends = 0;
       const adapter = new ChatGPTPlanAdapter({
-        session: { request: (_account, _model, send) => send('synthetic', new AbortController().signal) },
-        assertRequest: () => 'learning',
+        session: { request: (_account, _model, send) => send('synthetic', account.signal) },
+        assertRequest: () => role,
         fetcher(_url, { signal }) {
           sends++;
           const body = new ReadableStream({ start(controller) {
@@ -348,19 +372,23 @@ test('learning can finish after two minutes and times out at five without a rese
             }, 175_000);
           } });
           entered.resolve(signal);
-          return new Response(body, { headers: { 'content-type': 'text/event-stream' } });
+          return new Promise(resolve => setTimeout(() => resolve(new Response(body, { headers: { 'content-type': 'text/event-stream' } })), 30_000));
         },
       });
       const chunks = [];
       const result = drain(adapter, networkOptions, chunk => chunks.push(chunk));
       const checked = finish === 'complete' ? result : assert.rejects(result,
+        finish === 'cancel' ? { code: 'CHATGPT_STREAM_INTERRUPTED' } :
         { code: 'CHATGPT_RESPONSE_TIMEOUT', message: /接收 ChatGPT 订阅回复超时/ });
       const signal = await entered.promise;
+      t.mock.timers.tick(30_000);
+      await new Promise(setImmediate);
       const lastBeforeTerminal = finish === 'complete' ? 174_999 : 299_999;
-      t.mock.timers.tick(lastBeforeTerminal);
+      t.mock.timers.tick(lastBeforeTerminal - 30_000);
       assert.equal(signal.aborted, false);
       assert.deepEqual(chunks, []);
-      t.mock.timers.tick(1);
+      if (finish === 'cancel') account.abort();
+      else t.mock.timers.tick(1);
       await checked;
       assert.equal(sends, 1);
       if (finish === 'complete') assert.equal(chunks.at(-1).reason.kind, 'stop');
@@ -381,7 +409,7 @@ test('a pre-send failure retries only the current model call under the same dead
       authorizations++;
       return send('synthetic', signal ?? new AbortController().signal);
     } },
-    assertRequest() { guards++; },
+    assertRequest() { guards++; return 'main'; },
     fetcher(_url, { body }) {
       attempts.push(body);
       if (attempts.length === 1) return completedPlanResponse('resp_first',
@@ -409,7 +437,7 @@ test('a pre-send failure retries only the current model call under the same dead
   assert.equal(toolExecutions, 1);
   assert.equal(authorizations, 3);
   assert.equal(guards, 3);
-  assert.deepEqual(deadlines, [120_000, 120_000]);
+  assert.deepEqual(deadlines, [300_000, 300_000]);
 });
 
 test('network diagnostics are selected from safe codes, with a single retry for proven pre-send errors', async () => {
