@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { LlmAdapter, LlmError, attributionHeaders, resolveRetryPolicy } from '@deepseek-ai/dsh-llm';
 import { createParser } from 'eventsource-parser';
 import { validateNativeModelInput } from '../metered-transport.mjs';
@@ -12,6 +13,12 @@ const replayVersion = 'arcfold-chatgpt-plan-v1';
 const maxResponseBytes = 32 * 1024 * 1024;
 const replyTimeoutMs = 120_000;
 const consolidationTimeoutMs = 300_000;
+const connectionRetryDelayMs = 250;
+const diagnosticCodes = new Set([
+  'EAI_AGAIN', 'ENOTFOUND', 'ECONNREFUSED', 'UND_ERR_CONNECT_TIMEOUT',
+  'ECONNRESET', 'EPIPE', 'ETIMEDOUT', 'UND_ERR_SOCKET', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT',
+  'CERT_HAS_EXPIRED', 'ERR_TLS_CERT_ALTNAME_INVALID', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
+]);
 export const chatGPTPlanProvider = accountId => providerPrefix + accountId;
 export const isChatGPTPlanProvider = provider => typeof provider === 'string' && provider.startsWith(providerPrefix);
 
@@ -84,8 +91,29 @@ function remoteFailure(code, status, param, requestId) {
   return failure('ChatGPT 订阅请求未完成。请检查模型和套餐权限。', 'CHATGPT_REQUEST_FAILED');
 }
 
-const timedOut = () => new LlmError('ChatGPT 订阅回复超时，结果未确认。', 'CHATGPT_RESPONSE_TIMEOUT');
-const interrupted = () => new LlmError('ChatGPT 订阅回复中断，工具请求未执行。', 'CHATGPT_STREAM_INTERRUPTED');
+const transportDetail = cause => diagnosticCodes.has(cause?.code) ? '（' + cause.code + '）' : '';
+const timedOut = receiving => new LlmError(
+  (receiving ? '接收 ChatGPT 订阅回复超时' : '等待 ChatGPT 订阅回复超时') + '，结果未确认。', 'CHATGPT_RESPONSE_TIMEOUT');
+const interrupted = cause => new LlmError(
+  'ChatGPT 订阅回复中断' + transportDetail(cause) + '，本次调用的工具请求未执行。', 'CHATGPT_STREAM_INTERRUPTED');
+
+function sendFailure(error) {
+  if (error?.code === 'chatgpt_proxy_invalid') {
+    return { failure: new LlmError('ChatGPT 订阅的本机代理配置无法使用。', 'CHATGPT_PROXY_INVALID') };
+  }
+  const cause = error?.cause ?? error;
+  const code = cause?.code;
+  const dnsFailure = cause?.syscall === 'getaddrinfo' && (code === 'EAI_AGAIN' || code === 'ENOTFOUND');
+  // These errors describe socket setup, before the POST can go over that connection.
+  // A reset, a response timeout, or missing headers alone cannot prove that.
+  const connectFailure = code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'ECONNREFUSED' && cause?.syscall === 'connect';
+  const stage = dnsFailure ? '解析 ChatGPT 订阅服务地址失败'
+    : connectFailure ? '建立 ChatGPT 订阅服务连接失败' : '未收到 ChatGPT 订阅服务的回复，结果未确认';
+  return {
+    failure: new LlmError(stage + transportDetail(cause) + '。', 'CHATGPT_NETWORK_FAILED'),
+    retry: code === 'EAI_AGAIN' && dnsFailure || connectFailure,
+  };
+}
 const malformed = (stage = 'output') => new LlmError(
   'ChatGPT 订阅返回了无法识别的结果（' + stage + '）。', 'CHATGPT_RESPONSE_INVALID');
 const responseRequestId = headers => headers.get('x-request-id') ?? headers.get('x-oai-request-id');
@@ -188,7 +216,7 @@ async function* responseChunks(response, model, toolNames, signal) {
       if (completed) break;
     }
     parser.feed(decoder.decode());
-  } catch (error) { throw error instanceof LlmError ? error : interrupted(); }
+  } catch (error) { throw error instanceof LlmError ? error : interrupted(error?.cause ?? error); }
   signal.throwIfAborted();
   if (!completed) throw interrupted();
   // Deliver tool calls only after a successful terminal event and recheck the entire output first.
@@ -238,10 +266,10 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
   async *stream(options) {
     if (!isChatGPTPlanProvider(options.provider)) throw remoteFailure('model_not_found');
     const accountId = options.provider.slice(providerPrefix.length);
-    let dispatchedSession, deadline, requestSignal;
+    let dispatchedSession, deadline, requestSignal, receiving = false;
     try {
       const { body, toolNames } = wireRequest(options);
-      const { response, signal } = await this.session.request(accountId, options.model, async (token, bound, sessionId) => {
+      const request = (parentSignal, canRetry) => this.session.request(accountId, options.model, async (token, bound, sessionId) => {
         dispatchedSession = sessionId;
         bound.throwIfAborted();
         let role;
@@ -250,19 +278,31 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
           throw new LlmError('本机会话检查未通过，请求未发送。' + code, 'CHATGPT_LOCAL_REQUEST_REJECTED');
         }
         // Consolidation can review substantially more past turns than a chat reply.
-        deadline = AbortSignal.timeout(role === 'consolidation' ? consolidationTimeoutMs : replyTimeoutMs);
+        deadline ??= AbortSignal.timeout(role === 'consolidation' ? consolidationTimeoutMs : replyTimeoutMs);
         const signal = requestSignal = AbortSignal.any([bound, deadline]);
-        let response;
+        signal.throwIfAborted();
         try {
-          response = await this.fetcher(endpoint, { method: 'POST', redirect: 'error', body, signal, headers: {
+          const response = await this.fetcher(endpoint, { method: 'POST', redirect: 'error', body, signal, headers: {
             ...attributionHeaders(), Accept: 'text/event-stream', 'Content-Type': 'application/json', Authorization: 'Bearer ' + token,
           } });
-        } catch {
-          if (signal.aborted) throw interrupted();
-          throw new LlmError('未能连接 OpenAI 的订阅回复服务。请检查网络连接。', 'CHATGPT_NETWORK_FAILED');
+          return { response, signal };
+        } catch (error) {
+          signal.throwIfAborted();
+          const { failure, retry } = sendFailure(error);
+          if (canRetry && retry) return { signal, retry };
+          throw failure;
         }
-        return { response, signal };
-      }, options.signal);
+      }, parentSignal);
+      let result = await request(options.signal, true);
+      if (result.retry) {
+        await delay(connectionRetryDelayMs, undefined, { signal: result.signal });
+        result.signal.throwIfAborted();
+        // The first request's account and deadline can still cancel the retry.
+        result = await request(result.signal, false);
+      }
+      const { response, signal } = result;
+      receiving = true;
+      signal.throwIfAborted();
       if (!response.ok) {
         const content = await response.json().catch(() => null);
         throw remoteFailure(content?.error?.code ?? content?.code, response.status,
@@ -270,7 +310,8 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
       }
       yield* responseChunks(response, options.model, toolNames, signal);
     } catch (error) {
-      if (deadline?.aborted && requestSignal?.reason === deadline.reason) throw timedOut();
+      if (deadline?.aborted && requestSignal?.reason === deadline.reason) throw timedOut(receiving);
+      if (requestSignal?.aborted || options.signal?.aborted) throw interrupted();
       if (error instanceof LlmError) {
         if (dispatchedSession) await this.session.recordFailure?.(accountId, dispatchedSession, error.code);
         throw error;

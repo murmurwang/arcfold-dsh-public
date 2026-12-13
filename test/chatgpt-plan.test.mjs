@@ -4,6 +4,7 @@ import test from 'node:test';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { setImmediate as nextTick } from 'node:timers/promises';
 import { createChatGPTPlanVault } from '../src/desktop/chatgpt-plan-vault.mjs';
 import { ChatGPTPlanAdapter, chatGPTPlanProvider } from '../src/desktop/chatgpt-plan-adapter.mjs';
 import { createChatGPTPlanOAuth } from '../src/desktop/chatgpt-plan-oauth.mjs';
@@ -296,4 +297,161 @@ test('plan SSE without a Content-Type still requires a completed response with u
     assert.equal(chunks.find(row => row.type === 'usage').usage.inputTokens, 6);
     assert.equal(chunks.at(-1).reason.kind, 'stop');
   }
+});
+
+const networkOptions = {
+  provider: chatGPTPlanProvider('synthetic'),
+  model: 'gpt-6.3-astra',
+  messages: [{ role: 'user', content: [{ type: 'text', text: 'Synthetic task' }] }],
+  tools: [{ name: 'write', description: 'Synthetic write', parameters: { type: 'object' } }],
+};
+const temporaryDns = { code: 'EAI_AGAIN', syscall: 'getaddrinfo' };
+const transportError = cause => new TypeError('synthetic private request', { cause });
+const drain = async (adapter, options, onChunk = () => {}) => {
+  for await (const chunk of adapter.stream(options)) onChunk(chunk);
+};
+
+function completedPlanResponse(id, output) {
+  const model = networkOptions.model;
+  const events = [
+    { type: 'response.created', response: { id, model } },
+    { type: 'response.completed', response: { id, model, status: 'completed', output,
+      usage: { input_tokens: 6, input_tokens_details: { cached_tokens: 0 },
+        output_tokens: 2, output_tokens_details: { reasoning_tokens: 0 }, total_tokens: 8 } } },
+  ];
+  return new Response(events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join(''),
+    { headers: { 'content-type': 'text/event-stream' } });
+}
+
+test('a pre-send failure retries only the current model call under the same deadline', async t => {
+  const deadlines = [];
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    deadlines.push(ms);
+    return new AbortController().signal;
+  });
+  const attempts = [];
+  let authorizations = 0, guards = 0, toolExecutions = 0;
+  const adapter = new ChatGPTPlanAdapter({
+    session: { request(_account, _model, send, signal) {
+      authorizations++;
+      return send('synthetic', signal ?? new AbortController().signal);
+    } },
+    assertRequest() { guards++; },
+    fetcher(_url, { body }) {
+      attempts.push(body);
+      if (attempts.length === 1) return completedPlanResponse('resp_first',
+        [{ type: 'function_call', name: 'write', call_id: 'call_test', arguments: '{}' }]);
+      if (attempts.length === 2) throw transportError(temporaryDns);
+      return completedPlanResponse('resp_second',
+        [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ready' }] }]);
+    },
+  });
+  let tool;
+  await drain(adapter, networkOptions, chunk => {
+    if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') {
+      tool = chunk.block;
+      toolExecutions++;
+    }
+  });
+  const messages = [...networkOptions.messages, { role: 'assistant', content: [tool] },
+    { role: 'tool', toolCallId: tool.id, content: [{ type: 'text', text: 'written' }] }];
+  const chunks = [];
+  await drain(adapter, { ...networkOptions, messages }, chunk => chunks.push(chunk));
+  assert.equal(chunks.find(chunk => chunk.type === 'block-end').block.text, 'ready');
+  assert.equal(chunks.filter(chunk => chunk.type === 'usage').length, 1);
+  assert.equal(attempts.length, 3);
+  assert.equal(attempts[1], attempts[2]);
+  assert.equal(toolExecutions, 1);
+  assert.equal(authorizations, 3);
+  assert.equal(guards, 3);
+  assert.deepEqual(deadlines, [120_000, 120_000]);
+});
+
+test('network diagnostics are selected from safe codes, with a single retry for proven pre-send errors', async () => {
+  const cases = [
+    [temporaryDns, 'EAI_AGAIN', '解析', 2],
+    [{ code: 'UND_ERR_CONNECT_TIMEOUT' }, 'UND_ERR_CONNECT_TIMEOUT', '建立', 2],
+    [{ code: 'ENOTFOUND', syscall: 'getaddrinfo' }, 'ENOTFOUND', '解析', 1],
+    [{ code: 'ECONNRESET', syscall: 'read' }, 'ECONNRESET', '结果未确认', 1],
+    [{ code: 'UND_ERR_HEADERS_TIMEOUT' }, 'UND_ERR_HEADERS_TIMEOUT', '结果未确认', 1],
+    [{ code: 'SYNTHETIC_SECRET_CODE' }, '', '结果未确认', 1],
+  ];
+  for (const [cause, safeCode, stage, expectedSends] of cases) {
+    let sends = 0;
+    const adapter = new ChatGPTPlanAdapter({
+      session: { request: (_account, _model, send) => send('synthetic', new AbortController().signal) },
+      assertRequest() {},
+      fetcher() {
+        sends++;
+        throw transportError({ ...cause, address: 'private.example', token: 'synthetic private token' });
+      },
+    });
+    await assert.rejects(drain(adapter, networkOptions), error => {
+      assert.equal(error.code, 'CHATGPT_NETWORK_FAILED');
+      assert.ok(error.message.includes(stage));
+      if (safeCode) assert.ok(error.message.includes(safeCode));
+      assert.doesNotMatch(JSON.stringify(error) + error.message, /synthetic private|private\.example|SYNTHETIC_SECRET_CODE/);
+      return true;
+    });
+    assert.equal(sends, expectedSends);
+  }
+});
+
+test('cancellation, deadline and permission are honored before a retry', async t => {
+  for (const stop of ['cancel', 'timeout', 'permission']) {
+    await t.test(stop, async t => {
+      const caller = new AbortController();
+      const deadline = new AbortController();
+      t.mock.method(AbortSignal, 'timeout', () => deadline.signal);
+      const attempted = Promise.withResolvers();
+      let sends = 0, checks = 0;
+      const adapter = new ChatGPTPlanAdapter({
+        session: { request: (_account, _model, send, signal) => send('synthetic', signal) },
+        assertRequest() {
+          if (++checks === 2 && stop === 'permission') throw new Error('synthetic private permission');
+        },
+        fetcher() {
+          sends++;
+          attempted.resolve();
+          throw transportError(temporaryDns);
+        },
+      });
+      const code = { cancel: 'CHATGPT_STREAM_INTERRUPTED', timeout: 'CHATGPT_RESPONSE_TIMEOUT',
+        permission: 'CHATGPT_LOCAL_REQUEST_REJECTED' }[stop];
+      const checked = assert.rejects(drain(adapter, { ...networkOptions, signal: caller.signal }), { code });
+      await attempted.promise;
+      await nextTick();
+      if (stop === 'cancel') caller.abort();
+      if (stop === 'timeout') deadline.abort(new DOMException('synthetic timeout', 'TimeoutError'));
+      await checked;
+      assert.equal(sends, 1);
+      assert.equal(checks, stop === 'permission' ? 2 : 1);
+    });
+  }
+});
+
+test('a connection reset after partial streamed output is reported without redispatching or releasing tools', async () => {
+  const encoder = new TextEncoder();
+  const events = [
+    { type: 'response.created', response: { id: 'resp_partial', model: networkOptions.model } },
+    { type: 'response.output_text.delta', output_index: 0, content_index: 0, delta: 'partial' },
+    { type: 'response.output_item.done', item: { type: 'function_call', name: 'write', call_id: 'call_test', arguments: '{}' } },
+  ];
+  let sends = 0;
+  const adapter = new ChatGPTPlanAdapter({
+    session: { request: (_account, _model, send) => send('synthetic', new AbortController().signal) },
+    assertRequest() {},
+    fetcher() {
+      sends++;
+      return new Response((async function* () {
+        yield encoder.encode(events.map(event => 'data: ' + JSON.stringify(event) + '\n\n').join(''));
+        throw transportError({ code: 'ECONNRESET', syscall: 'read' });
+      })(), { headers: { 'content-type': 'text/event-stream' } });
+    },
+  });
+  const chunks = [];
+  await assert.rejects(drain(adapter, networkOptions, chunk => chunks.push(chunk)),
+    { code: 'CHATGPT_STREAM_INTERRUPTED', message: /回复中断.*ECONNRESET/ });
+  assert.deepEqual(chunks.map(chunk => chunk.type), ['block-start', 'text-delta']);
+  assert.equal(sends, 1);
 });

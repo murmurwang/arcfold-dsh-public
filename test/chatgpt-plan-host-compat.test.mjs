@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { ProxyAgent, fetch as undiciFetch } from 'undici';
+import { ChatGPTPlanAdapter } from '../src/desktop/chatgpt-plan-adapter.mjs';
 import { installChatGPTPlan, mountChatGPTPlan } from '../src/desktop/chatgpt-plan-host.mjs';
 
 test('older AnswerReview still uses the normal job guard for subscription dispatch', async () => {
@@ -127,3 +131,49 @@ test('desktop proxy configuration is local, optional and never logged verbatim',
       assert.equal(failed.warnings[0].includes(invalid), false);
     }
   });
+
+test('the local proxy path retries TCP connection refusal once and never falls back to direct', async t => {
+  const proxy = createServer();
+  let tunnels = 0;
+  proxy.on('connect', (_request, socket) => {
+    tunnels++;
+    socket.end('HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n');
+  });
+  async function listen(port) {
+    proxy.listen(port, '127.0.0.1');
+    await once(proxy, 'listening');
+  }
+  await listen(0);
+  const { port } = proxy.address();
+  const closed = once(proxy, 'close');
+  proxy.close();
+  await closed;
+  const dispatcher = new ProxyAgent({ uri: 'http://127.0.0.1:' + port });
+  t.after(async () => {
+    await dispatcher.destroy();
+    if (proxy.listening) await new Promise(resolve => proxy.close(resolve));
+  });
+  let attempts = 0;
+  const adapter = new ChatGPTPlanAdapter({
+    session: { request: (_account, _model, send) => send('synthetic', new AbortController().signal) },
+    assertRequest() {},
+    async fetcher(url, init) {
+      attempts++;
+      try { return await undiciFetch(url, { ...init, dispatcher }); }
+      catch (error) {
+        if (attempts === 1) {
+          assert.equal(error.cause?.code, 'ECONNREFUSED');
+          assert.equal(error.cause?.syscall, 'connect');
+          await listen(port);
+        }
+        throw error;
+      }
+    },
+  });
+  await assert.rejects(async () => {
+    for await (const _ of adapter.stream({ provider: 'chatgpt-plan-test', model: 'gpt-6.3-astra',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'synthetic' }] }] })) { /* drain */ }
+  }, { code: 'CHATGPT_NETWORK_FAILED', message: /结果未确认/ });
+  assert.equal(attempts, 2);
+  assert.equal(tunnels, 1);
+});
