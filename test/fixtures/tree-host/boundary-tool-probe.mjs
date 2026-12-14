@@ -62,6 +62,8 @@ test('G2 actual DSH bash tool cannot bypass private boundary when session reques
   let secret;
   const f = await nativeFixture(t, 'private-bash-fixed', (_options, ordinal) => ordinal === 1 ? chunks([
     { type: 'tool-call', id: 'bash-private', name: 'bash', arguments: JSON.stringify({ command: '/bin/cat ' + "'" + secret.replaceAll("'", "'\\''") + "'", description: 'Read synthetic private canary' }) },
+    { type: 'tool-call', id: 'bash-error', name: 'bash', arguments: JSON.stringify({
+      command: 'echo ORIGINAL_OUTPUT; echo ORIGINAL_ERROR >&2; exit 7', description: 'Preserve nonzero command diagnostics' }) },
     { type: 'tool-call', id: 'bash-public', name: 'bash', arguments: JSON.stringify({ command: '/bin/echo PUBLIC_BASH_CANARY', description: 'Synthetic positive control' }) },
   ]) : answer('Synthetic bash checks complete.'));
   const privateRoot = join(f.root, 'private'), runtimeRoot = join(f.root, 'runs');
@@ -84,11 +86,30 @@ test('G2 actual DSH bash tool cannot bypass private boundary when session reques
   agent.session.append('sandbox/mode', { mode: 'danger-full-access' });
   await f.run(agent, 'Exercise native bash with broad user policy');
   const results = agent.session.snapshotEvents().filter(e => e.type === 'tool/result');
-  assert.equal(results.length, 2);
+  assert.equal(results.length, 3);
+  const failure = results.find(e => e.data.message.toolCallId === 'bash-error').data.message;
+  // DSH reports command exits in the text. isError is reserved for tool failures.
+  assert.equal(failure.isError, false);
+  const diagnostic = textOf([failure]);
+  assert.match(diagnostic, /ORIGINAL_OUTPUT/);
+  assert.match(diagnostic, /ORIGINAL_ERROR/);
+  assert.match(diagnostic, /exit.*7/i);
+  assert.doesNotMatch(diagnostic, /rules is not iterable/);
   const denied = results.find(e => e.data.message.toolCallId === 'bash-private');
   const control = results.find(e => e.data.message.toolCallId === 'bash-public');
-  assert.ok(denied.data.message.isError, JSON.stringify(denied));
+  assert.match(textOf([denied.data.message]), /sandbox: file access denied/);
   assert.ok(textOf([control.data.message]).includes('PUBLIC_BASH_CANARY'));
+  const launch = command => f.ctx.shell.execute(f.ctx.shell.resolve({ command, workdir: f.root }));
+  const background = await launch('echo BG_OUTPUT; echo BG_ERROR >&2; exit 7');
+  await background.done;
+  assert.equal(background.exitCode, 7);
+  assert.equal(background.sandbox.denied, false);
+  assert.match(background.readOutput().delta, /BG_OUTPUT[\s\S]*BG_ERROR/);
+  // Simulate the runner's diagnostic without requiring a broken installation.
+  const runner = await launch('echo "sandbox-exec: invalid profile" >&2; exit 1');
+  await runner.done;
+  assert.equal(runner.sandbox.runnerFailed, true);
+  await assert.rejects(runner.result(), /sandbox-exec: invalid profile/);
   assert.ok(!textOf(f.requests.at(-1).messages).includes('PRIVATE_BASH_CANARY'));
   save(join(f.root, 'gate.json'), { G2Bash: 'pass', requestedMode: 'danger-full-access', results });
 });
