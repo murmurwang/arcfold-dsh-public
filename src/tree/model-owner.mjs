@@ -22,6 +22,38 @@ function matchesJobMessage(message, original) {
   const actual = canonicalJson(message);
   return actual === canonicalJson(original) || actual === canonicalJson(projectJobMessage(original));
 }
+// A main job spans many native steps. Keep its admitted config immutable and
+// prove a later directory from the host events, never from model text alone.
+function confirmedDirectory(session, job, position, messages, cwd) {
+  const { turn, step, stepStartSeq } = position;
+  if (job.role !== 'main' || turn !== job.trigger.nativeTurn || session.id !== job.trigger.nativeSessionId) return false;
+  const events = session.snapshotEvents();
+  const start = events.findLast(e => e.type === 'turn/start');
+  const change = events.findLast(e => e.type === 'working-directory/change');
+  if (!start || start.data.turn !== turn || !change || change.seq <= start.seq ||
+      change.seq >= stepStartSeq || change.data.cwd !== cwd) return false;
+  const call = events.findLast(e => e.seq < change.seq && e.type === 'tool/call');
+  if (!call || call.seq <= start.seq || call.data.name !== 'working_directory' ||
+      call.data.turn !== turn || !(call.data.step < step) || !call.data.callId) return false;
+  if (events.some(e => e.seq > call.seq && e.seq < change.seq &&
+      (e.type === 'working-directory/change' || e.type === 'step/end'))) return false;
+  let args;
+  try { args = JSON.parse(call.data.arguments); } catch { return false; }
+  if (typeof args?.cd !== 'string' || !args.cd.trim()) return false;
+  const result = events.find(e => e.seq > call.seq && e.type === 'tool/result' &&
+    e.data.message.toolCallId === call.data.callId);
+  if (!result || result.seq <= change.seq || result.seq >= stepStartSeq ||
+      result.data.turn !== turn || result.data.step !== call.data.step) return false;
+  const message = result.data.message;
+  if (message.isError !== false || message.content.length !== 1 ||
+      message.content[0].type !== 'text' || message.content[0].text !== cwd) return false;
+  const context = messages.findLast(m => m.source?.kind === 'runtime-context');
+  const sections = context?.source.sections?.filter(s => s.name === 'working-directory:current');
+  const expected = directoryContext(cwd).source.sections[0].text;
+  return context?.source.form === 'snapshot' && sections?.length === 1 && sections[0].text === expected &&
+    context.content.some(b => b.type === 'text' && b.text.split('\n').includes(expected));
+}
+
 const requestHash = options =>digest({ messages: options.messages, tools: options.tools ?? [], toolHistory: options.toolHistory ?? null });
 export function nativePosition(session, allowRetry = false) {
   const events = session.snapshotEvents(), start = events.findLast(e => e.type === 'step/start'), turn = events.findLast(e => e.type === 'turn/start');
@@ -152,7 +184,11 @@ export class TreeModelOwner {
   assertRequest(options) {
     const identity = this.identity(options), job = this.jobFor(options.sessionId);
     if (job.status !== 'submitted') fail('MODEL_OWNER', 'Job is no longer submitted');
-    if (this.host.workingDirectory && this.host.workingDirectory.get(this.host.sessions.get(options.sessionId)) !== job.modelConfig.cwd) fail('WORKSPACE_CHANGED', 'Native working directory changed');
+    if (this.host.workingDirectory) {
+      const session = this.host.sessions.get(options.sessionId), cwd = this.host.workingDirectory.get(session);
+      if (cwd !== job.modelConfig.cwd && !confirmedDirectory(session, job, identity.metadata, options.messages, cwd))
+        fail('WORKSPACE_CHANGED', 'Native working directory changed');
+    }
     return identity;
   }
   async setup(agentCtx, id) {
