@@ -266,7 +266,7 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
   async *stream(options) {
     if (!isChatGPTPlanProvider(options.provider)) throw remoteFailure('model_not_found');
     const accountId = options.provider.slice(providerPrefix.length);
-    let dispatchedSession, deadline, headerTimer, requestSignal, receiving = false;
+    let dispatchedSession, deadline, requestSignal, receiving = false;
     try {
       const { body, toolNames } = wireRequest(options);
       const request = (parentSignal, canRetry) => this.session.request(accountId, options.model, async (token, bound, sessionId) => {
@@ -277,25 +277,15 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
           const code = typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{0,70}$/.test(error.code) ? '（' + error.code + '）' : '';
           throw new LlmError('本机会话检查未通过，请求未发送。' + code, 'CHATGPT_LOCAL_REQUEST_REJECTED');
         }
-        // Both limits start on the first send and include any safe connection retry.
-        if (!deadline) {
-          const main = role === 'main';
-          const long = main || role === 'learning' || role === 'consolidation';
-          deadline = AbortSignal.timeout(long ? longReplyTimeoutMs : replyTimeoutMs);
-          if (main) {
-            const headers = new AbortController();
-            headerTimer = setTimeout(() => headers.abort(new DOMException('Response headers timed out', 'TimeoutError')), replyTimeoutMs);
-            headerTimer.unref?.();
-            deadline = AbortSignal.any([deadline, headers.signal]);
-          }
-        }
+        // One deadline covers connection retries, delayed headers and the entire body.
+        const long = role === 'main' || role === 'learning' || role === 'consolidation';
+        deadline ??= AbortSignal.timeout(long ? longReplyTimeoutMs : replyTimeoutMs);
         const signal = requestSignal = AbortSignal.any([bound, deadline]);
         signal.throwIfAborted();
         try {
           const response = await this.fetcher(endpoint, { method: 'POST', redirect: 'error', body, signal, headers: {
             ...attributionHeaders(), Accept: 'text/event-stream', 'Content-Type': 'application/json', Authorization: 'Bearer ' + token,
           } });
-          if (response.ok) clearTimeout(headerTimer);
           return { response, signal };
         } catch (error) {
           signal.throwIfAborted();
@@ -329,8 +319,6 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
       }
       if (typeof error?.code === 'string' && /^chatgpt_[a-z_]+$/.test(error.code)) throw new LlmError(error.message, error.code.toUpperCase());
       throw new LlmError('ChatGPT 订阅请求未完成。请检查当前连接、模型和授权状态。', 'CHATGPT_REQUEST_FAILED');
-    } finally {
-      clearTimeout(headerTimer);
     }
   }
 }

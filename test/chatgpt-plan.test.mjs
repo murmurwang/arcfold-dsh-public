@@ -322,8 +322,13 @@ function completedPlanResponse(id, output, model = networkOptions.model) {
     { headers: { 'content-type': 'text/event-stream' } });
 }
 
-test('main still stops at two minutes without headers', async t => {
+test('main shares the five minute total deadline even without headers', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
+  t.mock.method(AbortSignal, 'timeout', ms => {
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(new DOMException('synthetic deadline', 'TimeoutError')), ms);
+    return controller.signal;
+  });
   const entered = Promise.withResolvers();
   let sends = 0;
   const adapter = new ChatGPTPlanAdapter({
@@ -338,7 +343,7 @@ test('main still stops at two minutes without headers', async t => {
   const checked = assert.rejects(drain(adapter, networkOptions),
     { code: 'CHATGPT_RESPONSE_TIMEOUT', message: /等待 ChatGPT 订阅回复超时/ });
   const signal = await entered.promise;
-  t.mock.timers.tick(119_999);
+  t.mock.timers.tick(299_999);
   assert.equal(signal.aborted, false);
   t.mock.timers.tick(1);
   await checked;
@@ -346,6 +351,7 @@ test('main still stops at two minutes without headers', async t => {
 });
 
 for (const role of ['learning', 'main']) test(role + ' can finish after two minutes and times out at five without a resend', async t => {
+  const headersAt = role === 'main' ? 150_000 : 30_000;
   const reply = await completedPlanResponse('resp_learning',
     [{ type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ready' }] }]).arrayBuffer();
   for (const finish of ['complete', 'timeout', 'cancel']) {
@@ -372,7 +378,7 @@ for (const role of ['learning', 'main']) test(role + ' can finish after two minu
             }, 175_000);
           } });
           entered.resolve(signal);
-          return new Promise(resolve => setTimeout(() => resolve(new Response(body, { headers: { 'content-type': 'text/event-stream' } })), 30_000));
+          return new Promise(resolve => setTimeout(() => resolve(new Response(body, { headers: { 'content-type': 'text/event-stream' } })), headersAt));
         },
       });
       const chunks = [];
@@ -381,10 +387,10 @@ for (const role of ['learning', 'main']) test(role + ' can finish after two minu
         finish === 'cancel' ? { code: 'CHATGPT_STREAM_INTERRUPTED' } :
         { code: 'CHATGPT_RESPONSE_TIMEOUT', message: /接收 ChatGPT 订阅回复超时/ });
       const signal = await entered.promise;
-      t.mock.timers.tick(30_000);
+      t.mock.timers.tick(headersAt);
       await new Promise(setImmediate);
       const lastBeforeTerminal = finish === 'complete' ? 174_999 : 299_999;
-      t.mock.timers.tick(lastBeforeTerminal - 30_000);
+      t.mock.timers.tick(lastBeforeTerminal - headersAt);
       assert.equal(signal.aborted, false);
       assert.deepEqual(chunks, []);
       if (finish === 'cancel') account.abort();
