@@ -36,13 +36,37 @@ export function assertOwnedCompaction(session) {
 }
 
 /**
- * Subclass the actual host transaction; only its documented summarizer seam is
- * replaced. summarize must use B2's owned, metered job path, never Base.summarize
+ * Narrow active-turn regions before the native transaction selects its input. summarize must use B2's owned, metered job path, never Base.summarize
  * (which makes a purpose=compaction call outside that ownership contract).
  */
 export function ownedCompactionClass(Base, { summarize, appendPluginRecord }) {
   if (typeof summarize !== 'function' || typeof appendPluginRecord !== 'function') fail('Owned summarizer and durable recorder required');
   return class OwnedCompaction extends Base {
+    // Keep the original messages on the native surface, including their IDs.
+    // The base engine still validates tool pairing, prices the selected region,
+    // checks for concurrent changes and commits the checkpoint atomically.
+    async compactRegion(start, end, agent, signal) {
+      const { session } = agent, nodes = session.surface.nodes;
+      const turn = session.snapshotEvents().findLast(e => e.type === 'turn/start' || e.type === 'turn/end');
+      const lo = nodes.indexOf(start), hi = nodes.indexOf(end);
+      if (turn?.type === 'turn/start' && lo >= 0 && hi >= lo) {
+        const span = nodes.slice(lo, hi + 1);
+        const protectedInput = seq => {
+          const event = session.eventAt(seq);
+          return seq > turn.seq && event.type === 'user/message' && event.data.source?.kind === 'user';
+        };
+        const first = span.findIndex(protectedInput);
+        if (first !== -1) {
+          const left = span.slice(0, first), right = span.slice(span.findLastIndex(protectedInput) + 1);
+          if (!left.length && !right.length) fail('No compaction range outside the current user input');
+          const prices = new Map(this.ctx.tokenMeter.measure(session).nodes.map(n => [n.seq, n.tokens]));
+          const cost = region => region.reduce((sum, seq) => sum + prices.get(seq), 0);
+          const region = right.length && (!left.length || cost(right) >= cost(left)) ? right : left;
+          start = region[0]; end = region.at(-1);
+        }
+      }
+      return super.compactRegion(start, end, agent, signal);
+    }
     async summarize(input, agent, signal) {
       signal?.throwIfAborted();
       assertOwnedCompaction(agent.session);
