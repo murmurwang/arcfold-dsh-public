@@ -156,12 +156,20 @@ export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch }) {
     },
     async request(accountId, model, send, signal) {
       if (!catalog.has(accountId)) await models(accountId, signal);
-      return authorized(accountId, (token, bound, sessionId) => {
+      const dispatched = await authorized(accountId, (token, bound, sessionId) => {
         const available = catalog.get(accountId);
         if (available?.sessionId !== sessionId || !available.models.some(item => item.id === model))
           throw chatGPTPlanError('chatgpt_model_unavailable', '此模型已不在 ChatGPT 订阅的可用列表中，请重新选择。');
-        return send(token, bound, sessionId);
+        // Start the request under the account lock but never hold it while
+        // waiting for headers. Observe rejection immediately, even if the
+        // vault is still releasing its file lock when the send fails.
+        const result = Promise.resolve(send(token, bound, sessionId)).then(
+          value => ({ value }), error => ({ error }));
+        return { result };
       }, signal);
+      const outcome = await dispatched.result;
+      if ('error' in outcome) throw outcome.error;
+      return outcome.value;
     },
   });
 }

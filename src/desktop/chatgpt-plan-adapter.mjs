@@ -222,7 +222,8 @@ async function* responseChunks(response, model, toolNames, signal) {
   // Deliver tool calls only after a successful terminal event and recheck the entire output first.
   const blocks = completedBlocks(completed, toolNames);
   const output = replayOutput(completed.output);
-  if (output.length) validateResponsesInput(output);
+  try { if (output.length) validateResponsesInput(output); }
+  catch { throw malformed('replay'); }
   let usage;
   try { usage = responsesUsage(completed.usage); } catch { throw malformed('usage'); }
   const byKey = new Map(blocks.filter(row => row.key).map(row => [row.key, row.block]));
@@ -266,10 +267,12 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
   async *stream(options) {
     if (!isChatGPTPlanProvider(options.provider)) throw remoteFailure('model_not_found');
     const accountId = options.provider.slice(providerPrefix.length);
-    let dispatchedSession, deadline, requestSignal, receiving = false;
+    let dispatchedSession, deadline, requestSignal, receiving = false, stage = 'input';
     try {
       const { body, toolNames } = wireRequest(options);
+      stage = 'account';
       const request = (parentSignal, canRetry) => this.session.request(accountId, options.model, async (token, bound, sessionId) => {
+        stage = 'dispatch';
         dispatchedSession = sessionId;
         bound.throwIfAborted();
         let role;
@@ -318,7 +321,15 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
         throw error;
       }
       if (typeof error?.code === 'string' && /^chatgpt_[a-z_]+$/.test(error.code)) throw new LlmError(error.message, error.code.toUpperCase());
-      throw new LlmError('ChatGPT 订阅请求未完成。请检查当前连接、模型和授权状态。', 'CHATGPT_REQUEST_FAILED');
+      if (stage === 'input')
+        throw new LlmError('本轮输入未通过订阅格式检查，请求未发送。', 'CHATGPT_REQUEST_UNSUPPORTED');
+      if (stage === 'account') {
+        if (typeof error?.message === 'string' && error.message.startsWith('atomic-write: timed out waiting for the writer lock at '))
+          throw new LlmError('其他操作正在使用本机的 ChatGPT 账号信息，等待超时。本轮请求未发送，请稍后重试。', 'CHATGPT_ACCOUNT_BUSY');
+        throw new LlmError('本机无法完成 ChatGPT 账号检查，本轮请求未发送。', 'CHATGPT_ACCOUNT_CHECK_FAILED');
+      }
+      if (receiving) throw malformed('response');
+      throw new LlmError('ChatGPT 订阅请求结果未确认，未自动重发。', 'CHATGPT_REQUEST_FAILED');
     }
   }
 }

@@ -584,3 +584,69 @@ test('subscription requests preserve history without unsupported cache parameter
   }
   assert.equal(requests.length, 11);
 });
+
+test('a pending response does not block another dispatch, status or sign-out', async () => {
+  const f = fixture(), session = f.restart();
+  await session.signIn();
+  const id = (await session.status()).selected;
+  await session.models(id);
+  const started = Promise.withResolvers(), pending = Promise.withResolvers();
+  const slow = session.request(id, networkOptions.model, (_token, signal) => {
+    started.resolve(signal);
+    return pending.promise;
+  });
+  const signal = await started.promise;
+  let sends = 0;
+  const fast = session.request(id, networkOptions.model, () => ++sends);
+  try {
+    await nextTick();
+    assert.equal(sends, 1);
+    assert.equal(await fast, 1);
+    assert.equal((await session.status()).selected, id);
+    await session.disconnect();
+    assert.ok(signal.aborted);
+  } finally {
+    pending.resolve();
+    await Promise.allSettled([slow, fast]);
+  }
+});
+
+test('a local lock timeout is distinct from a dispatched request and leaks no path', async () => {
+  let sends = 0;
+  const adapter = new ChatGPTPlanAdapter({
+    session: { request: async () => { throw new Error('atomic-write: timed out waiting for the writer lock at /private/synthetic/vault.lock'); } },
+    assertRequest() {}, fetcher() { sends++; },
+  });
+  await assert.rejects(drain(adapter, networkOptions), error =>
+    error.code === 'CHATGPT_ACCOUNT_BUSY' && error.message.includes('未发送') && !error.message.includes('private'));
+  assert.equal(sends, 0);
+});
+
+test('an invalid replay from a completed response cannot release a tool or trigger a resend', async () => {
+  let sends = 0;
+  const adapter = new ChatGPTPlanAdapter({
+    session: { request: (_id, _model, send) => send('synthetic', new AbortController().signal, 'test') },
+    assertRequest() {},
+    fetcher() {
+      sends++;
+      return completedPlanResponse('resp_invalid', [
+        { type: 'reasoning', encrypted_content: 'synthetic-private', summary: [] },
+        { type: 'function_call', call_id: 'call_sample', name: 'write', arguments: '{}' },
+      ]);
+    },
+  });
+  const chunks = [];
+  await assert.rejects(drain(adapter, networkOptions, c => chunks.push(c)), error =>
+    error.code === 'CHATGPT_RESPONSE_INVALID' && !error.message.includes('synthetic-private'));
+  assert.equal(sends, 1);
+  assert.deepEqual(chunks, []);
+});
+
+test('unclassified account errors do not disclose secrets or imply a send', async () => {
+  const adapter = new ChatGPTPlanAdapter({
+    session: { request: async () => { throw new Error('synthetic private data'); } },
+    assertRequest: assert.fail, fetcher: assert.fail,
+  });
+  await assert.rejects(drain(adapter, networkOptions), error =>
+    error.code === 'CHATGPT_ACCOUNT_CHECK_FAILED' && error.message.includes('未发送') && !error.message.includes('private'));
+});
