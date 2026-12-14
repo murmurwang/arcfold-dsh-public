@@ -285,6 +285,35 @@ export class ItemService extends DomainService {
       this.#copyBundle(item, old.version, version); this.replace('tree_items', item, { activeVersion: version, userProtected: true, validation: 'supported' }); return { itemId: item.id, version };
     });
   }
+  // Called only in the frozen applyInduction transaction, never by a public tool.
+  writeInference({ jobId, nodeId, target, action, content, model, refs }) {
+    const actor = this.actor(['consolidation']);
+    if (actor.kind !== 'model' || actor.id !== jobId || this.context().scopePromotionJob !== jobId)
+      fail('FORBIDDEN', 'Only the bound consolidation job may write a model');
+    this.scoped(nodeId);
+    const id = target?.id ?? randomUUID();
+    if (target) {
+      const old = this.item(id);
+      if (old.userProtected || old.lifecycle !== 'active' || old.stale || old.nodeId !== nodeId ||
+        old.revision !== target.revision || !this.version(id, old.activeVersion).model)
+        fail('VERSION_CONFLICT', 'The inference is no longer editable');
+      if (action === 'withdraw' || action === 'changed') {
+        this.#withdraw(old, model.reason, action === 'changed' ? 'changed' : 'withdrawn');
+        this.replace('tree_items', this.item(id), { correctionSourceRefs: refs, modelCorrection: model.reason });
+        return id;
+      }
+      for (const exposure of this.repo.list('tree_exposures', e => !e.revoked && e.itemVersions.some(v => v.itemId === id)))
+        this.replace('tree_exposures', exposure, { revoked: true, invalidationReason: 'model_revised' });
+    }
+    const version = (target?.activeVersion ?? 0) + 1;
+    this.repo.save('tree_items', { ...(target ?? { id, kind: 'understanding', nodeId, draftVersion: null, lifecycle: 'active',
+      userProtected: false, originNodeId: nodeId, originChain: [nodeId] }), activeVersion: version,
+      validation: 'unverified', producerRole: 'consolidation', producerJobId: jobId }, target?.revision);
+    this.repo.save('tree_item_versions', { id: versionId(id, version), itemId: id, version, content, model,
+      sourceKind: 'assistant_inferred', sourceRefs: this.refs(refs), reason: action === 'create' ? 'modeled' : 'model_revised',
+      ...(target ? { supersedes: target.activeVersion } : {}) });
+    return id;
+  }
   #disableExecution(item, reason) {
     for (const hook of this.repo.list('tree_hooks', h => h.methodId === item.id && h.enabled)) this.replace('tree_hooks', hook, { enabled: false });
     for (const run of this.repo.list('tree_script_runs', r => r.methodVersion?.itemId === item.id && !['succeeded', 'failed', 'revoked'].includes(r.state))) this.replace('tree_script_runs', run, { state: 'revoked', denial: reason });

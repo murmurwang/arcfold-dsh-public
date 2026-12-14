@@ -144,7 +144,7 @@ export class TreeJobs {
     if (role === 'consolidation' && trigger.kind === 'induction') {
       if (trigger.producerRole !== 'program' || input.outputProtocol !== INDUCTION_PROTOCOL || nodeIds.length !== 1 ||
           trigger.pathNodeId !== input.induction?.pathNodeId || trigger.reason !== input.induction?.reason) fail('JOB_TRIGGER', 'Induction requires one host-owned goal and a learned path');
-      oneOf(trigger.reason, ['node_leave', 'node_complete', 'budget'], 'induction reason');
+      oneOf(trigger.reason, ['node_leave', 'node_complete', 'budget', 'review'], 'induction reason');
     }
     if (role === 'answer_review') {
       const main = this.repo.get('tree_jobs', trigger.parentJobId);

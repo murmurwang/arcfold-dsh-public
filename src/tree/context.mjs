@@ -3,6 +3,7 @@ import { DomainService } from './tree.mjs';
 import { TREE_CONTEXT_SOURCE, assertOwnedCompaction } from './host-context.mjs';
 
 const actor = { kind: 'program', id: 'tree-context' };
+import { liveBasis } from './modeling.mjs';
 const versionId = (id, version) => digest(['item_version', id, version]);
 const retired = 'arcfold/tree-context-retired';
 // Earlier layers can still carry uncapped items or summary decisions. Refresh
@@ -264,7 +265,7 @@ export class ContextBuilder extends DomainService {
   #activeRow(item) {
     if (item.lifecycle !== 'active' || item.stale || !item.activeVersion) return null;
     const version = this.repo.get('tree_item_versions', versionId(item.id, item.activeVersion));
-    if (!version || version.sourceRefs.some(ref => !this.resolveSource(ref))) return null;
+    if (!version || version.sourceRefs.some(ref => !this.resolveSource(ref)) || !liveBasis(this.repo, version.model)) return null;
     if (item.kind === 'method') {
       const method = this.repo.get('tree_methods', digest(['method', item.id, item.activeVersion]));
       return method && !method.pendingScriptRequests.length ? { item, version, method } : null;

@@ -2,6 +2,7 @@ import { canonicalJson, digest, fail } from './contracts.mjs';
 import { isScopePromotionCandidate, ItemService } from './items.mjs';
 import { relatedGoals } from './signal-reflection.mjs';
 import { INDUCTION_PROTOCOL } from './induction-prompt.mjs';
+import { applyModels, liveBasis, modelWindow } from './modeling.mjs';
 
 export const INDUCTION_BUDGET_CHARS = 6000;
 const departureReasons = ['node_complete', 'node_leave'];
@@ -24,8 +25,8 @@ export function budgetInduction(layers, earlierChars) {
 }
 
 export class InductionService {
-  constructor({ repository, contextBuilder, jobs, modelConfig, learning }) {
-    Object.assign(this, { repo: repository, builder: contextBuilder, jobs, config: modelConfig, learning });
+  constructor({ repository, contextBuilder, jobs, modelConfig, learning, experience = learning.experience }) {
+    Object.assign(this, { repo: repository, builder: contextBuilder, jobs, config: modelConfig, learning, experience });
     this.resolveSource = contextBuilder.resolveSource;
   }
 
@@ -38,12 +39,15 @@ export class InductionService {
     const turnId = node.learnedThroughTurnId;
     if (!turnId || this.active(node.id)) return null;
     const exit = departure && (node.inductionExit?.turnId !== turnId || node.inductionExit.reason !== departure) ? departure : null;
-    if (!exit && node.inductionThroughTurnId === turnId) return null;
+    const followUp = node.modelCursor?.offset != null || node.modelReviews?.length;
+    if (!exit && !followUp && node.inductionThroughTurnId === turnId) return null;
 
     const path = this.repo.ancestors(node.id).map(row => row.id), pathKey = digest(path);
     const layers = this.builder.itemBodyCounts(path);
     const pathChars = layers.reduce((size, layer) => size + layer.chars, 0);
     const budget = budgetInduction(layers, node.inductionBudget?.[pathKey]);
+    if (followUp) return { nodeId: node.modelCursor?.layer ?? node.id, pathNodeId: node.id, turnId,
+      reason: node.modelCursor?.reason ?? exit ?? 'review', pathKey, pathChars };
     if (!exit && !budget) return null;
     return { nodeId: exit ? node.id : budget.nodeId, pathNodeId: node.id, turnId, reason: exit ?? 'budget', pathKey, pathChars };
   }
@@ -61,7 +65,9 @@ export class InductionService {
 
   enqueue({ nodeId, pathNodeId, turnId, reason, pathKey, pathChars }) {
     if (this.active(nodeId) || this.active(pathNodeId)) return null;
-    const key = digest(['induction', pathNodeId, turnId, reason]), old = this.repo.get('tree_jobs', digest(['model_job', 'consolidation', key]));
+    const triggerNode = this.builder.node(pathNodeId);
+    const key = digest(['induction', pathNodeId, turnId, reason, triggerNode.modelCursor ?? null, triggerNode.modelReviews ?? []]);
+    const old = this.repo.get('tree_jobs', digest(['model_job', 'consolidation', key]));
     if (old && (old.status !== 'stale' || old.submittedAt || old.invocationIds.length)) return old;
     const path = this.repo.ancestors(nodeId), nodes = relatedGoals(this.repo, path), ids = nodes.map(node => node.id);
     const records = this.learning.catalog(ids).filter(item => item.kind === 'understanding' || item.kind === 'method' && !item.subsumed);
@@ -74,10 +80,11 @@ export class InductionService {
       const row = this.repo.get('tree_items', item.id), version = this.repo.get('tree_item_versions', versionKey(item.id, item.version));
       revisions['tree_items:' + item.id] = row.revision;
       refs.push(...version.sourceRefs);
-      if (parentId && isScopePromotionCandidate(row, version, nodeId)) itemIds.push(item.id);
+      if (parentId && !version.model && isScopePromotionCandidate(row, version, nodeId)) itemIds.push(item.id);
       if (item.kind === 'understanding') {
         const chars = [...version.content];
         understandings.push({ ...item, content: chars.slice(0, 600).join(''), truncated: chars.length > 600,
+          ...(version.model ? { model: version.model, suspended: !liveBasis(this.repo, version.model) } : {}),
           source: version.sourceKind, sourceRefs: version.sourceRefs });
       } else {
         const implementation = this.methodEvidence(row, version.version, revisions);
@@ -85,7 +92,8 @@ export class InductionService {
       }
     }
     const scope = { nodeIds: [nodeId], ancestorPaths: [path.map(node => node.id)], treeRevision: this.repo.meta().treeRevision };
-    const input = { role: 'consolidation', outputProtocol: INDUCTION_PROTOCOL, scope, nodes, understandings, methods, sources: unique(refs).map(ref => ({ ref })),
+    const window = modelWindow(this, pathNodeId, turnId, understandings, revisions, refs);
+    const input = { role: 'consolidation', outputProtocol: INDUCTION_PROTOCOL, scope, nodes, understandings, methods, ...window, sources: unique(refs).map(ref => ({ ref })),
       knownItems: records.map(({ id, version, kind, nodeId }) => ({ id, version, kind, nodeId })),
       allowedIds: { nodeIds: ids, subjectIds: records.map(item => item.id), fileIds: [] }, changeReceipts: [],
       induction: { pathNodeId, turnId, reason, pathKey, pathChars },
@@ -128,10 +136,14 @@ export class InductionService {
         if (!(error instanceof Error) || typeof error.code !== 'string') throw error;
         rejected.push({ partition, index, code: error.code, message: error.message, ...detail });
       };
+      const models = applyModels({ repo: this.repo, service, job, rows: output.models ?? [], current, record, placed });
+      const reserved = new Set([...placed, ...job.input.understandings.filter(row => row.model).map(row => row.id)]);
+      for (const id of reserved) inducible.delete(id);
       for (const [index, row] of output.merges.entries()) {
         const { keepId, mergeIds, reason } = row;
         try {
           const { result, sourceRefs } = this.repo.transaction(() => {
+            if ([keepId, ...mergeIds].some(id => reserved.has(id))) fail('INDUCTION_MERGE', 'Keep inference evidence separate');
             if (!mergeIds.length || new Set(mergeIds).size !== mergeIds.length || mergeIds.includes(keepId))
               fail('INDUCTION_MERGE', 'Merge requires distinct original items');
             const keep = current(keepId), duplicates = mergeIds.map(current);
@@ -216,10 +228,18 @@ export class InductionService {
         rejected.push({ partition: 'scope', jobId: job.id, itemId,
           code: 'INDUCTION_SCOPE_MISSING', message: 'Eligible item has no scope decision; left in place' });
       const node = this.builder.node(induction.pathNodeId);
-      this.repo.save('tree_nodes', { ...node, inductionThroughTurnId: induction.turnId,
+      const { next, previous, requests } = job.input.modelBatch;
+      if (canonicalJson(node.modelCursor ?? null) !== canonicalJson(previous)) fail('JOB_STALE', 'Modeling progress changed');
+      const remaining = (node.modelReviews ?? []).filter(r => !requests.some(done => digest(done) === digest(r)));
+      const progress = { modelCursor: next.offset === null ? next : { ...next, reason: induction.reason, layer: nodeId }, modelReviews: remaining };
+      if (next.offset !== null) {
+        this.repo.save('tree_nodes', { ...node, ...progress }, node.revision);
+        return { merges, judgments: output.judgments, principles, models, scope, rejected, pathNodeId: node.id, pathChars: induction.pathChars, more: true };
+      }
+      this.repo.save('tree_nodes', { ...node, ...progress, inductionThroughTurnId: induction.turnId,
         ...(induction.pathChars > INDUCTION_BUDGET_CHARS ? { inductionBudget: { ...node.inductionBudget, [induction.pathKey]: induction.pathChars } } : {}),
         ...(departureReasons.includes(induction.reason) ? { inductionExit: { turnId: induction.turnId, reason: induction.reason } } : {}) }, node.revision);
-      return { merges, judgments: output.judgments, principles, scope, rejected, pathNodeId: node.id, pathChars: induction.pathChars };
+      return { merges, judgments: output.judgments, principles, models, scope, rejected, pathNodeId: node.id, pathChars: induction.pathChars };
     }).result;
   }
 }
