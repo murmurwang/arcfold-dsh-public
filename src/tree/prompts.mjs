@@ -41,13 +41,21 @@ const checkpointSchema = obj({
 // Reject individual invalid entries while applying a reflection. A valid
 // neighboring fix can still be committed and retains its own source receipt.
 const reflectionSchema = obj({ attributions: arr({}, 400), fixes: arr({}, 100), notes: arr({}, 100) });
+const inference = obj({
+  action: en(['create', 'revise', 'withdraw', 'changed', 'question', 'close']),
+  targetId: nullable(id('item')), targetVersion: nullable(num(1)), nodeId: id('node'),
+  subject: str(160, 1), kind: en(['choice', 'outcome']), content: nullable(str(600, 1)),
+  reason: str(1000, 1), scopeReason: str(300, 1), question: nullable(str(300, 1)),
+  distinguish: nullable(str(300, 1)), itemIds: arr(id('item'), 20), evidenceIds: arr(str(512, 1), 20),
+});
 const inductionSchema = obj({
   merges: arr(obj({ keepId: id('item'), mergeIds: arr(id('item'), 20), reason: str(2000, 1) }), 100),
   judgments: arr(obj({ itemId: id('item'), inducible: { type: 'boolean' }, reason: str(2000, 1) }), Number.MAX_SAFE_INTEGER),
   principles: arr(obj({ sourceIds: arr(id('item'), 50), content: str(600, 1), reason: str(2000, 1) }), 100),
   scope: arr(obj({ itemId: id('item'), promote: { type: 'boolean' }, content: nullable(str(2000, 1)),
     reason: str(2000, 1) }), Number.MAX_SAFE_INTEGER),
-});
+  models: arr(inference, 32),
+}, ['models']);
 const hook = union(...Object.entries(HOOK_RULES).map(([moment, rule]) => obj({ moment: literal(moment), conditions: arr(obj({ field: en(rule.fields), op: en(['equals', 'contains', 'not_contains', 'starts_with', 'ends_with']), value: union(str(512), { type: 'boolean' }) }), 16), action: en(rule.actions), message: str(80) })));
 const scriptRequest = obj({ purpose: str(2000, 1), evidence, files: arr(id('file'), 20) });
 const legacyCheckpointSchema = {

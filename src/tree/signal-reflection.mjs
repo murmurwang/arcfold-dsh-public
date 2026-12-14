@@ -243,6 +243,13 @@ export class SignalReflectionService {
         item.nodeId !== frozen.nodeId || item.stale || item.lifecycle !== (frozen.subsumed ? 'subsumed' : 'active'))
       fail('VERSION_CONFLICT', 'Fix refers to a changed item version');
     if (item.userProtected) fail('USER_PROTECTED', 'Protected items only allow a user-facing note');
+    if (['rewrite', 'withdraw', 'mark_changed'].includes(row.op) && service.version(item.id, item.activeVersion).model) {
+      const node = this.builder.node(job.nodeIds[0]);
+      if (!this.repo.ancestors(node.id).some(n => n.id === item.nodeId)) fail('OUT_OF_SCOPE', 'Review requires a model on the current path');
+      const review = { itemId: item.id, version: item.activeVersion, refs };
+      this.repo.save('tree_nodes', { ...node, modelReviews: [...(node.modelReviews ?? []), review] }, node.revision);
+      return { deferred: true, item, refs };
+    }
     const expected = { ['tree_items:' + item.id]: item.revision };
     if (row.op === 'restore') {
       shape(row.detail, []);
@@ -326,6 +333,7 @@ export class SignalReflectionService {
           if (touched.has(row?.itemId)) fail('REFLECTION_DUPLICATE', 'One fix per item in a batch');
           const result = this.repo.transaction(() => {
             const result = this.fix(row, { job, requestId: digest([requestId, 'fix', index]), attributions, catalog, service });
+            if (result.deferred) return result;
             const groups = new Map();
             for (const binding of result.bindings) {
               const original = this.repo.get('tree_signals', binding.signalId);
@@ -344,7 +352,8 @@ export class SignalReflectionService {
             return result;
           });
           if (row.itemId !== null) touched.add(row.itemId);
-          repaired.push({ itemId: result.item.id, op: row.op, signalIds: row.signalIds });
+          if (result.deferred) notes.push({ itemId: result.item.id, what: '交由建模复核', sourceRefs: result.refs });
+          else repaired.push({ itemId: result.item.id, op: row.op, signalIds: row.signalIds });
         } catch (error) { reject('fixes', index, error); }
       }
       for (const [index, row] of output.notes.entries()) {

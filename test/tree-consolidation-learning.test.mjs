@@ -48,6 +48,89 @@ function fixture(t) {
   return { ...f, induction, items, learn, claim, legacyMethod, plan, receive, commit };
 }
 
+const inference = (nodeId, overrides = {}) => ({ action: 'create', targetId: null, targetVersion: null,
+  subject: '后台任务的取舍', kind: 'choice', content: '可能偏好外部执行。', question: '是否只为便于介入？',
+  distinguish: '两个方案都能接管时的选择', reason: '观察实际选择', scopeReason: '多个功能共同的取舍',
+  nodeId, itemIds: [], evidenceIds: [], ...overrides });
+
+test('modeling retains concrete terms; later ordinary choices revise and retire the parent inference', async t => {
+  const f = fixture(t), parent = f.seedGoal('产品'), a = f.seedGoal('计划', parent), b = f.seedGoal('后台', parent);
+  const first = await f.learn(a, '我选外部文件。');
+  const concrete = f.claim(a, '计划用 Markdown。', { refs: first.userSourceRefs });
+  const run = (node, make) => {
+    const job = f.induction.enqueue(f.plan(node, 'node_leave'));
+    const evidenceIds = job.input.modeling.evidence.filter(e => e.role === 'user' && e.type === 'new').map(e => e.id);
+    return f.commit(job, inductionResult(job.input, { models: make(evidenceIds, job) })).resultRef;
+  };
+  const result = run(a, () => [inference(parent, { itemIds: [concrete] }), inference(b, { itemIds: [concrete] })]);
+  assert.deepEqual(result.rejected.map(x => x.code), ['OUT_OF_SCOPE']);
+  const targetId = result.models[0].itemId;
+  assert.equal(f.items.item(concrete).lifecycle, 'active');
+  assert.ok(f.builder.build([b], 'main').itemVersions.some(i => i.itemId === targetId));
+  assert.doesNotMatch(JSON.stringify(f.builder.build([b], 'main')), /两个方案都能接管/);
+  await f.learn(b, '内置面板也可以，我在意的是接管能力。');
+  const changed = run(b, (evidenceIds, job) => {
+    assert.equal(modelView(job.input).understandings.find(i => i.id === targetId).model.question, '是否只为便于介入？');
+    return [inference(parent, { targetId, targetVersion: 1, action: 'revise', content: '重视能否介入。',
+      evidenceIds, question: null, distinguish: null })];
+  });
+  assert.deepEqual(changed.rejected, []);
+  assert.equal(f.items.item(targetId).activeVersion, 2);
+  assert.equal(f.items.version(targetId, 2).model.question, null);
+  await f.learn(a, '之前的推断不成立。');
+  const removed = run(a, evidenceIds => [inference(parent, { targetId, targetVersion: 2, action: 'withdraw', content: null, evidenceIds })]);
+  assert.deepEqual(removed.rejected, []);
+  assert.equal(f.items.item(targetId).lifecycle, 'withdrawn');
+  assert.equal(f.items.item(concrete).lifecycle, 'active');
+  assert.ok(!f.builder.build([b], 'main').itemVersions.some(i => i.itemId === targetId));
+});
+
+test('standalone questions remain backstage; invented evidence cannot create a model', async t => {
+  const f = fixture(t), own = f.seedGoal('演示');
+  await f.learn(own, '我选第二个。');
+  const job = f.induction.enqueue(f.plan(own, 'node_leave'));
+  const evidenceIds = job.input.modeling.evidence.filter(e => e.role === 'user').map(e => e.id);
+  const result = f.commit(job, inductionResult(job.input, { models: [
+    inference(own, { action: 'question', content: null, evidenceIds }), inference(own, { evidenceIds: ['invented'] }),
+  ] })).resultRef;
+  assert.deepEqual(result.rejected.map(x => x.code), ['MODEL_EVIDENCE']);
+  assert.equal(f.builder.node(own).modelQuestions.length, 1);
+  assert.doesNotMatch(JSON.stringify(f.builder.build([own], 'main')), /两个方案都能接管/);
+});
+
+test('bounded windows resume at the first unread message without another departure', async t => {
+  const f = fixture(t), goal = f.seedGoal('批次');
+  for (let i = 0; i < 6; i++) await f.learn(goal, String(i) + '甲'.repeat(2100));
+  const reads = [];
+  let plan = f.plan(goal, 'node_leave');
+  for (let n = 0; n < 5 && plan; n++) {
+    const job = f.induction.enqueue(plan);
+    for (const e of job.input.modeling.evidence) if (e.type === 'new' && e.role === 'user') reads.push(e.text[0]);
+    assert.equal(f.commit(job).status, 'committed');
+    if (!n) assert.ok(f.builder.node(goal).modelCursor.offset !== null);
+    plan = f.plan(goal);
+  }
+  assert.equal(plan, null);
+  assert.deepEqual(reads, [...'012345']);
+});
+
+test('a changed dependency suspends inheritance and stale review requests do not bind newer versions', async t => {
+  const f = fixture(t), own = f.seedGoal('依赖');
+  const turn = await f.learn(own, '保留可编辑版本。');
+  const id = f.claim(own, '保留文本', { refs: turn.userSourceRefs });
+  const job = f.induction.enqueue(f.plan(own, 'node_leave'));
+  const [{ itemId }] = f.commit(job, inductionResult(job.input, { models: [inference(own, { itemIds: [id] })] })).resultRef.models;
+  f.asUser(); f.items.withdraw(f.cmd({ itemId: id, version: 1, reason: '不适用' }, f.expected('tree_items', id)));
+  assert.equal(f.builder.readableItem([own], itemId), null);
+  const node = f.builder.node(own);
+  f.repo.transaction(() => f.repo.save('tree_nodes', { ...node, modelReviews: [{ itemId, version: 99, refs: turn.userSourceRefs }] }, node.revision));
+  const review = f.induction.enqueue(f.plan(own));
+  assert.deepEqual(review.input.modeling.reviewIds, []);
+  assert.ok(review.input.understandings.find(i => i.id === itemId).suspended);
+  assert.equal(f.commit(review).status, 'committed');
+  assert.equal(f.plan(own), null);
+});
+
 const principle = (sourceIds, content = '他需要先核对已有资料，才能判断写作范围。') =>
   ({ sourceIds, content, reason: '这些要求都来自写作范围取决于已有资料。' });
 const judgment = (itemId, inducible) => ({ itemId, inducible,
@@ -221,9 +304,10 @@ test('induction keeps concrete and protected items and records a shared reason a
   assert.ok(!f.builder.build([b], 'main').itemVersions.some(row => row.itemId === ids[0]));
   const job = f.induction.enqueue(f.plan(a, 'node_complete'));
   assert.ok(job.input.understandings.some(item => item.nodeId === a && item.id === ids[2]), 'completed goals remain induction candidates');
-  assert.equal(job.prompt.version, 'arcfold.tree.consolidation/7.1.0');
+  assert.equal(job.prompt.version, 'arcfold.tree.consolidation/8.0.0');
   assert.deepEqual(modelView(job.input).trigger, { reason: 'node_complete' });
-  assert.doesNotMatch(JSON.stringify(modelView(job.input)), /sourceRefs|"ref"|甲：原件需要校对/);
+  assert.doesNotMatch(JSON.stringify(modelView(job.input)), /sourceRefs|"ref"|modelBatch/);
+  assert.ok(modelView(job.input).modeling.evidence.some(e => e.text === '甲：原件需要校对。'));
   const sources = [ids[0], ids[1], ids[3]];
   const proposal = principle(sources);
   const judgments = ids.map(id => judgment(id, sources.includes(id)));
@@ -385,7 +469,7 @@ test('legacy frozen induction cannot write with the new rules, and unsent work c
   f.jobs.transition(job.id, 'stale', { error: { code: 'JOB_STALE' } });
   const updated = f.induction.enqueue(plan);
   assert.equal(updated.id, job.id);
-  assert.equal(updated.prompt.version, 'arcfold.tree.consolidation/7.1.0');
+  assert.equal(updated.prompt.version, 'arcfold.tree.consolidation/8.0.0');
   assert.equal(f.commit(updated).status, 'committed');
 });
 

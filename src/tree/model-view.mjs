@@ -60,14 +60,14 @@ export function modelView(input) {
   }
   if (input.role === 'consolidation' && input.outputProtocol === INDUCTION_PROTOCOL) {
     const understandings = input.understandings.map(item =>
-      pick(item, ['id', 'nodeId', 'version', 'content', 'source', 'subsumed', 'truncated', 'userProtected']));
+      pick(item, ['id', 'nodeId', 'version', 'content', 'source', 'subsumed', 'truncated', 'userProtected', 'model', 'suspended']));
     const methods = input.methods.map(item => ({
       ...pick(item, ['id', 'nodeId', 'version', 'excerpt', 'userProtected']),
       servesItemId: item.implementation.servesItemId,
       hasHooks: item.implementation.hooks.length > 0,
       hasScripts: item.implementation.scripts.length > 0,
     }));
-    return { ...pick(input, ['role', 'jobId', 'outputProtocol', 'nodes']),
+    return { ...pick(input, ['role', 'jobId', 'outputProtocol', 'nodes', 'modeling']),
       trigger: { reason: input.trigger.reason }, understandings, methods,
       ...(input.scopeCheck ? { scopeCheck: input.scopeCheck } : {}) };
   }
