@@ -169,6 +169,8 @@ export function protectedBashClass(Base, readPolicy) {
       signal?.throwIfAborted();
       const policy = await readPolicy(sessionPolicy);
       return { ...confinedArgv({ policy, kind: 'main', argv: ['/bin/bash', '-c', command] }),
+        // Match the desktop Seatbelt runner for both foreground and background exits.
+        runnerFailureRules: [{ fatalSignatures: ['sandbox-exec: '] }],
         denialSignatures: ['Operation not permitted', 'Permission denied'] };
     }
   };
