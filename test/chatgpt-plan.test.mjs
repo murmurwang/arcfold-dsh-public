@@ -529,7 +529,7 @@ test('a connection reset after partial streamed output is reported without redis
   assert.equal(sends, 1);
 });
 
-test('only main subscription calls mark a stable user block before replaceable history', async () => {
+test('subscription requests preserve history without unsupported cache parameters', async () => {
   const requests = [];
   let role = 'main';
   const adapter = new ChatGPTPlanAdapter({
@@ -538,6 +538,8 @@ test('only main subscription calls mark a stable user block before replaceable h
     fetcher(_url, { body }) {
       const request = JSON.parse(body);
       requests.push(request);
+      const param = ['prompt_cache_options', 'prompt_cache_breakpoint'].find(key => body.includes('"' + key + '":'));
+      if (param) return Response.json({ error: { code: 'invalid_parameter', param } }, { status: 400 });
       return completedPlanResponse('resp_history', [
         { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ready' }] },
       ], request.model);
@@ -555,11 +557,7 @@ test('only main subscription calls mark a stable user block before replaceable h
     return requests.at(-1);
   };
   const first = await send(messages);
-  assert.deepEqual(first.prompt_cache_options, { mode: 'implicit' });
-  assert.deepEqual(first.input[3].content, [
-    { type: 'input_text', text: 'stable', prompt_cache_breakpoint: { mode: 'explicit' } },
-  ]);
-  assert.equal(JSON.stringify(first).match(/prompt_cache_breakpoint/g).length, 1);
+  assert.deepEqual(first.input.slice(1), messages.map(message => ({ role: 'user', content: message.content[0].text })));
   assert.deepEqual(messages, original);
   const call = { type: 'tool-call', id: 'call_test', name: 'write', arguments: '{}' };
   const next = await send([...messages, { role: 'assistant', content: [call] },
