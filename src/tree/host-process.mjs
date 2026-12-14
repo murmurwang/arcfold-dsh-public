@@ -74,7 +74,7 @@ export function macScriptProfile(policy, runDirectory, node = process.execPath) 
 }
 
 /** Ordinary command processes retain their session grants but cannot see private artifacts. */
-export function macMainProfile(policy) {
+export function macMainProfile(policy, shell = false) {
   const hidden = [...policy.protectedRoots, policy.runtimeRoot];
   const exclusions = [...hidden, ...(policy.immutableRoots ?? [])].map(p => `(require-not ${pathFilter(p)})`).join(' ');
   return ['(version 1)', '(allow default)',
@@ -82,12 +82,14 @@ export function macMainProfile(policy) {
     '(deny file-write*)',
     `(allow file-write* (literal "/dev/null") ${policy.writeRoots.map(p => `(require-all ${pathFilter(p)} ${exclusions})`).join(' ')})`,
     '(deny process-info* mach-task-name mach-lookup)', '(allow process-info* (target self))', '(deny signal)',
+    // SecTrust evaluates server certificates through the per-user trust service.
+    ...(shell ? ['(allow mach-lookup (global-name "com.apple.trustd.agent"))'] : []),
     anchorDirectories(policy),
   ].join('\n');
 }
 
 /** Closed boundary, not a fallback to the original argv. Linux remains unverified. */
-export function confinedArgv({ policy, runDirectory, argv, kind = 'script', platform = process.platform }) {
+export function confinedArgv({ policy, runDirectory, argv, kind = 'script', shell = false, platform = process.platform }) {
   if (platform !== 'darwin') throw error('SANDBOX_UNAVAILABLE', 'This platform has no validated tree confinement backend');
   if (!Array.isArray(argv) || !argv.length || argv.some(v => typeof v !== 'string' || v.includes('\0')))
     throw error('ARGV_INVALID', 'Exact argv required');
@@ -96,7 +98,7 @@ export function confinedArgv({ policy, runDirectory, argv, kind = 'script', plat
   // Desktop's signed Electron executable supplies Node for its own workers.
   const runAsNode = argv[0] === process.execPath && Boolean(process.versions.electron) &&
     process.env.ELECTRON_RUN_AS_NODE === '1';
-  return { argv: ['/usr/bin/sandbox-exec', '-p', kind === 'script' ? macScriptProfile(policy, runDirectory) : macMainProfile(policy), '--', ...argv],
+  return { argv: ['/usr/bin/sandbox-exec', '-p', kind === 'script' ? macScriptProfile(policy, runDirectory) : macMainProfile(policy, shell), '--', ...argv],
     enforcement: 'full', platform, kind, runAsNode };
 }
 
@@ -168,7 +170,7 @@ export function protectedBashClass(Base, readPolicy) {
     async confine(command, sessionPolicy, signal) {
       signal?.throwIfAborted();
       const policy = await readPolicy(sessionPolicy);
-      return { ...confinedArgv({ policy, kind: 'main', argv: ['/bin/bash', '-c', command] }),
+      return { ...confinedArgv({ policy, kind: 'main', shell: true, argv: ['/bin/bash', '-c', command] }),
         // Match the desktop Seatbelt runner for both foreground and background exits.
         runnerFailureRules: [{ fatalSignatures: ['sandbox-exec: '] }],
         denialSignatures: ['Operation not permitted', 'Permission denied'] };
