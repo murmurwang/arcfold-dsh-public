@@ -12,7 +12,9 @@ const program = { kind: 'program', id: 'tree-signal-evidence' };
 const unique = values => [...new Map(values.map(v => [canonicalJson(v), v])).values()];
 export function evidenceResolver(repo, nativeResolve) {
   return ref => {
-    if (ref.sessionId !== 'arcfold-ui:' + repo.rootId()) return nativeResolve(ref);
+    // Native evidence needs no tree metadata. UI references still require the exact current root.
+    const id = ref.sessionId;
+    if (typeof id !== 'string' || !id.startsWith('arcfold-ui:') || id !== 'arcfold-ui:' + repo.rootId()) return nativeResolve(ref);
     const event = repo.list('tree_change_events', e => e.ordinal === ref.seq)[0];
     if (!event || event.actor.kind !== 'user' || digest(event) !== ref.sha256) return null;
     const receipt = repo.get('tree_receipts', event.receiptId);
