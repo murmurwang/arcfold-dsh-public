@@ -650,3 +650,43 @@ test('unclassified account errors do not disclose secrets or imply a send', asyn
   await assert.rejects(drain(adapter, networkOptions), error =>
     error.code === 'CHATGPT_ACCOUNT_CHECK_FAILED' && error.message.includes('未发送') && !error.message.includes('private'));
 });
+
+test('main subscription requests keep an opaque per-conversation session-id across retries', async () => {
+  const sent = [];
+  let login = 'login-id';
+  let role = 'main';
+  const adapter = new ChatGPTPlanAdapter({
+    session: { request: (_account, _model, send) => send('synthetic', new AbortController().signal, login) },
+    assertRequest: () => role,
+    fetcher(_url, { headers, body }) {
+      sent.push({ id: new Headers(headers).get('session-id'), body });
+      if (sent.length === 1) throw transportError(temporaryDns);
+      return completedPlanResponse('resp_test', [
+        { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'ready' }] },
+      ], JSON.parse(body).model);
+    },
+  });
+  const run = (sessionId, overrides = {}) => drain(adapter, { ...networkOptions, sessionId, ...overrides });
+  await run('dialog-A');
+  await run('dialog-A', { messages: [{ role: 'user', content: [{ type: 'text', text: 'next' }] }] });
+  await run('dialog-B');
+  await run('dialog-A', { provider: chatGPTPlanProvider('other') });
+  await run('dialog-A', { model: 'gpt-6-astra' });
+  await run(undefined);
+  await run('   ');
+  role = 'learning';
+  await run('dialog-A');
+  role = undefined;
+  await run('dialog-A');
+  const ids = sent.map(request => request.id);
+  assert.match(ids[0], /^[a-f0-9]{64}$/);
+  assert.deepEqual(ids.slice(0, 3), Array(3).fill(ids[0]));
+  assert.equal(new Set(ids.slice(2, 6)).size, 4);
+  assert.deepEqual(ids.slice(6), [null, null, null, null]);
+  assert.equal(sent[0].body, sent[6].body);
+  role = 'main';
+  login = 'new-login';
+  await run('dialog-A');
+  assert.match(sent.at(-1).id, /^[a-f0-9]{64}$/);
+  assert.notEqual(sent.at(-1).id, ids[0]);
+});

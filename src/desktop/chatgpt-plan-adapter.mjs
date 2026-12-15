@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { LlmAdapter, LlmError, attributionHeaders, resolveRetryPolicy } from '@deepseek-ai/dsh-llm';
 import { createParser } from 'eventsource-parser';
@@ -280,6 +281,10 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
           const code = typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{0,70}$/.test(error.code) ? '（' + error.code + '）' : '';
           throw new LlmError('本机会话检查未通过，请求未发送。' + code, 'CHATGPT_LOCAL_REQUEST_REJECTED');
         }
+        // The login registration spans conversations. Use only the verified main chat for cache affinity.
+        const chatKey = role === 'main' && sessionId && typeof options.sessionId === 'string' && options.sessionId.trim()
+          ? createHash('sha256').update(JSON.stringify(['arcfold-main-v1', accountId, sessionId, options.model, options.sessionId])).digest('hex')
+          : undefined;
         // One deadline covers connection retries, delayed headers and the entire body.
         const long = role === 'main' || role === 'learning' || role === 'consolidation';
         deadline ??= AbortSignal.timeout(long ? longReplyTimeoutMs : replyTimeoutMs);
@@ -287,6 +292,7 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
         signal.throwIfAborted();
         try {
           const response = await this.fetcher(endpoint, { method: 'POST', redirect: 'error', body, signal, headers: {
+            ...(chatKey ? { 'session-id': chatKey } : {}),
             ...attributionHeaders(), Accept: 'text/event-stream', 'Content-Type': 'application/json', Authorization: 'Bearer ' + token,
           } });
           return { response, signal };
