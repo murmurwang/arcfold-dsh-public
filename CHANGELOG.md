@@ -50,6 +50,66 @@ ChatGPT 订阅支持账户可用的 GPT-6.3 Astra。修复旧桌面环境的请�
 
 若使用本机 HTTP 代理，可在 DSH 数据目录的 `arcfold-chatgpt-plan/local-http-proxy` 中写入 `http://127.0.0.1:<端口>/` 并重开桌面。这个路径仅用于 ChatGPT 登录服务、模型列表和订阅回复。
 
+### chatgpt-main-cache-routing
+
+改善 ChatGPT 订阅主对话的缓存复用，同一次登录中按对话和模型区分请求，重新登录后更换编号。
+
+### chatgpt-main-first-response
+
+ChatGPT 订阅主对话从发送到收完回复共用五分钟。服务迟迟没有返回响应头时，不再提前在两分钟处中断。
+
+### chatgpt-main-reply-timeout
+
+ChatGPT 订阅主对话超时后不会自动重发。
+
+### chatgpt-plan-learning-timeout
+
+ChatGPT 订阅的后台学习可以等待至多五分钟，让较大的学习批次有时间收到完整回复并保存结果。
+
+### chatgpt-plan-network-recovery
+
+ChatGPT 订阅遇到确认尚未发出请求的临时连接故障时，会单独重试当前模型调用一次。送达情况不明或接收回复中断时，会提示失败阶段及可安全记录的错误码。
+
+### chatgpt-subscription-cache-rejection
+
+修复 ChatGPT 订阅长对话附带不兼容缓存参数而无法发送的问题。
+
+### 移除聊天输入区的订阅用量提示
+
+聊天输入区不再显示 ChatGPT 订阅用量来源及其管理链接。套餐额度可在模型设置中管理。
+
+### delivery-137-d1-e2
+
+连续对话更新目标背景和编号表时减少历史重写。
+
+### delivery-141-d1-e2
+
+后台整理现在可以从具体工作中的选择推断上层目标的判断依据，同时保留具体约定。后续选择即使没有明确报错，也可以帮助修正或停用旧推断。待验证的问题仅供后台复核，不作为用户要求带入回答。
+
+### delivery-146-d1-e4
+
+修复 ChatGPT 订阅后台整理等待回复时，主对话可能在本机排队超时的问题，并区分发送前失败和回复异常。
+
+### history-switch-speed
+
+减少后台整理核对普通对话时的重复读取，缩短切换会话时等待历史记录的时间。
+
+### main-compaction-preserve-turn
+
+修复同一轮连续使用工具时，自动压缩收走用户原话导致下一步中断的问题。
+
+### main-working-directory-continuation
+
+修复主对话用工具切换工作目录成功后，下一步仍按旧目录校验而中断的问题。
+
+### shell-failure-reporting
+
+修复命令失败时原始报错被覆盖的问题，保留命令输出与退出状态。
+
+### shell-github-trust
+
+修复 macOS 普通命令无法通过系统验证 GitHub 证书的问题，保留不可信证书拦截。
+
 ## 0.8.2
 
 目标调整在回答前生效，学习区分当次动作和长期要求，整理从有共同理由的理解中提炼原则，并用用户反馈核对反复出现的问题。
