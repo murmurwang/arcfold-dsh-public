@@ -366,3 +366,40 @@ test('the turn table retains a bounded prefix across 30 turns and supplies curre
   assert.equal(tables(mains.at(-1).body).length, 1);
   assert.deepEqual(current(mains.at(-1).body).backgroundOrder, [next.nodeIds[0], f.repo.rootId()]);
 });
+
+test('one build checks shared evidence once, then rechecks on failure, revocation and reassignment', async t => {
+  const f = setup(t), goal = f.create('目标'), child = f.create('子目标', goal), input = f.begin();
+  f.owner.targetNodeId = goal;
+  const turn = await f.attributed(input);
+  function publish(nodeId, version) {
+    const id = digest(['summary', nodeId, version]), node = f.repo.get('tree_nodes', nodeId);
+    f.repo.transaction(() => {
+      f.repo.save('tree_summaries', { id, nodeId, version, oneLine: '摘要' + version,
+        throughTurnIds: nodeId === goal ? [turn.id] : [], assignmentVersions: { [turn.id]: turn.assignmentRevision },
+        body: { status: '合成进度', outputs: [], decisions: [], next: '', pending: [] },
+        sourceRefs: [f.ref], previousVersion: node.currentSummaryId ?? null });
+      f.repo.save('tree_nodes', { ...node, currentSummaryId: id }, node.revision);
+    });
+  }
+  publish(goal, 1); publish(child, 1);
+  const expected = f.builder.build([goal]);
+  assert.equal(expected.segments[0].sourceRefs.length, 2);
+  let calls = 0, revoked = false;
+  f.builder.resolveSource = ref => {
+    calls++;
+    if (calls === 1) throw new Error('read interrupted');
+    return revoked ? null : f.resolveSource(ref);
+  };
+  assert.throws(() => f.builder.build([goal]), /read interrupted/);
+  assert.deepEqual(f.builder.build([goal]), expected);
+  assert.equal(calls, 2);
+  revoked = true;
+  assert.deepEqual(f.builder.build([goal]).segments[0].summaryVersions, []);
+  assert.equal(calls, 3);
+  revoked = false;
+  publish(goal, 2);
+  assert.deepEqual(f.builder.build([goal]).summaryVersions, [{ nodeId: goal, version: 2 }]);
+  f.asUser();
+  f.tree.correctAssignment(f.cmd({ turnId: turn.id, nodeIds: [child], sourceRefs: [] }, f.expected('tree_turns', turn.id)));
+  assert.deepEqual(f.builder.build([goal]).segments[0].summaryVersions, [{ nodeId: child, version: 1 }]);
+});
