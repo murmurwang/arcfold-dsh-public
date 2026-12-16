@@ -1,3 +1,4 @@
+import { setImmediate as yieldToHost } from 'node:timers/promises';
 import { canonicalJson, digest, fail } from './contracts.mjs';
 import { mkdirSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
@@ -663,7 +664,10 @@ export class TreeRuntime {
   scan() {
     if (this.closed) return Promise.resolve(false);
     if (this.scanPromise) return this.scanPromise;
-    this.scanPromise = this.scanAdmitted().finally(() => { this.scanPromise = null; });
+    this.scanPromise = this.scanAdmitted().finally(() => {
+      this.scanPromise = null;
+      if (this.scanAgain) { this.scanAgain = false; this.kick(); }
+    });
     return this.scanPromise;
   }
   async scanAdmitted() {
@@ -679,9 +683,21 @@ export class TreeRuntime {
     }
   }
   withReadScope(read) { return this.readScope ? this.readScope.run(read) : read(); }
-  async scanOne() { return this.withReadScope(() => this.scanCurrent()); }
-  scanCurrent() {
+  async scanOne() {
     if (this.closed) return false;
+    this.withReadScope(() => this.planRechecks());
+    // A planning failure must not prevent queued jobs from starting.
+    try {
+      // Keep the admission across batches, never a read scope or transaction.
+      const batch = { offset: 0, size: 4 };
+      while (this.withReadScope(() => this.planScan(batch))) {
+        await yieldToHost();
+        if (this.closed) return false;
+      }
+    } catch (error) { if (!this.closed) this.diagnostic('scan_planning', error); }
+    return !this.closed && this.withReadScope(() => this.startReadyJobs());
+  }
+  planRechecks() {
     for (const intent of this.repo.list('tree_jobs', j => !j.role && j.kind === 'verification' && j.status === 'queued')) {
       try { this.verification.enqueueCorrection(intent); }
       catch (error) {
@@ -692,10 +708,8 @@ export class TreeRuntime {
           { kind: 'program', id: 'source-recheck' }, () => { this.repo.save('tree_jobs', { ...intent, status: 'stale', error: { code: error.code, message: error.message } }, intent.revision); return { intentId: intent.id }; });
       }
     }
-    // Planning never stops the scan: a goal that cannot be planned is reported
-    // with its id and skipped, and an unexpected planning error is reported
-    // too, so the queued jobs below are always started.
-    try { this.planScan(); } catch (error) { if (!this.closed) this.diagnostic('scan_planning', error); }
+  }
+  startReadyJobs() {
     const ready = [...this.repo.list('tree_jobs', j => j.status === 'prepared' && j.role), ...this.jobs.queued()]
       .filter(job => (job.role !== 'learning' || job.input.outputProtocol === CHECKPOINT_LEARNING) &&
         (job.role !== 'verification' || job.input.outputProtocol === REFLECTION_PROTOCOL || job.input.sourceRecheck) &&
@@ -741,10 +755,27 @@ export class TreeRuntime {
     return !this.repo.list('tree_jobs', row => row.role === 'main' && turnIds.has(row.trigger?.turnId))
       .some(row => plan.isProvider(row.modelConfig.provider) && row.modelConfig.provider !== job.modelConfig.provider);
   }
-  planScan() {
-    this.learning.planCorrections((error, detail) => { if (!busy.has(error.code)) this.diagnostic('learning_checkpoint', error, detail); });
-    const departed = new Set(this.consolidation.departedGoals()), due = new Set(this.consolidation.dueGoals());
-    for (const node of this.repo.list('tree_nodes', row => !row.deleted && row.lastOwnTurnAt)) {
+  // Direct callers plan all goals synchronously. The background worker
+  // passes a cursor to bound each turn and preserve the initial order.
+  planScan(batch = { offset: 0, size: Infinity }) {
+    if (!batch.ids) {
+      this.learning.planCorrections((error, detail) => { if (!busy.has(error.code)) this.diagnostic('learning_checkpoint', error, detail); });
+      const nodes = this.repo.list('tree_nodes', row => !row.deleted && row.lastOwnTurnAt);
+      batch.ids = nodes.map(node => node.id);
+      if (batch.size === Infinity) batch.nodes = nodes;
+    }
+    const version = this.repo.readVersion?.();
+    if (!batch.departed || version !== batch.version) {
+      batch.departed = new Set(this.consolidation.departedGoals());
+      batch.due = new Set(this.consolidation.dueGoals());
+      batch.version = version;
+    }
+    const { departed, due } = batch;
+    const end = Math.min(batch.offset + batch.size, batch.ids.length);
+    for (; batch.offset < end; batch.offset++) {
+      const id = batch.ids[batch.offset];
+      const node = batch.nodes ? batch.nodes[batch.offset] : this.repo.get('tree_nodes', id);
+      if (!batch.nodes && (!node || node.deleted || !node.lastOwnTurnAt)) continue;
       let reason = node.pendingLearningReason, diagnosticKind = 'learning_checkpoint';
       try {
         const pending = this.learning.pendingTurns(node.id);
@@ -762,6 +793,7 @@ export class TreeRuntime {
         if (plan && !this.signalReflection.active(plan.nodeId)) this.induction.enqueue(plan);
       } catch (error) { if (!busy.has(error.code)) this.diagnostic(diagnosticKind, error, { nodeId: node.id, reason }); }
     }
+    return end < batch.ids.length;
   }
   async runWorker(id) {
     const slot = await this.requestSlots.acquire(this.shutdown.signal);
@@ -780,6 +812,7 @@ export class TreeRuntime {
   }
   kick() {
     if (this.closed || this.scanPending) return;
+    if (this.scanPromise) { this.scanAgain = true; return; }
     this.scanPending = true;
     queueMicrotask(() => { this.scanPending = false; void this.scan().then(progress => { if (progress) this.kick(); }).catch(error => { if (!this.closed) this.diagnostic('worker_scan', error); }); });
   }
