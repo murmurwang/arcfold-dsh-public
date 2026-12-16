@@ -44,7 +44,7 @@ export function ChatGPTPlanSettings({ rpc }) {
     let live = true;
     setModels([]); setModel(''); setBackgroundModel('');
     if (status?.activeAccount) void request(rpc, 'planModels').then(rows => {
-      if (live) { setModels(rows); setModel(rows[0]?.id ?? ''); setBackgroundModel(rows[0]?.id ?? ''); }
+      if (live) { setModels(rows); setModel((status.usingPlan && rows.find(row => row.id === status.main?.model)?.id) || rows[0]?.id || ''); setBackgroundModel(rows[0]?.id ?? ''); }
     }).catch(error => { if (live) setMessage(error.message); });
     return () => { live = false; };
   }, [rpc, status?.activeAccount, status?.signingIn]);
@@ -71,6 +71,14 @@ export function ChatGPTPlanSettings({ rpc }) {
       await refresh(); setMessage('模型选择已保存。');
     });
   }
+  const selectedModel = models.find(row => row.id === model);
+  function changeSpeed(fast) {
+    return act(async () => {
+      await request(rpc, 'planSpeed', { accountId: status.activeAccount, model, speed: selectedModel.speed, fast });
+      setModels(rows => rows.map(row => row === selectedModel ? { ...row, fast } : row));
+      setMessage('主对话速度已保存。');
+    });
+  }
   const disabled = busy || poll;
   const changeAccount = account?.email ? '当前账号 ' + account.email : account ? '已登录 ChatGPT' : '尚未登录 ChatGPT';
   return h('section', { className: 'arcfold-desktop-setup' },
@@ -94,10 +102,17 @@ export function ChatGPTPlanSettings({ rpc }) {
     status?.backgroundPaused && h('p', { role: 'status' }, '后台学习已暂停。请选择可用的后台模型。'),
     status?.learning?.mode === 'plan' && !status.backgroundPaused &&
       h('p', null, '后台模型使用 ChatGPT 订阅（' + status.learning.model + '）。'),
-    status?.activeAccount && h('label', null, '新对话的 ChatGPT 模型',
+    status?.activeAccount && h('label', null, 'ChatGPT 模型',
       h('select', { value: model, disabled: disabled || !models.length, onChange: event => setModel(event.target.value) },
         models.length ? models.map(row => h('option', { key: row.id, value: row.id }, row.label))
           : h('option', { value: '' }, '没有可用的已适配模型'))),
+    status?.activeAccount && selectedModel?.speed && h(React.Fragment, null,
+      h('label', null, '主对话速度',
+        h('select', { value: selectedModel.fast ? 'fast' : 'standard', disabled,
+          onChange: event => void changeSpeed(event.target.value === 'fast') },
+          h('option', { value: 'standard' }, '标准'),
+          h('option', { value: 'fast' }, selectedModel.speed === 'fast' ? '快速' : '快速（' + selectedModel.speed + ' 倍速）'))),
+      h('p', null, '切换后自动保存，仅影响当前账号使用此模型的主对话。快速模式会消耗更多 Codex 额度。')),
     h('label', null, h('input', { type: 'checkbox', checked: main, disabled: disabled || !model,
       onChange: event => setMain(event.target.checked) }), '用于新对话的默认模型'),
     h('label', null, '后台学习',
