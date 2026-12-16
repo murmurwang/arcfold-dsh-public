@@ -1,5 +1,12 @@
 import { digest, fail, jsonClone } from './contracts.mjs';
 
+const reportedTiers = new Set(['default', 'standard', 'priority', 'fast', 'flex', 'scale', 'ultrafast']);
+function planTier(chunk) {
+  const value = chunk[Symbol.for('arcfold.chatgptPlanTier')];
+  if (!value || !['standard', 'priority'].includes(value.requested)) return null;
+  return { requested: value.requested, reported: reportedTiers.has(value.reported) ? value.reported : null };
+}
+
 const usageFields = ['inputTokens', 'outputTokens', 'totalTokens', 'cacheReadTokens', 'cacheWriteTokens', 'reasoningTokens'];
 function reportedUsage(value) {
   if (!value || !['inputTokens', 'outputTokens'].every(key => Number.isSafeInteger(value[key]) && value[key] >= 0)) return null;
@@ -34,7 +41,9 @@ export class NativeModelRecords {
     const { attemptHistory = [], ...priorAttempt } = previous ?? {};
 
     options.signal?.throwIfAborted();
-    this.write(requestId, { kind: 'dsh-native-response-v1', requestId, status: 'started', retryCount,
+    const subscription = options.provider?.startsWith('chatgpt-plan-');
+    let serviceTier = null;
+    this.write(requestId, { ...(subscription ? { serviceTier: null } : {}), kind: 'dsh-native-response-v1', requestId, status: 'started', retryCount,
       ...(previous ? { attemptHistory: [...attemptHistory, priorAttempt] } : {}),
       provider: options.provider, model: options.model, reasoningEffort: options.reasoningEffort ?? null,
       maxTokens: options.maxTokens ?? null, endedAt: null, startedAt: this.repo.now(), usage: null, usageStatus: 'missing',
@@ -52,14 +61,18 @@ export class NativeModelRecords {
           usage = complete ? adapterUsage : null;
           usageStatus = complete ? 'reported' : adapterUsage ? 'unconfirmed' : 'invalid';
         }
-        if (chunk.type === 'finish') finish = chunk.reason?.kind ?? 'unknown';
+        if (chunk.type === 'finish') {
+          finish = chunk.reason?.kind ?? 'unknown';
+          if (subscription) serviceTier = planTier(chunk);
+        }
         yield chunk;
       }
       exhausted = true;
     } finally {
       const status = exhausted && ['stop', 'tool-calls', 'max-tokens'].includes(finish) ? 'response_received'
         : finish === 'error' ? 'failed' : finish === 'aborted' || options.signal?.aborted ? 'cancelled' : 'unknown';
-      this.write(requestId, { status, finish, usage, usageStatus, adapterUsage, endedAt: this.repo.now() });
+      this.write(requestId, { status, finish, usage, usageStatus, adapterUsage, endedAt: this.repo.now(),
+        ...(subscription && status === 'response_received' ? { serviceTier } : {}) });
     }
   }
   recover() {
