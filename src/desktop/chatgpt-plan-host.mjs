@@ -58,7 +58,7 @@ export function mountChatGPTPlan(ctx, { session, fetcher }) {
         throw error;
       }
     },
-    models: (...args) => session.models(...args),
+    models: accountId => session.models(accountId, undefined, { directory: true }),
     async recordFailure(...args) { await session.recordFailure(...args); await refresh().catch(() => {}); syncRegistration(); },
   }, fetcher, assertRequest: options => {
     const runtime = host.get('arcfoldTreeRuntime');

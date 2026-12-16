@@ -178,3 +178,22 @@ test('the local proxy path retries TCP connection refusal once and never falls b
   assert.equal(attempts, 2);
   assert.equal(tunnels, 1);
 });
+
+test('only provider directory reads opt into reusing the subscription listing', async () => {
+  let adapter;
+  const calls = [];
+  const session = {
+    async status() { return { selected: 'test', accounts: [{ id: 'test', planAuthorized: true }] }; },
+    async models(...args) { calls.push(args); return [{ id: 'gpt-6.3-astra', label: 'Synthetic' }]; },
+  };
+  const service = mountChatGPTPlan({
+    root: { get() {}, emit() {} }, effect() {}, provide() {},
+    inject(_, install) {
+      install({ llm: { registerAdapter(_providers, value) { adapter = value; } }, effect() {} });
+    },
+  }, { session });
+  await service.status();
+  assert.equal((await adapter.listModels('chatgpt-plan-test')).length, 1);
+  await service.models();
+  assert.deepEqual(calls, [['test', undefined, { directory: true }], ['test']]);
+});
