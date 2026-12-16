@@ -151,6 +151,10 @@ export function mountChatGPTPlan(ctx, { session, fetcher }) {
       if (!account) return [];
       return session.models(account.id);
     },
+    async setSpeed(request, signal) {
+      if (typeof request.accountId !== 'string' || !accountIdFormat.test(request.accountId)) throw blocked();
+      return session.setSpeed(request, signal);
+    },
     async apiModels() {
       if (!llm) return [];
       const providers = llm.listProviders().filter(row => !isChatGPTPlanProvider(row.id));

@@ -60,12 +60,17 @@ function wireRequest(options) {
   // Request the full current set. DSH retains ownership of tools and their approval.
   if (tools.length) input.unshift({ type: 'additional_tools', role: 'developer', tools });
   validateResponsesInput(input);
-  const body = JSON.stringify({ model: options.model, input, stream: true, store: false,
+  const payload = { model: options.model, input, stream: true, store: false,
     include: ['reasoning.encrypted_content'],
-    ...(options.reasoningEffort ? { reasoning: { effort: options.reasoningEffort } } : {}) });
+    ...(options.reasoningEffort ? { reasoning: { effort: options.reasoningEffort } } : {}) };
+  return { payload, toolNames: new Set(tools.map(tool => tool.name)) };
+}
+
+function serializeRequest(payload, fast) {
+  const body = JSON.stringify(fast ? { ...payload, service_tier: 'priority' } : payload);
   if (Buffer.byteLength(body) > 16 * 1024 * 1024)
     throw new LlmError('本轮内容超出 ChatGPT 订阅接入支持的大小。', 'CHATGPT_REQUEST_UNSUPPORTED');
-  return { body, toolNames: new Set(tools.map(tool => tool.name)) };
+  return body;
 }
 
 function remoteFailure(code, status, param, requestId) {
@@ -270,9 +275,9 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
     const accountId = options.provider.slice(providerPrefix.length);
     let dispatchedSession, deadline, requestSignal, receiving = false, stage = 'input';
     try {
-      const { body, toolNames } = wireRequest(options);
+      const { payload, toolNames } = wireRequest(options);
       stage = 'account';
-      const request = (parentSignal, canRetry) => this.session.request(accountId, options.model, async (token, bound, sessionId) => {
+      const request = (parentSignal, canRetry) => this.session.request(accountId, options.model, async (token, bound, sessionId, fast) => {
         stage = 'dispatch';
         dispatchedSession = sessionId;
         bound.throwIfAborted();
@@ -281,6 +286,7 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
           const code = typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{0,70}$/.test(error.code) ? '（' + error.code + '）' : '';
           throw new LlmError('本机会话检查未通过，请求未发送。' + code, 'CHATGPT_LOCAL_REQUEST_REJECTED');
         }
+        const body = serializeRequest(payload, role === 'main' && fast === true);
         // The login registration spans conversations. Use only the verified main chat for cache affinity.
         const chatKey = role === 'main' && sessionId && typeof options.sessionId === 'string' && options.sessionId.trim()
           ? createHash('sha256').update(JSON.stringify(['arcfold-main-v1', accountId, sessionId, options.model, options.sessionId])).digest('hex')

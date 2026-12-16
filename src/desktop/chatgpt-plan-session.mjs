@@ -10,6 +10,14 @@ const describeAccount = (id, account) => ({ id, email: account.email, signedIn: 
   planAuthorized: allowsPlan(account), blocked: account.blocked ?? null });
 const durableIdentity = ({ clientId, subject, email }) => ({ clientId, subject, email });
 
+function fastSpeed(item) {
+  const tier = Array.isArray(item.service_tiers) && item.service_tiers.find(row => row?.id === 'priority' || row?.id === 'fast');
+  const match = typeof tier?.description === 'string' && /^(\d{1,2}(?:\.\d{1,2})?)\s*[x×]\s+speed\b/i.exec(tier.description.trim());
+  if (match && Number(match[1]) > 1) return match[1];
+  const fast = Array.isArray(item.additional_speed_tiers) && item.additional_speed_tiers.includes('fast');
+  return tier || fast ? 'fast' : null;
+}
+
 export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch }) {
   let attempt, lastError, activeSession = new AbortController();
   let catalog = new Map();
@@ -76,12 +84,12 @@ export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch }) {
       bound.throwIfAborted();
       if (!allowsPlan(account)) throw denied();
       // Dispatch only while the selected account and its refresh token are current.
-      return operation(account.accessToken, bound, account.sessionId);
+      return operation(account.accessToken, bound, account.sessionId, account.fastModels ?? {});
     }, bound);
   }
 
   async function models(accountId, signal) {
-    const { models, sessionId } = await authorized(accountId, async (token, bound, sessionId) => {
+    const { models, sessionId } = await authorized(accountId, async (token, bound, sessionId, fastModels) => {
       let response;
       try { response = await fetcher(modelEndpoint, { redirect: 'error',
         headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.any([bound, AbortSignal.timeout(15000)]) }); }
@@ -95,7 +103,11 @@ export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch }) {
       const models = body.models
         .filter(item => item?.visibility === 'list' && CHATGPT_PLAN_MODELS.includes(item.slug)
           && typeof item.display_name === 'string' && !seen.has(item.slug) && seen.add(item.slug))
-        .map(item => ({ id: item.slug, label: item.display_name }));
+        .map(item => {
+          const speed = fastSpeed(item);
+          return { id: item.slug, label: item.display_name,
+            ...(speed ? { speed, fast: fastModels[item.slug] === speed } : {}) };
+        });
       return { models, sessionId };
     }, signal);
     catalog.set(accountId, { models, sessionId });
@@ -122,6 +134,21 @@ export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch }) {
         delete current.accounts[accountId].blocked;
         await save();
       });
+    },
+    async setSpeed({ accountId, model, speed, fast }, signal) {
+      if (typeof fast !== 'boolean' || !CHATGPT_PLAN_MODELS.includes(model)) throw changed();
+      await vault.transaction(async (current, save) => {
+        signal?.throwIfAborted();
+        const account = current.accounts[accountId], available = catalog.get(accountId);
+        const row = available?.models.find(item => item.id === model);
+        if (current.active !== accountId || !account || !allowsPlan(account) || account.blocked ||
+            available?.sessionId !== account.sessionId || !row?.speed || row.speed !== speed) throw changed();
+        account.fastModels = { ...account.fastModels };
+        if (fast) account.fastModels[model] = speed;
+        else delete account.fastModels[model];
+        await save();
+      }, signal);
+      return { fast };
     },
     async saveLearning(selection, signal) {
       await vault.transaction(async (current, save) => {
@@ -156,14 +183,15 @@ export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch }) {
     },
     async request(accountId, model, send, signal) {
       if (!catalog.has(accountId)) await models(accountId, signal);
-      const dispatched = await authorized(accountId, (token, bound, sessionId) => {
+      const dispatched = await authorized(accountId, (token, bound, sessionId, fastModels) => {
         const available = catalog.get(accountId);
-        if (available?.sessionId !== sessionId || !available.models.some(item => item.id === model))
+        const row = available?.models.find(item => item.id === model);
+        if (available?.sessionId !== sessionId || !row)
           throw chatGPTPlanError('chatgpt_model_unavailable', '此模型已不在 ChatGPT 订阅的可用列表中，请重新选择。');
         // Start the request under the account lock but never hold it while
         // waiting for headers. Observe rejection immediately, even if the
         // vault is still releasing its file lock when the send fails.
-        const result = Promise.resolve(send(token, bound, sessionId)).then(
+        const result = Promise.resolve(send(token, bound, sessionId, Boolean(row.speed && fastModels[model] === row.speed))).then(
           value => ({ value }), error => ({ error }));
         return { result };
       }, signal);

@@ -27,7 +27,7 @@ function makeIdToken(claims) {
   return body + '.' + sign('RSA-SHA256', Buffer.from(body), privateKey).toString('base64url');
 }
 
-function fixture({ oddIdentity, identityOnly, cancel } = {}) {
+function fixture({ oddIdentity, identityOnly, cancel, tiers } = {}) {
   let authorize, persisted = { active: null, accounts: {}, hostId: 'urn:uuid:00000000-0000-4000-8000-000000000001' };
   let lock = Promise.resolve(), exchanges = 0, refreshed = 0;
   const transactions = {
@@ -66,7 +66,7 @@ function fixture({ oddIdentity, identityOnly, cancel } = {}) {
     assert.equal(url, 'https://api.openai.com/v1/models');
     return Response.json({ models: [
       { slug: 'unadapted-model', display_name: 'Excluded', visibility: 'list' },
-      { slug: 'gpt-6.3-astra', display_name: 'Synthetic Astra 6.3', visibility: 'list' },
+      { slug: 'gpt-6.3-astra', display_name: 'Synthetic Astra 6.3', service_tiers: tiers, visibility: 'list' },
       { slug: 'gpt-6-astra', display_name: 'Dormant', visibility: 'hidden' },
       { slug: 'gpt-6.1-sol', display_name: 'Synthetic Sol', visibility: 'list' },
     ] });
@@ -689,4 +689,46 @@ test('main subscription requests keep an opaque per-conversation session-id acro
   await run('dialog-A');
   assert.match(sent.at(-1).id, /^[a-f0-9]{64}$/);
   assert.notEqual(sent.at(-1).id, ids[0]);
+});
+
+test('subscription Fast is opt-in, persistent and restricted to the chosen account, model and main role', async () => {
+  const tiers = [{ id: 'priority', description: '1.5x speed, increased usage' }];
+  const f = fixture({ tiers }), first = f.restart();
+  await first.signIn();
+  const accountId = (await first.status()).selected;
+  const choice = { accountId, model: networkOptions.model, speed: '1.5', fast: true };
+  const send = async (session, role, model = choice.model) => {
+    let body;
+    const adapter = new ChatGPTPlanAdapter({ session, assertRequest: () => role, fetcher: async (_, init) => {
+      body = JSON.parse(init.body);
+      return completedPlanResponse('resp_test', [], model);
+    } });
+    await drain(adapter, { ...networkOptions, provider: chatGPTPlanProvider(accountId), model });
+    return body;
+  };
+  const standard = await send(first, 'main');
+  assert.equal('service_tier' in standard, false);
+  await assert.rejects(first.setSpeed({ ...choice, accountId: 'other' }));
+  await assert.rejects(first.setSpeed({ ...choice, fast: 'true' }));
+  await assert.rejects(first.setSpeed({ ...choice, model: 'gpt-6.1-sol' }));
+  await assert.rejects(first.setSpeed({ ...choice, speed: '3' }));
+  await first.setSpeed(choice);
+  const second = f.restart();
+  assert.equal((await second.models(accountId))[0].fast, true);
+  assert.deepEqual(await send(second, 'main'), { ...standard, service_tier: 'priority' });
+  for (const role of ['learning', 'consolidation', undefined]) assert.deepEqual(await send(second, role), standard);
+  assert.equal((await send(second, 'main', 'gpt-6.1-sol')).service_tier, undefined);
+  await second.setSpeed({ ...choice, fast: false });
+  assert.deepEqual(await send(second, 'main'), standard);
+  await second.setSpeed(choice);
+  tiers[0].description = '2x speed, increased usage';
+  const updated = (await second.models(accountId))[0];
+  assert.equal(updated.speed, '2');
+  assert.equal(updated.fast, false);
+  await assert.rejects(second.setSpeed(choice));
+  await second.setSpeed({ ...choice, speed: '2' });
+  assert.equal((await send(second, 'main')).service_tier, 'priority');
+  tiers.length = 0;
+  assert.equal((await second.models(accountId))[0].speed, undefined);
+  assert.deepEqual(await send(second, 'main'), standard);
 });

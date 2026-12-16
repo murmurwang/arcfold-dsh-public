@@ -24,6 +24,7 @@ const planMethods = {
   planDisconnect: ['disconnect', []],
   planResume: ['resumeAfterLimit', []],
   planModels: ['models', []],
+  planSpeed: ['setSpeed', ['accountId', 'model', 'speed', 'fast']],
   planApiModels: ['apiModels', []],
   planChoices: ['setChoices', ['model', 'main', 'background', 'backgroundModel', 'apiProvider', 'apiModel']],
   planManage: ['manage', []],
@@ -58,6 +59,7 @@ class DesktopWeb extends TypertRemoteService {
   planDisconnect(request) { return this.dispatch('planDisconnect', request); }
   planResume(request) { return this.dispatch('planResume', request); }
   planModels(request) { return this.dispatch('planModels', request); }
+  planSpeed(request) { return this.dispatch('planSpeed', request); }
   planApiModels(request) { return this.dispatch('planApiModels', request); }
   planChoices(request) { return this.dispatch('planChoices', request); }
   planManage(request) { return this.dispatch('planManage', request); }
