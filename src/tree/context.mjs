@@ -252,20 +252,20 @@ export function visibleTreeItems(snapshot, messages) {
 
 export class ContextBuilder extends DomainService {
   constructor(options) { super(options); this.sources = options.sources; this.mounted = new Map(); }
-  activeItems(nodeIds, { includeFacts = false } = {}) {
+  activeItems(nodeIds, { includeFacts = false } = {}, available = this.resolveSource) {
     const kinds = includeFacts ? ['fact', 'understanding', 'method'] : ['understanding', 'method'];
     return this.repo.listByNodeIds('tree_items', nodeIds, item => kinds.includes(item.kind))
-      .map(item => this.#activeRow(item)).filter(Boolean)
+      .map(item => this.#activeRow(item, available)).filter(Boolean)
       .sort((a, b) => nodeIds.indexOf(a.item.nodeId) - nodeIds.indexOf(b.item.nodeId) || a.item.id.localeCompare(b.item.id));
   }
   readableItem(nodeIds, itemId) {
     const item = this.repo.get('tree_items', itemId);
     return item && nodeIds.includes(item.nodeId) && ['fact', 'understanding', 'method'].includes(item.kind) ? this.#activeRow(item) : null;
   }
-  #activeRow(item) {
+  #activeRow(item, available = this.resolveSource) {
     if (item.lifecycle !== 'active' || item.stale || !item.activeVersion) return null;
     const version = this.repo.get('tree_item_versions', versionId(item.id, item.activeVersion));
-    if (!version || version.sourceRefs.some(ref => !this.resolveSource(ref)) || !liveBasis(this.repo, version.model)) return null;
+    if (!version || version.sourceRefs.some(ref => !available(ref)) || !liveBasis(this.repo, version.model)) return null;
     if (item.kind === 'method') {
       const method = this.repo.get('tree_methods', digest(['method', item.id, item.activeVersion]));
       return method && !method.pendingScriptRequests.length ? { item, version, method } : null;
@@ -278,15 +278,14 @@ export class ContextBuilder extends DomainService {
   // What a list of goals shows about one goal. A summary written before main
   // renamed the goal is hidden until it is refreshed; a "may have been put
   // down" mark is shown only while no turn has come back to the goal since.
-  glance(node) {
-    const summary = this.summary(node);
+  glance(node, summary = this.summary(node)) {
     if (!summary) return { oneLine: '' };
     return { oneLine: node.summaryNameStale ? '' : summary.oneLine,
       ...(summary.setDown && !node.summaryNameStale && summary.throughTurnIds.includes(node.lastOwnTurnId) ? { possiblySetDown: true } : {}) };
   }
-  summary(node) {
+  summary(node, available = this.resolveSource) {
     const summary = node.currentSummaryId && this.repo.get('tree_summaries', node.currentSummaryId);
-    if (!summary || summary.sourceRefs.some(ref => !this.resolveSource(ref)) || summary.throughTurnIds.some(id => {
+    if (!summary || summary.sourceRefs.some(ref => !available(ref)) || summary.throughTurnIds.some(id => {
       const turn = this.repo.get('tree_turns', id); return !turn?.nodeIds.includes(node.id) || turn.assignmentRevision !== summary.assignmentVersions[id];
     })) return null;
     return summary;
@@ -383,8 +382,22 @@ export class ContextBuilder extends DomainService {
     for (const path of paths) for (const [depth, node] of path.entries()) layers.set(node.id, { node, depth });
     const ordered = [...layers.values()], goalOrder = new Map(nodeIds.map((id, i) => [id, i]));
     if (main) ordered.sort((a, b) => (goalOrder.get(a.node.id) ?? nodeIds.length) - (goalOrder.get(b.node.id) ?? nodeIds.length) || b.depth - a.depth);
-    const items = this.activeItems(ordered.map(({ node }) => node.id), { includeFacts: main });
-    const summaries = ordered.map(({ node }) => this.summary(node)).filter(Boolean), summaryVersions = summaries.map(s => ({ nodeId: s.nodeId, version: s.version }));
+    // One synchronous build only. Recheck revocations and assignments on every
+    // subsequent build, including the final check before dispatch.
+    const availability = new Map(), checked = new Map();
+    const available = ref => {
+      const key = JSON.stringify(ref);
+      if (!availability.has(key)) availability.set(key, Boolean(this.resolveSource(ref)));
+      return availability.get(key);
+    };
+    const summaryFor = node => {
+      if (!node.currentSummaryId) return null;
+      const key = JSON.stringify([node.id, node.currentSummaryId]);
+      if (!checked.has(key)) checked.set(key, this.summary(node, available));
+      return checked.get(key);
+    };
+    const items = this.activeItems(ordered.map(({ node }) => node.id), { includeFacts: main }, available);
+    const summaries = ordered.map(({ node }) => summaryFor(node)).filter(Boolean), summaryVersions = summaries.map(s => ({ nodeId: s.nodeId, version: s.version }));
     const segments = ordered.map(({ node }) => {
       const rows = items.filter(i => i.item.nodeId === node.id), summary = summaries.find(s => s.nodeId === node.id), own = nodeIds.includes(node.id);
       if (main) rows.sort((a, b) => b.version.createdAt.localeCompare(a.version.createdAt) || a.item.id.localeCompare(b.item.id));
@@ -395,13 +408,13 @@ export class ContextBuilder extends DomainService {
           methods: rows.filter(r => r.method?.long).map(({ item, method }) => ({ id: item.id, version: item.activeVersion, name: method.long.name, description: method.long.description })),
         }),
         experience: summary ? { version: summary.version, oneLine: summary.oneLine, ...(own ? { body: summary.body } : {}) } : null,
-        children: own ? this.repo.list('tree_nodes', n => !n.deleted && n.parentId === node.id).map(n => ({ id: n.id, name: n.name, status: n.status, ...this.glance(n) })).sort((a, b) => a.id.localeCompare(b.id)) : [],
+        children: own ? this.repo.list('tree_nodes', n => !n.deleted && n.parentId === node.id).map(n => ({ id: n.id, name: n.name, status: n.status, ...this.glance(n, summaryFor(n)) })).sort((a, b) => a.id.localeCompare(b.id)) : [],
         probes: own ? this.repo.list('tree_items', i => i.nodeId === node.id && i.lifecycle === 'active' && i.probe)
-          .filter(i => !main || !i.probe.evidenceRefs?.some(ref => !this.resolveSource(ref)))
+          .filter(i => !main || !i.probe.evidenceRefs?.some(ref => !available(ref)))
           .map(i => ({ itemId: i.id, version: i.activeVersion, what: i.probe.what })) : [] };
       const layerRows = main ? renderLayer(value).map(row => {
         const child = row.childId && this.repo.get('tree_nodes', row.childId);
-        const childSummary = child && !child.summaryNameStale && this.summary(child);
+        const childSummary = child && !child.summaryNameStale && summaryFor(child);
         return childSummary?.oneLine ? { ...row, summaryVersion: { nodeId: child.id, version: childSummary.version } } : row;
       }) : null;
       const text = layerRows ? layerText(layerRows) : canonicalJson({ ...value, instruction: '同一节点以最后一份背景为准；旧版中没有继续列出的内容已撤销。' });
@@ -415,11 +428,12 @@ export class ContextBuilder extends DomainService {
     // Names/parent/status/oneLine are the explicitly permitted global discovery
     // view; the parent lets main see where each goal sits in the tree.
     // No sibling understanding, method, source text or summary body enters it.
-    const overview = this.repo.list('tree_nodes', n => !n.deleted && n.status === 'active').map(n => ({ id: n.id, parentId: n.parentId ?? null, name: n.name, status: n.status, ...this.glance(n) })).sort((a, b) => a.id.localeCompare(b.id));
+    const activeNodes = this.repo.list('tree_nodes', n => !n.deleted && n.status === 'active');
+    const overview = activeNodes.map(n => ({ id: n.id, parentId: n.parentId ?? null, name: n.name, status: n.status, ...this.glance(n, summaryFor(n)) })).sort((a, b) => a.id.localeCompare(b.id));
     const text = canonicalJson({ globalOverview: overview });
     segments.unshift({ key: 'global-overview', nodeId: null, version: digest(overview), text,
-      sourceRefs: this.repo.list('tree_nodes', n => !n.deleted && n.status === 'active').flatMap(n => this.summary(n)?.sourceRefs ?? []), itemVersions: [],
-      summaryVersions: this.repo.list('tree_nodes', n => !n.deleted && n.status === 'active').flatMap(n => { const summary = this.summary(n); return summary ? [{ nodeId: n.id, version: summary.version }] : []; }) });
+      sourceRefs: activeNodes.flatMap(n => summaryFor(n)?.sourceRefs ?? []), itemVersions: [],
+      summaryVersions: activeNodes.flatMap(n => { const summary = summaryFor(n); return summary ? [{ nodeId: n.id, version: summary.version }] : []; }) });
     return { role, nodeIds: [...nodeIds], ancestorPaths: paths.map(p => p.map(n => n.id)), segments, itemVersions, summaryVersions,
       treeRevision: this.repo.meta().treeRevision, renderedHash: digest(segments),
       bytes: main ? backgroundTextBytes(segments.map(s => s.text)) : Buffer.byteLength(segments.map(s => s.text).join('\n')) };
