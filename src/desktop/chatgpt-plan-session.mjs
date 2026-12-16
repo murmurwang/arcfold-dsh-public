@@ -20,11 +20,12 @@ function fastSpeed(item) {
 
 export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch }) {
   let attempt, lastError, activeSession = new AbortController();
-  let catalog = new Map();
+  let catalog = new Map(), latestListing;
   const invalidate = () => {
     activeSession.abort(changed());
     activeSession = new AbortController();
     catalog = new Map();
+    latestListing = undefined;
   };
 
   async function signIn({ accountId } = {}) {
@@ -88,8 +89,18 @@ export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch }) {
     }, bound);
   }
 
-  async function models(accountId, signal) {
-    const { models, sessionId } = await authorized(accountId, async (token, bound, sessionId, fastModels) => {
+  async function models(accountId, signal, { directory = false } = {}) {
+    return authorized(accountId, async (token, bound, sessionId, fastModels) => {
+      // Only the desktop directory can reuse a listing. Authorization runs
+      // first under the account lock, even on a hit. Reads never extend it.
+      const prior = catalog.get(accountId);
+      const age = Date.now() - prior?.listedAt;
+      if (directory && sessionId && prior?.sessionId === sessionId && prior.models.length && age >= 0 && age < 60000)
+        return prior.models.map(row => ({ ...row }));
+      const listing = { accountId, sessionId };
+      latestListing = listing;
+      if (prior) delete prior.listedAt;
+
       let response;
       try { response = await fetcher(modelEndpoint, { redirect: 'error',
         headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.any([bound, AbortSignal.timeout(15000)]) }); }
@@ -108,16 +119,20 @@ export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch }) {
           return { id: item.slug, label: item.display_name,
             ...(speed ? { speed, fast: fastModels[item.slug] === speed } : {}) };
         });
-      return { models, sessionId };
+      if (listing !== latestListing) throw changed();
+      catalog.set(accountId, { models, sessionId, listedAt: Date.now() });
+      return models.map(row => ({ ...row }));
     }, signal);
-    catalog.set(accountId, { models, sessionId });
-    return models;
   }
 
   return Object.freeze({
     signIn,
     async recordFailure(accountId, sessionId, code) {
-      if (code === 'CHATGPT_MODEL_UNAVAILABLE') { catalog.delete(accountId); return; }
+      if (code === 'CHATGPT_MODEL_UNAVAILABLE') {
+        if (latestListing?.accountId === accountId && latestListing.sessionId === sessionId) latestListing = undefined;
+        if (catalog.get(accountId)?.sessionId === sessionId) catalog.delete(accountId);
+        return;
+      }
       if (!['CHATGPT_PLAN_LIMIT', 'CHATGPT_PLAN_PERMISSION_REQUIRED'].includes(code)) return;
       await vault.transaction(async (current, save) => {
         if (current.active !== accountId) return;

@@ -732,3 +732,63 @@ test('subscription Fast is opt-in, persistent and restricted to the chosen accou
   assert.equal((await second.models(accountId))[0].speed, undefined);
   assert.deepEqual(await send(second, 'main'), standard);
 });
+
+test('directory reuse is bounded by the original read, active login and permissions', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000000 });
+  const account = { accessToken: 'fixture', sessionId: 'first', expiresAt: Date.now() + 600000,
+    scopes: ['resource.invoke', 'chatgpt.tokens.use.direct'] };
+  const current = { active: 'a', accounts: { a: account } };
+  let calls = 0, empty = false, fail = false;
+  const session = createChatGPTPlanSession({ vault: { transaction: fn => fn(current, async () => {}) },
+    fetcher: async () => {
+      calls++;
+      if (fail) throw new Error('offline');
+      return Response.json({ models: empty ? [] : [{ slug: 'gpt-6.3-astra', display_name: 'A' + calls, visibility: 'list' }] });
+    } });
+  const read = () => session.models('a', undefined, { directory: true });
+  const original = await session.models('a');
+  original[0].label = 'mutated';
+  t.mock.timers.tick(59999);
+  assert.equal((await read())[0].label, 'A1');
+  t.mock.timers.tick(1);
+  assert.equal((await read())[0].label, 'A2');
+  assert.equal((await session.models('a'))[0].label, 'A3');
+  current.active = 'b';
+  await assert.rejects(read(), { code: 'chatgpt_account_changed' });
+  current.active = 'a';
+  account.sessionId = 'second';
+  assert.equal((await read())[0].label, 'A4');
+  await session.recordFailure('a', 'first', 'CHATGPT_MODEL_UNAVAILABLE');
+  assert.equal((await read())[0].label, 'A4');
+  account.blocked = 'CHATGPT_PLAN_LIMIT';
+  await assert.rejects(read());
+  delete account.blocked;
+  await session.recordFailure('a', 'second', 'CHATGPT_MODEL_UNAVAILABLE');
+  empty = true;
+  assert.deepEqual(await read(), []);
+  empty = false;
+  assert.equal((await read())[0].label, 'A6');
+  fail = true;
+  await assert.rejects(session.models('a'));
+  fail = false;
+  assert.equal((await read())[0].label, 'A8');
+  assert.equal(calls, 8);
+});
+
+test('late model listings cannot restore invalidated entries or replace a newer listing', async () => {
+  const pending = Promise.withResolvers();
+  const current = { active: 'a', accounts: { a: { accessToken: 'fixture', sessionId: 'one',
+    expiresAt: Date.now() + 600000, scopes: ['resource.invoke', 'chatgpt.tokens.use.direct'] } } };
+  const response = label => Response.json({ models: [{ slug: 'gpt-6.3-astra', display_name: label, visibility: 'list' }] });
+  let calls = 0;
+  const session = createChatGPTPlanSession({ vault: { transaction: fn => fn(current, async () => {}) },
+    fetcher: async () => ++calls === 1 ? pending.promise : response('new') });
+  const old = session.models('a');
+  await nextTick();
+  await session.recordFailure('a', 'one', 'CHATGPT_MODEL_UNAVAILABLE');
+  await session.models('a');
+  pending.resolve(response('old'));
+  await assert.rejects(old);
+  assert.equal((await session.models('a', undefined, { directory: true }))[0].label, 'new');
+  assert.equal(calls, 2);
+});
