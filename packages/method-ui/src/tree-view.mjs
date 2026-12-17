@@ -162,68 +162,18 @@ function Parameter({ source, node, parameter, onDone }) {
   const [value, setValue] = useState(String(parameter.value)), days = parameter.name === 'retentionDays';
   return h('section', null, field(days ? '结束后保留在候选中的天数' : '离开多久后整理（小时）', value, setValue, { type: 'number', min: 1, max: days ? 365 : 168 }), h('small', null, parameter.local?.actor.kind === 'user' ? '由你设置，后台不会覆盖。' : '当前值来自默认设置或上级事项。'), h(Command, { source, endpoint: 'parameters.set', payload: () => ({ nodeId: node.id, name: parameter.name, value: Number(value), expectedRevision: parameter.local?.revision ?? 0 }), onDone }, '保存设置'));
 }
-const metricCards = [
-  { title: '默契', label: '次需要重新对齐', count: o => o.rates.understandingProblems.numerator },
-  { title: '可靠', label: '次要求重做', count: o => o.counts.redo },
-  { title: '精进', label: '次重复纠正', count: o => o.rates.recurrence.numerator },
-];
-function Metrics({ source, refresh }) {
-  const value = useRead(source, 'metrics.read', {}, refresh);
-  return h(ReadState, { value }, data => {
-    const current = data.observations, comparable = data.comparison?.comparable && data.windows?.length === 2 && data.windows[1].fromOrdinal === data.fromOrdinal && data.windows[1].toOrdinal === data.toOrdinal, previous = comparable ? data.windows[0].observations : null;
-    const growth = current.growth, hasData = current.logicalTurns > 0;
-    return h('section', { className: 'tree-page tree-metrics', 'aria-label': '指标' },
-      h('header', { className: 'tree-page-heading' }, h('div', null, h('h2', null, '三个特征'), h('p', null, '一起做事的现状与变化')), h('small', null, hasData ? '最近 ' + current.logicalTurns + ' 轮对话' : '暂无对话记录')),
-      h('div', { className: 'tree-metric-grid' }, metricCards.map(metric => {
-        const now = hasData ? metric.count(current) : null, points = comparable ? data.windows.map(w => metric.count(w.observations)) : [];
-        const max = Math.max(1, ...points), coordinates = points.map((n, i) => (10 + i * 240) + ',' + (68 - n / max * 50)).join(' ');
-        return h('article', { className: 'tree-panel tree-metric-card', key: metric.title }, h('h3', null, metric.title),
-          h('div', { className: 'tree-metric-value' }, now ?? '—', h('small', null, metric.label)),
-          h('p', { className: 'tree-muted' }, previous ? '前一观察阶段 ' + metric.count(previous) + ' 次（' + previous.logicalTurns + ' 轮）' : '暂无可比较的历史记录'),
-          points.length > 1 ? h('svg', { className: 'tree-chart', viewBox: '0 0 260 80', role: 'img', 'aria-label': '前后两个观察阶段：' + points.join('、') + '次' }, h('path', { d: 'M10 72H250', className: 'tree-chart-base' }), h('polyline', { points: coordinates }), points.map((n, i) => h('circle', { key: i, cx: 10 + i * 240, cy: 68 - n / max * 50, r: 3 }))) : h('div', { className: 'tree-chart-empty' }, hasData ? '积累更多记录后显示趋势' : '暂无数据'));
-      })),
-      h('section', { className: 'tree-panel tree-outcomes' }, h('h3', null, '自主的拓展'), h('div', { className: 'tree-outcome-grid' }, [
-        ['用户确认的变化', growth.confirmedUserChanges], ['新建目标', growth.byType.created],
-        ['作出取舍', growth.userStatusChoices.paused + growth.userStatusChoices.abandoned], ['确认完成', growth.userStatusChoices.completed],
-      ].map(([label, count]) => h('div', { key: label }, h('span', null, label), h('strong', null, hasData ? count : '—'))))));
-  });
-}
-function Reports({ source, refresh }) {
-  const [cursor, setCursor] = useState(null), [selected, setSelected] = useState(null), [includeEvidence, setEvidence] = useState(false), [preview, setPreview] = useState(null), [download, setDownload] = useState(null);
-  const value = useRead(source, 'reports.list', { ...(cursor ? { cursor } : {}), limit: 50 }, refresh);
-  useEffect(() => { let live = true; setPreview(null); setDownload(null); if (selected) source.read('reports.details', { reportId: selected.reportId, includeEvidence }).then(value => { if (live) setPreview(value); }).catch(error => { if (live) setPreview({ error: error.message }); }); return () => { live = false; }; }, [source, selected, includeEvidence]);
-  useEffect(() => () => { if (download) URL.revokeObjectURL(download.url); }, [download]);
-  const open = report => { setSelected(selected?.reportId === report.reportId ? null : report); setEvidence(false); };
-  return h('section', { className: 'tree-page tree-reports' },
-    h('header', { className: 'tree-page-heading' }, h('div', null, h('h2', null, '给开发者的报告'), h('p', null, '需要从系统本身改进的问题'))),
-    h(ReadState, { value }, data => h(React.Fragment, null,
-      data.reports.length ? h('div', { className: 'tree-panel tree-report-list' }, data.reports.map(report => h('article', { className: 'tree-report', key: report.reportId },
-        button(h(React.Fragment, null, h('span', null, report.category ?? '问题报告'), h('span', { 'aria-hidden': true }, selected?.reportId === report.reportId ? '⌄' : '›')), () => open(report), { className: 'tree-report-toggle', 'aria-expanded': selected?.reportId === report.reportId, 'aria-label': report.category ?? '问题报告' }),
-        selected?.reportId === report.reportId && h('div', { className: 'tree-report-detail' },
-          preview?.error ? h('p', { role: 'alert' }, preview.error) : !preview ? h('p', { role: 'status' }, '正在读取…') :
-            h('div', { className: 'tree-method-description' }, h('dl', null, [
-              ['当前状态', ({ unhandled: '待开发者处理', accepted: '已处理', rejected: '未采用', exported: '已导出' })[preview.status] ?? '等待核对'],
-              ['发生了什么', preview.problem], ['影响环节', preview.step], ['影响范围', preview.whyUniversal], ['改进建议', preview.suggestedFix],
-              ['相关材料', preview.includesEvidence ? preview.evidenceRefs.length + ' 条记录将随报告导出' : '未附原始证据'],
-            ].map(([label, text]) => h('div', { key: label }, h('dt', null, label), h('dd', null, text))))),
-          h('label', { className: 'tree-report-evidence' }, h('input', { type: 'checkbox', checked: includeEvidence, onChange: e => setEvidence(e.target.checked) }), '附上原始证据'),
-          h('div', { className: 'tree-item-actions' }, h(Command, { source, endpoint: 'reports.export', disabled: !preview || Boolean(preview.error), payload: () => ({ reportIds: [selected.reportId], includeEvidence, expectedRevisions: { [selected.reportId]: preview.revision } }), onDone: receipt => { const artifact = receipt.result; setDownload({ url: URL.createObjectURL(new Blob([artifact.content], { type: artifact.mimeType })), filename: artifact.filename }); } }, '生成本地下载'),
-            download && h('a', { href: download.url, download: download.filename }, '下载报告')))))) : h('p', { className: 'tree-empty' }, '暂无报告。'),
-      data.nextCursor && button('下一页', () => { setSelected(null); setCursor(data.nextCursor); }), cursor && button('回到第一页', () => { setSelected(null); setCursor(null); }))));
-}
 export function TreeView({ source }) {
-  const state = useSource(source), [tab, setTab] = useState('tree'), [revision, setRevision] = useState(0), [drawer, setDrawer] = useState(false);
+  const state = useSource(source), [revision, setRevision] = useState(0), [drawer, setDrawer] = useState(false);
   const selected = state.nodes.some(n => n.id === state.selection) ? state.selection : state.current.paths?.[0]?.at(-1)?.id ?? state.nodes.find(n => !n.parentId)?.id;
   const detail = useRead(source, 'node.details', selected ? { nodeId: selected } : null, revision + state.epoch);
   const reload = () => { setRevision(v => v + 1); void source.refresh(); }, navigate = id => { source.select(id); setDrawer(false); };
   return h('div', { className: 'arcfold-tree tree-view' },
     h('header', { className: 'tree-toolbar' }, h('nav', { 'aria-label': 'Arcfold 内容' },
       button('选目标', () => setDrawer(!drawer), { className: 'tree-mobile-toggle', 'aria-expanded': drawer }),
-      ...[['tree', '目标树'], ['metrics', '指标'], ['reports', '给开发者的报告']].map(([id, label]) => button(label, () => { setTab(id); setDrawer(false); }, { key: id, 'aria-pressed': tab === id }))),
+      button('目标树', () => setDrawer(false), { 'aria-pressed': true })),
       button('刷新', reload, { className: 'tree-refresh' })),
     state.error && h('p', { role: 'alert' }, state.error), h(AttributionRange, { source, state }),
-    tab === 'reports' ? h(Reports, { source, refresh: revision }) : tab === 'metrics' ? h(Metrics, { source, refresh: revision }) :
-      h('div', { className: 'tree-columns' + (drawer ? ' tree-drawer-open' : ''), onKeyDown: e => { if (e.key === 'Escape') setDrawer(false); } },
+    h('div', { className: 'tree-columns' + (drawer ? ' tree-drawer-open' : ''), onKeyDown: e => { if (e.key === 'Escape') setDrawer(false); } },
         drawer && button('关闭目标列表', () => setDrawer(false), { className: 'tree-scrim', tabIndex: -1 }),
         h(TreeNavigation, { nodes: state.nodes, selected, navigate }),
         h('div', { className: 'tree-detail-scroll' }, selected ? h(ReadState, { value: detail }, data => h(NodeDetail, { key: data.node.id, source, detail: data, onDone: reload, navigate })) : h('p', { className: 'tree-empty' }, state.loading ? '正在读取目标树…' : '还没有目标。'))));
