@@ -26,6 +26,10 @@ export class NativeSources {
   // changes its length or last entry, which also invalidates the copy.
   // Copying the whole log per lookup made each step O(refs × log size).
   #validated = new WeakMap();
+  // Checksums of events in those deep-frozen copies, computed once on first use.
+  // Only events this class froze are entered (as null until computed), so an
+  // object passed in from elsewhere is always hashed afresh.
+  #digests = new WeakMap();
   constructor({ readSession, isRevoked = () => false }) { Object.assign(this, { readSession, isRevoked }); }
   events(sessionId) {
     const packet = this.readSession(sessionId);
@@ -35,11 +39,19 @@ export class NativeSources {
     const events = jsonClone(original);
     for (const [seq, event] of events.entries()) if (event.seq !== seq || typeof event.type !== 'string' || !event.data) fail('NATIVE_LOG_INVALID', 'Native original log must retain its complete event sequence');
     this.#validated.set(original, { length: original.length, last: original.at(-1), events: deepFreeze(events) });
+    for (const event of events) this.#digests.set(event, null);
     return events;
+  }
+  eventDigest(event) {
+    const known = this.#digests.get(event);
+    if (known) return known;
+    const value = digest(event);
+    if (known === null) this.#digests.set(event, value);
+    return value;
   }
   ref(sessionId, event, messageId) {
     const message = messageOf(event, messageId);
-    return { sessionId, seq: event.seq, ...(message?.id ? { messageId: message.id } : {}), sha256: digest(event) };
+    return { sessionId, seq: event.seq, ...(message?.id ? { messageId: message.id } : {}), sha256: this.eventDigest(event) };
   }
   project(sessionId, event, messageId) {
     let role, origin, content;
@@ -56,7 +68,7 @@ export class NativeSources {
   resolve(ref) {
     validateRef(ref); if (this.isRevoked(ref)) return null;
     const event = this.events(ref.sessionId)[ref.seq];
-    if (!event || digest(event) !== ref.sha256 || ref.messageId && messageOf(event, ref.messageId)?.id !== ref.messageId) return null;
+    if (!event || this.eventDigest(event) !== ref.sha256 || ref.messageId && messageOf(event, ref.messageId)?.id !== ref.messageId) return null;
     return this.project(ref.sessionId, event, ref.messageId);
   }
   resolveMany(refs) {
@@ -66,7 +78,7 @@ export class NativeSources {
       if (this.isRevoked(ref)) return null;
       if (!eventsBySession.has(ref.sessionId)) eventsBySession.set(ref.sessionId, this.events(ref.sessionId));
       const event = eventsBySession.get(ref.sessionId)[ref.seq];
-      if (!event || digest(event) !== ref.sha256 || ref.messageId && messageOf(event, ref.messageId)?.id !== ref.messageId) return null;
+      if (!event || this.eventDigest(event) !== ref.sha256 || ref.messageId && messageOf(event, ref.messageId)?.id !== ref.messageId) return null;
       return this.project(ref.sessionId, event, ref.messageId);
     });
   }

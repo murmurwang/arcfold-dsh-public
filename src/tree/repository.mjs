@@ -145,27 +145,40 @@ export class TreeRepository {
       const result = fn();
       if (result?.then) { Promise.resolve(result).catch(() => {}); fail('ASYNC_TRANSACTION', 'No model, file-copy or network operation inside transactions'); }
       this.#db.exec(nested ? `RELEASE ${name}` : 'COMMIT'); return result;
-    } catch (e) { this.#db.exec(nested ? `ROLLBACK TO ${name}; RELEASE ${name}` : 'ROLLBACK'); this.#changes = changes; this.#nodeIndexes.clear(); this.#lightCaches.clear(); this.#writeVersion++; throw e; }
+    } catch (e) { this.#db.exec(nested ? `ROLLBACK TO ${name}; RELEASE ${name}` : 'ROLLBACK'); this.#changes = changes; this.#nodeIndexes.clear(); this.#staleLightCaches(); this.#writeVersion++; throw e; }
     finally { this.#depth--; }
   }
   readVersion() { return `${this.#writeVersion}:${this.#db.prepare('PRAGMA data_version').get().data_version}`; }
   get(kind, id) { const row = this.#db.prepare('SELECT body FROM records WHERE kind=? AND id=?').get(kind, id); return row ? JSON.parse(row.body) : null; }
   // A filtered list runs the predicate over a cached, frozen light copy of each
   // record (large fields left out, see LIGHT_OMIT) and parses full bodies only
-  // for the matches. The cache follows the same rules as #nodeIndexes: own
-  // writes maintain it, rollback clears it, other connections invalidate it via
-  // data_version. Without a predicate every body is needed, so read directly.
+  // for the matches. Own writes maintain the cache. After a rollback or a write
+  // by another connection (data_version) it is refreshed, not rebuilt: only
+  // records whose revision or update time differ are read and parsed again.
+  // Without a predicate every body is needed, so read directly.
+  #staleLightCaches() { for (const cache of this.#lightCaches.values()) cache.version = null; }
+  #refreshLight(kind, version, previous) {
+    const omit = LIGHT_OMIT[kind] ?? [], rows = new Map(), stale = [];
+    for (const row of this.#db.prepare('SELECT id,revision,updated_at FROM records WHERE kind=?').all(kind)) {
+      const stamp = `${row.revision}:${row.updated_at}`, old = previous?.rows.get(row.id);
+      if (old?.stamp === stamp) rows.set(row.id, old); else stale.push(row.id);
+    }
+    const body = omit.length ? `json_remove(body,${omit.map(() => '?').join(',')})` : 'body';
+    for (let offset = 0; offset < stale.length; offset += 500) {
+      const batch = stale.slice(offset, offset + 500);
+      for (const row of this.#db.prepare(`SELECT id,created_at,revision,updated_at,${body} AS body FROM records WHERE kind=? AND id IN (${batch.map(() => '?').join(',')})`).all(...omit, kind, ...batch))
+        rows.set(row.id, { id: row.id, createdAt: row.created_at, stamp: `${row.revision}:${row.updated_at}`, light: lightRecord(JSON.parse(row.body), omit) });
+    }
+    const unchanged = !stale.length && previous && rows.size === previous.rows.size;
+    return { version, rows, ordered: unchanged ? previous.ordered : null };
+  }
   list(kind, predicate) {
     if (predicate === undefined) return this.#db.prepare('SELECT body FROM records WHERE kind=? ORDER BY created_at,id').all(kind).map(r => JSON.parse(r.body));
     for (let attempt = 0; attempt < 3; attempt++) {
       const version = this.#db.prepare('PRAGMA data_version').get().data_version;
       let cache = this.#lightCaches.get(kind);
       if (!cache || cache.version !== version) {
-        const omit = LIGHT_OMIT[kind] ?? [];
-        const sql = omit.length ? `SELECT id,created_at,json_remove(body,${omit.map(() => '?').join(',')}) AS body FROM records WHERE kind=?` : 'SELECT id,created_at,body FROM records WHERE kind=?';
-        const rows = new Map();
-        for (const row of this.#db.prepare(sql).all(...omit, kind)) rows.set(row.id, { id: row.id, createdAt: row.created_at, light: lightRecord(JSON.parse(row.body), omit) });
-        cache = { version, rows, ordered: null };
+        cache = this.#refreshLight(kind, version, cache);
         this.#lightCaches.set(kind, cache);
       }
       cache.ordered ??= [...cache.rows.values()].sort(byCreated);
@@ -175,7 +188,7 @@ export class TreeRepository {
         const batch = selected.slice(offset, offset + 500);
         for (const row of this.#db.prepare(`SELECT id,body FROM records WHERE kind=? AND id IN (${batch.map(() => '?').join(',')})`).all(kind, ...batch)) bodies.set(row.id, row.body);
       }
-      if (this.#db.prepare('PRAGMA data_version').get().data_version !== version || bodies.size !== selected.length) { this.#lightCaches.delete(kind); continue; }
+      if (this.#db.prepare('PRAGMA data_version').get().data_version !== version || bodies.size !== selected.length) { cache.version = null; continue; }
       return selected.map(id => JSON.parse(bodies.get(id)));
     }
     fail('QUERY_BUSY', 'Records changed repeatedly while reading; retry the read');
@@ -268,10 +281,10 @@ export class TreeRepository {
     if (cache) {
       const omit = LIGHT_OMIT[kind] ?? [], parsed = JSON.parse(body);
       for (const path of omit) removePath(parsed, path);
-      const light = lightRecord(parsed, omit), row = cache.rows.get(saved.id);
+      const light = lightRecord(parsed, omit), row = cache.rows.get(saved.id), stamp = `${saved.revision}:${saved.updatedAt}`;
       // createdAt never changes on update, so an existing row keeps its place.
-      if (row) row.light = light;
-      else { cache.rows.set(saved.id, { id: saved.id, createdAt: saved.createdAt, light }); cache.ordered = null; }
+      if (row) Object.assign(row, { light, stamp });
+      else { cache.rows.set(saved.id, { id: saved.id, createdAt: saved.createdAt, stamp, light }); cache.ordered = null; }
     }
     const index = this.#nodeIndexes.get(kind);
     if (index) {
