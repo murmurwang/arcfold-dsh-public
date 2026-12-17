@@ -170,3 +170,19 @@ test('a second step reserves preparation until dispatch when a concurrent attrib
   assert.equal(f.runtime.admissions.active,0);
   assert.equal(f.runtime.requestSlots.active,0);
 });
+
+test('wire notification releases only its own preparation, never the slot or the next admission', async () => {
+  const { TreeRuntime } = await import('../src/tree/runtime.mjs');
+  const runtime = Object.create(TreeRuntime.prototype);
+  let prepared = 0, slots = 0;
+  const entry = () => ({ release() { prepared++; }, slot() { slots++; } });
+  runtime.mainAdmissions = new Map([['a', entry()]]);
+  const release = runtime.whenMainSent('a');
+  release(); release();
+  assert.deepEqual([prepared, slots], [1, 0]);
+  runtime.mainAdmissions.set('a', entry());
+  release();
+  assert.equal(prepared, 1);
+  runtime.releaseMain('a');
+  assert.deepEqual([prepared, slots], [2, 1]);
+});

@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { planContinuation } from './chatgpt-plan-continuation.mjs';
 import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -51,31 +53,107 @@ function firstReadyTunnel(connect, signal) {
   };
 }
 
-// Use a separate tunnel for each inference. Never fall back to direct or replay a POST.
-export async function proxyPlanInference(uri, url, init) {
-  const dispatcher = new ProxyAgent({ uri, requestTls: { allowH2: true, timeout: 22000 },
-    factory: (origin, options) => new Client(origin, { ...options,
-      connect: firstReadyTunnel(options.connect, init.signal) }),
-    allowH2: true, pingInterval: 12_000, connections: 1 });
-  try {
-    return await undiciFetch(url, { ...init, dispatcher, redirect: 'error' });
-  } finally {
-    // Graceful close waits for the response body. Awaiting here would block streaming.
-    void dispatcher.close().catch(() => dispatcher.destroy().catch(() => {}));
+// Only idle tunnels may be shared. Never replay a POST on a stale connection.
+export function planTunnelPool(uri, { idleMs = 12000 } = {}) {
+  let idle, closed = false;
+  function retire(row) {
+    if (!row) return;
+    clearTimeout(row.timer);
+    void row.agent.close().catch(() => row.agent.destroy().catch(() => {}));
   }
+  function close() { closed = true; retire(idle); idle = undefined; }
+  async function send(url, init) {
+    if (closed || init.method !== 'POST') throw new Error('Unavailable inference transport');
+    const { onSent, signal, ...request } = init;
+    signal?.throwIfAborted();
+    const auth = init.headers?.Authorization;
+    const key = auth && idleMs ? createHash('sha256')
+      .update(JSON.stringify([url, auth, init.headers['session-id']])).digest('hex') : null;
+    let row = idle;
+    idle = undefined;
+    if (row) {
+      clearTimeout(row.timer);
+      if (!key || row.key !== key) { retire(row); row = undefined; }
+    }
+    if (!row) {
+      row = { key };
+      row.agent = new ProxyAgent({ uri, requestTls: { allowH2: true, timeout: 22000 },
+        factory: (origin, options) => new Client(origin, { ...options, keepAliveTimeout: 15000,
+          connect: (opts, cb) => firstReadyTunnel(options.connect, row.signal)(opts, cb) }),
+        allowH2: true, pingInterval: 12000, connections: 1 });
+    }
+    row.signal = signal;
+    let sent = false, released = false;
+    const dispatcher = { dispatch(opts, handler) {
+      const previous = handler.onRequestSent;
+      handler.onRequestSent = function () {
+        if (!sent) { sent = true; onSent?.(); }
+        return previous?.call(this);
+      };
+      return row.agent.dispatch(opts, handler);
+    } };
+    function release(clean) {
+      if (released) return;
+      released = true;
+      row.signal = undefined;
+      if (!clean || !sent || !key || closed || idle || signal?.aborted) return retire(row);
+      idle = row;
+      row.timer = setTimeout(() => {
+        if (idle === row) { idle = undefined; retire(row); }
+      }, idleMs);
+      row.timer.unref();
+    }
+    try {
+      const res = await undiciFetch(url, { ...request, signal, dispatcher, redirect: 'error' });
+      if (!key || !res.ok || !res.body) { release(false); return res; }
+      const reader = res.body.getReader();
+      return new Response(new ReadableStream({
+        async pull(controller) {
+          try {
+            const part = await reader.read();
+            if (part.done) { release(true); controller.close(); }
+            else controller.enqueue(part.value);
+          } catch (error) { release(false); controller.error(error); }
+        },
+        async cancel(reason) {
+          // The parser stops at response.completed. Allow a bounded clean EOF,
+          // without consuming another application event or delaying cancellation.
+          if (reason !== undefined || signal?.aborted) { release(false); return reader.cancel(reason); }
+          let timer;
+          try {
+            const end = await Promise.race([reader.read(), new Promise(resolve => {
+              timer = setTimeout(() => resolve({ done: false }), 300);
+            })]);
+            release(end.done);
+            if (!end.done) await reader.cancel();
+          } catch { release(false); }
+          finally { clearTimeout(timer); }
+        },
+      }, { highWaterMark: 0 }), { status: res.status, headers: res.headers });
+    } catch (error) { release(false); throw error; }
+  }
+  return { send, close };
 }
 
-function configuredPlanFetch(ctx, home) {
+export function proxyPlanInference(uri, url, init) {
+  return planTunnelPool(uri, { idleMs: 0 }).send(url, init);
+}
+
+function configuredPlanFetch(ctx, home, continuation) {
   try {
     const address = readFileSync(join(home, 'arcfold-chatgpt-plan', 'local-http-proxy'), 'utf8').trim();
     const target = URL.parse(address);
     if (target?.protocol !== 'http:' || target.hostname !== '127.0.0.1' || !target.port ||
         target.pathname !== '/' || target.username || target.password || target.search || target.hash)
       throw new Error('Invalid local ChatGPT proxy');
+    const pool = planTunnelPool(target.href);
+    ctx.effect(() => () => pool.close(), 'Close idle plan tunnels');
+    const chain = continuation ? planContinuation(target.href, pool.send) : null;
+    if (chain) ctx.effect(() => () => chain.close(), 'Close plan continuation');
     const dispatcher = new ProxyAgent({ uri: target.href });
     ctx.effect(() => () => dispatcher.close(), 'Close the ChatGPT subscription connection');
     return (url, init) => url === 'https://api.openai.com/v1/responses' && init?.method === 'POST'
-      ? proxyPlanInference(target.href, url, init)
+      ? (chain ?? pool).send(url, init)
       : undiciFetch(url, { ...init, dispatcher });
   } catch (error) {
     if (error.code === 'ENOENT') return undefined;
@@ -87,20 +165,20 @@ function configuredPlanFetch(ctx, home) {
   }
 }
 
-export function installChatGPTPlan(ctx, home) {
+export function installChatGPTPlan(ctx, home, { continuation = false, solConsolidation = false } = {}) {
   if (process.platform !== 'darwin') return;
-  const fetcher = configuredPlanFetch(ctx, home);
+  const fetcher = configuredPlanFetch(ctx, home, continuation);
   const oauth = createChatGPTPlanOAuth({ openBrowser, fetcher });
   return mountChatGPTPlan(ctx, {
-    fetcher, session: createChatGPTPlanSession({ vault: createChatGPTPlanVault(home), oauth, fetcher }),
+    fetcher, solConsolidation, session: createChatGPTPlanSession({ vault: createChatGPTPlanVault(home), oauth, fetcher, solConsolidation }),
   });
 }
 
-export function mountChatGPTPlan(ctx, { session, fetcher }) {
+export function mountChatGPTPlan(ctx, { session, fetcher, solConsolidation = false }) {
   const host = ctx.root;
   let stateReady = false;
   let state = { selected: null, accounts: [], learning: null }, registration, llm, registered = [];
-  const adapter = new ChatGPTPlanAdapter({ session: {
+  const adapter = new ChatGPTPlanAdapter({ solConsolidation, session: {
     async request(...args) {
       try { return await session.request(...args); }
       catch (error) {
@@ -110,13 +188,14 @@ export function mountChatGPTPlan(ctx, { session, fetcher }) {
     },
     models: accountId => session.models(accountId, undefined, { directory: true }),
     async recordFailure(...args) { await session.recordFailure(...args); await refresh().catch(() => {}); syncRegistration(); },
-  }, fetcher, assertRequest: options => {
+  }, fetcher, assertRequest: (options, onSent) => {
     const runtime = host.get('arcfoldTreeRuntime');
     if (!runtime || !runtime.nativeModels) throw blocked();
     if (runtime.answerReview?.rewriteIdentity?.(options)) return;
     const identity = runtime.owner.assertRequest(options);
     const job = runtime.jobs.get(identity.metadata.treeJobId);
     if (!runtime.backgroundCanRun(job)) throw blocked();
+    if (job.role === 'main') onSent?.(runtime.whenMainSent?.(options.sessionId));
     return job.role;
   } });
   function syncRegistration(notify = true) {
@@ -136,7 +215,7 @@ export function mountChatGPTPlan(ctx, { session, fetcher }) {
     return state;
   }
   const active = () => state.accounts.find(account => account.id === state.selected && account.planAuthorized && !account.blocked);
-  function backgroundSelection(source) {
+  function backgroundSelection(source, role) {
     if (!stateReady) throw blocked();
     const selected = state.learning;
     if (!selected && !isChatGPTPlanProvider(source?.provider)) return source;
@@ -147,13 +226,16 @@ export function mountChatGPTPlan(ctx, { session, fetcher }) {
     }
     if (selected.accountId && (active()?.id !== selected.accountId ||
         isChatGPTPlanProvider(source?.provider) && source.provider !== selected.provider)) throw blocked();
+    if (solConsolidation && role === 'consolidation' && selected.mode === 'plan' && selected.accountId &&
+        selected.model === 'gpt-6.3-astra' && selected.provider === chatGPTPlanProvider(selected.accountId))
+      return { ...selected, model: 'gpt-6.2-sol', reasoningEffort: 'medium' };
     return selected;
   }
-  const canRunBackground = (selection, source) => {
+  const canRunBackground = (selection, source, role) => {
     if (!stateReady) return false;
     if (!isChatGPTPlanProvider(selection?.provider) && !state.learning && !isChatGPTPlanProvider(source?.provider)) return true;
     try {
-      const chosen = backgroundSelection(source);
+      const chosen = backgroundSelection(source, role);
       return chosen?.provider === selection?.provider && chosen?.model === selection?.model;
     } catch { return false; }
   };

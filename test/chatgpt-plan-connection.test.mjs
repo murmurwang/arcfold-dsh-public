@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { once } from 'node:events';
-import { proxyPlanInference } from '../src/desktop/chatgpt-plan-host.mjs';
+import { planTunnelPool, proxyPlanInference } from '../src/desktop/chatgpt-plan-host.mjs';
 
 // Trust only this test server inside the isolated test process.
 const folder = mkdtempSync(join(tmpdir(), 'test-tunnel-'));
@@ -139,7 +139,7 @@ async function fixture(t, mode) {
     );
     return r.text();
   };
-  return { stats, post };
+  return { stats, post, uri: "http://127.0.0.1:" + proxy.address().port, url: "https://localhost:" + srv.address().port + "/v1/responses" };
 }
 for (const mode of ['slow', 'parallel', 'reset', 'stall', 'blocked', 'old'])
   test(mode, { timeout: 23000 }, async (t) => {
@@ -164,3 +164,21 @@ for (const mode of ['lag', 'bothSlow', 'cancelDial', 'postWait', 'badFirst'])
     assert.equal(stats.requests, mode === 'cancelDial' ? 0 : 1);
     assert.equal(stats.tunnels, ['cancelDial', 'postWait'].includes(mode) ? 1 : 2);
   });
+
+for (const mode of ['old', 'h2']) test('only completed requests share idle tunnels ' + mode, async t => {
+  const { stats, uri, url } = await fixture(t, mode);
+  const pool = planTunnelPool(uri);
+  t.after(() => pool.close());
+  let sent = 0;
+  const send = async auth => {
+    const r = await pool.send(url, { method: 'POST', body: 'synthetic', signal: AbortSignal.timeout(5000),
+      headers: { Authorization: auth, 'session-id': 'one' }, onSent() { sent++; } });
+    assert.equal(await r.text(), 'startend');
+  };
+  await send('a'); await send('a');
+  assert.equal(stats.tunnels, 1);
+  await send('b');
+  assert.equal(stats.tunnels, 2);
+  await Promise.all([send('b'), send('b')]);
+  assert.deepEqual([sent, stats.requests, stats.tunnels], [5, 5, 3]);
+});

@@ -18,7 +18,7 @@ function fastSpeed(item) {
   return tier || fast ? 'fast' : null;
 }
 
-export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch }) {
+export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch, solConsolidation = false }) {
   let attempt, lastError, activeSession = new AbortController();
   let catalog = new Map(), latestListing;
   const invalidate = () => {
@@ -137,7 +137,9 @@ export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch }) {
             ...(speed ? { speed, fast: fastModels[item.slug] === speed } : {}) };
         });
       if (listing !== latestListing) throw changed();
-      catalog.set(accountId, { models, sessionId, listedAt: Date.now() });
+      const sol = solConsolidation && body.models.some(item => item?.slug === 'gpt-6.2-sol' &&
+        item.visibility === 'list' && Array.isArray(item.service_tiers) && item.service_tiers.some(t => t?.id === 'ultrafast'));
+      catalog.set(accountId, { models, sessionId, listedAt: Date.now(), sol });
       return models.map(row => ({ ...row }));
     }, signal);
   }
@@ -217,7 +219,8 @@ export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch }) {
       if (!catalog.has(accountId) || catalog.get(accountId).displayOnly) await models(accountId, signal);
       const dispatched = await authorized(accountId, (token, bound, sessionId, fastModels) => {
         const available = catalog.get(accountId);
-        const row = available?.models.find(item => item.id === model);
+        const row = model === 'gpt-6.2-sol' && available?.sol ? { id: model } :
+          available?.models.find(item => item.id === model);
         if (available?.sessionId !== sessionId || available.displayOnly || !row)
           throw chatGPTPlanError('chatgpt_model_unavailable', '此模型已不在 ChatGPT 订阅的可用列表中，请重新选择。');
         // Start the request under the account lock but never hold it while

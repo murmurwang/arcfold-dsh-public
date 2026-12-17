@@ -23,8 +23,8 @@ const diagnosticCodes = new Set([
 export const chatGPTPlanProvider = accountId => providerPrefix + accountId;
 export const isChatGPTPlanProvider = provider => typeof provider === 'string' && provider.startsWith(providerPrefix);
 
-function wireRequest(options) {
-  if (!CHATGPT_PLAN_MODELS.includes(options.model) || options.temperature !== undefined || options.stop !== undefined
+function wireRequest(options, sol) {
+  if ((!sol && !CHATGPT_PLAN_MODELS.includes(options.model)) || options.temperature !== undefined || options.stop !== undefined
       || options.reasoningEffort !== undefined && options.reasoningEffort !== 'medium')
     throw new LlmError('此 ChatGPT 订阅模型无法使用当前请求参数。', 'CHATGPT_REQUEST_UNSUPPORTED');
   validateNativeModelInput(options);
@@ -66,8 +66,8 @@ function wireRequest(options) {
   return { payload, toolNames: new Set(tools.map(tool => tool.name)) };
 }
 
-function serializeRequest(payload, fast) {
-  const body = JSON.stringify(fast ? { ...payload, service_tier: 'priority' } : payload);
+function serializeRequest(payload, tier) {
+  const body = JSON.stringify(tier ? { ...payload, service_tier: tier } : payload);
   if (Buffer.byteLength(body) > 16 * 1024 * 1024)
     throw new LlmError('本轮内容超出 ChatGPT 订阅接入支持的大小。', 'CHATGPT_REQUEST_UNSUPPORTED');
   return body;
@@ -252,8 +252,9 @@ async function* responseChunks(response, model, toolNames, signal, requestedTier
 }
 
 export class ChatGPTPlanAdapter extends LlmAdapter {
-  constructor({ session, assertRequest, fetcher = fetch }) {
+  constructor({ session, assertRequest, fetcher = fetch, solConsolidation = false }) {
     super();
+    this.solConsolidation = solConsolidation;
     this.session = session;
     this.assertRequest = assertRequest;
     this.fetcher = fetcher;
@@ -267,7 +268,7 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
     } catch { return []; }
   }
   async resolveModel(provider, id) {
-    if (!isChatGPTPlanProvider(provider) || !CHATGPT_PLAN_MODELS.includes(id))
+    if (!isChatGPTPlanProvider(provider) || (!CHATGPT_PLAN_MODELS.includes(id) && !(this.solConsolidation && id === 'gpt-6.2-sol')))
       throw new LlmError('所选模型尚未适配 ChatGPT 订阅。', 'CHATGPT_MODEL_UNAVAILABLE');
     return { provider, id, name: id, inputModalities: ['text'], context: { contextWindow: 272000 },
       reasoning: { efforts: [{ id: 'medium', name: 'Medium' }], defaultEffort: 'medium' } };
@@ -277,14 +278,15 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
     const accountId = options.provider.slice(providerPrefix.length);
     let dispatchedSession, deadline, requestSignal, receiving = false, stage = 'input';
     try {
-      const { payload, toolNames } = wireRequest(options);
+      const sol = this.solConsolidation && options.model === 'gpt-6.2-sol' && options.reasoningEffort === 'medium';
+      const { payload, toolNames } = wireRequest(options, sol);
       stage = 'account';
       const request = (parentSignal, canRetry) => this.session.request(accountId, options.model, async (token, bound, sessionId, fast) => {
         stage = 'dispatch';
         dispatchedSession = sessionId;
         bound.throwIfAborted();
-        let role;
-        try { role = this.assertRequest(options); } catch (error) {
+        let role, onSent;
+        try { role = this.assertRequest(options, callback => { onSent = callback; }); } catch (error) {
           const code = typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{0,70}$/.test(error.code) ? '（' + error.code + '）' : '';
           if (error?.code === 'MAIN_INPUT_GUARD') {
             // Only show known local guidance. Never surface arbitrary error text.
@@ -295,7 +297,9 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
           throw new LlmError('本机会话检查未通过，请求未发送。' + code, 'CHATGPT_LOCAL_REQUEST_REJECTED');
         }
         const useFast = role === 'main' && fast === true;
-        const body = serializeRequest(payload, useFast);
+        if (sol && role !== 'consolidation') throw new LlmError('试验仅限后台整理。', 'CHATGPT_REQUEST_UNSUPPORTED');
+        const tier = sol ? 'ultrafast' : useFast ? 'priority' : null;
+        const body = serializeRequest(payload, tier);
         // The login registration spans conversations. Use only the verified main chat for cache affinity.
         const chatKey = role === 'main' && sessionId && typeof options.sessionId === 'string' && options.sessionId.trim()
           ? createHash('sha256').update(JSON.stringify(['arcfold-main-v1', accountId, sessionId, options.model, options.sessionId])).digest('hex')
@@ -305,16 +309,19 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
         deadline ??= AbortSignal.timeout(long ? longReplyTimeoutMs : replyTimeoutMs);
         const signal = requestSignal = AbortSignal.any([bound, deadline]);
         signal.throwIfAborted();
+        let sent = false;
         try {
-          const response = await this.fetcher(endpoint, { method: 'POST', redirect: 'error', body, signal, headers: {
+          const response = await this.fetcher(endpoint, { method: 'POST', redirect: 'error', body, signal,
+            ...(role === 'main' && onSent ? { onSent() { sent = true; onSent(); } } : {}),
+            headers: {
             ...(chatKey ? { 'session-id': chatKey } : {}),
             ...attributionHeaders(), Accept: 'text/event-stream', 'Content-Type': 'application/json', Authorization: 'Bearer ' + token,
           } });
-          return { response, signal, requestedTier: useFast ? 'priority' : 'standard' };
+          return { response, signal, requestedTier: tier ?? 'standard' };
         } catch (error) {
           signal.throwIfAborted();
           const { failure, retry } = sendFailure(error);
-          if (canRetry && retry) return { signal, retry };
+          if (canRetry && !sent && retry) return { signal, retry };
           throw failure;
         }
       }, parentSignal);
@@ -333,7 +340,13 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
         throw remoteFailure(content?.error?.code ?? content?.code, response.status,
           content?.error?.param, responseRequestId(response.headers));
       }
-      yield* responseChunks(response, options.model, toolNames, signal, result.requestedTier);
+      let replay;
+      try {
+        for await (const chunk of responseChunks(response, options.model, toolNames, signal, result.requestedTier)) {
+          if (chunk.type === 'finish') replay = chunk.replayState?.response?.output;
+          yield chunk;
+        }
+      } finally { response.settlePlan?.(replay); }
     } catch (error) {
       if (deadline?.aborted && requestSignal?.reason === deadline.reason) throw timedOut(receiving);
       if (requestSignal?.aborted || options.signal?.aborted) throw interrupted();

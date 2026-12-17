@@ -3,7 +3,7 @@ import { digest, fail, jsonClone } from './contracts.mjs';
 const reportedTiers = new Set(['default', 'standard', 'priority', 'fast', 'flex', 'scale', 'ultrafast']);
 function planTier(chunk) {
   const value = chunk[Symbol.for('arcfold.chatgptPlanTier')];
-  if (!value || !['standard', 'priority'].includes(value.requested)) return null;
+  if (!value || !['standard', 'priority', 'ultrafast'].includes(value.requested)) return null;
   return { requested: value.requested, reported: reportedTiers.has(value.reported) ? value.reported : null };
 }
 

@@ -156,7 +156,7 @@ export class TreeRuntime {
       const source = origin.agent ? origin.selection ?? origin.agent.model?.current?.() ?? origin.agent.model
         : sourceForBackground(origin)?.modelConfig;
       const plan = this.nativeModels && this.host.get('arcfoldChatGPTPlan');
-      const selected = plan && role !== 'attribution' && !origin.nativeCompaction ? plan.backgroundSelection(source) : source;
+      const selected = plan && role !== 'attribution' && !origin.nativeCompaction ? plan.backgroundSelection(source, role) : source;
       return modelConfig(role, origin.agent, selected);
     };
     this.backgroundModelConfig.source = sourceForBackground;
@@ -354,8 +354,16 @@ export class TreeRuntime {
     try { return await this.prepareAdmitted(payload, decision); }
     catch (error) { this.releaseMain(sessionId); throw error; }
   }
+  // Capture this admission only. A cancelled or late send must never release a later step.
+  whenMainSent(sessionId) {
+    const entry = this.mainAdmissions.get(sessionId);
+    return () => {
+      if (entry && this.mainAdmissions.get(sessionId) === entry && !entry.prepared) this.releaseMain(sessionId, true);
+    };
+  }
   releaseMain(sessionId, preparationOnly = false) {
     const entry = this.mainAdmissions.get(sessionId); if (!entry) return;
+    entry.prepared = true;
     entry.release();
     if (!preparationOnly) { entry.slot(); this.mainAdmissions.delete(sessionId); }
   }
@@ -501,11 +509,14 @@ export class TreeRuntime {
       return (async function* () {
         const job = runtime.owner.jobFor(sessionId), invocation = runtime.repo.list('tree_invocations', i => i.jobId === job.id).at(-1);
         if (!invocation) fail('INVOCATION_GUARD', 'Native main must be admitted before exposure');
-        runtime.builder.expose(sessionId, invocation.id, invocation.stepStartSeq, runtime.builder.capture(sessionId));
+        runtime.builder.expose(sessionId, invocation.id, invocation.stepStartSeq);
+        const admission = runtime.mainAdmissions.get(sessionId);
         try {
           for await (const chunk of next()) {
-            const receipt = runtime.owner.ledgerLookup(invocation.ledgerRequestId);
-            if (receipt?.dispatchedAt || runtime.nativeModels && receipt?.startedAt) runtime.releaseMain(sessionId, true);
+            if (admission && !admission.prepared) {
+              const receipt = runtime.owner.ledgerLookup(invocation.ledgerRequestId);
+              if (receipt?.dispatchedAt || runtime.nativeModels && receipt?.startedAt) runtime.releaseMain(sessionId, true);
+            }
             yield chunk;
           }
         } finally { runtime.releaseMain(sessionId); }
@@ -784,7 +795,7 @@ export class TreeRuntime {
     let source = origin.mainModel;
     try { source ??= this.backgroundModelConfig.source({ ...origin, nodeIds: job.nodeIds })?.modelConfig; }
     catch { /* Older queued jobs may have lost their originating conversation. */ }
-    if (!plan.canRunBackground(job.modelConfig, source)) return false;
+    if (!plan.canRunBackground(job.modelConfig, source, job.role)) return false;
     if (!plan.isProvider(job.modelConfig.provider)) return true;
     const turnIds = new Set((job.input.turns ?? []).map(turn => turn.turnId));
     if (!turnIds.size) return true;
