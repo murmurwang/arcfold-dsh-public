@@ -1,3 +1,4 @@
+import { inductionPrompt } from '../tree/induction-prompt.mjs';
 import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { LlmAdapter, LlmError, attributionHeaders, resolveRetryPolicy } from '@deepseek-ai/dsh-llm';
@@ -170,7 +171,30 @@ function replayOutput(output) {
   });
 }
 
-async function* responseChunks(response, model, toolNames, signal, requestedTier) {
+// Only the owner-validated induction prompt qualifies. History compaction
+// may also run under the consolidation role.
+function inductionDeadline() {
+  const controller = new AbortController();
+  const start = performance.now(), limit = start + 600_000;
+  let due = start + longReplyTimeoutMs;
+  function expire() {
+    const remaining = due - performance.now();
+    if (remaining <= 0) controller.abort(new DOMException('Deadline exceeded', 'TimeoutError'));
+    else timer = setTimeout(expire, Math.ceil(remaining));
+  }
+  let timer = setTimeout(expire, longReplyTimeoutMs);
+  return {
+    signal: controller.signal,
+    progress() {
+      const now = performance.now();
+      if (now >= due) return expire();
+      due = Math.min(limit, Math.max(due, now + 60_000));
+    },
+    close() { clearTimeout(timer); },
+  };
+}
+
+async function* responseChunks(response, model, toolNames, signal, requestedTier, progress) {
   const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
   // Plan inference can return SSE without Content-Type. In that case the
   // stream must still pass the same event, model, terminal and usage checks.
@@ -189,6 +213,7 @@ async function* responseChunks(response, model, toolNames, signal, requestedTier
       pending.push({ type: 'block-start', index, blockType: 'text' });
     }
     const row = liveText.get(key);
+    if (value.delta.length) progress?.();
     row.parts.push(value.delta);
     pending.push({ type: 'text-delta', index: row.index, text: value.delta });
   };
@@ -276,7 +301,7 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
   async *stream(options) {
     if (!isChatGPTPlanProvider(options.provider)) throw remoteFailure('model_not_found');
     const accountId = options.provider.slice(providerPrefix.length);
-    let dispatchedSession, deadline, requestSignal, receiving = false, stage = 'input';
+    let dispatchedSession, deadline, extension, requestSignal, receiving = false, stage = 'input';
     try {
       const sol = this.solConsolidation && options.model === 'gpt-6.2-sol' && options.reasoningEffort === 'medium';
       const { payload, toolNames } = wireRequest(options, sol);
@@ -306,6 +331,11 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
           : undefined;
         // One deadline covers connection retries, delayed headers and the entire body.
         const long = role === 'main' || role === 'learning' || role === 'consolidation';
+        if (!deadline && role === 'consolidation' && options.messages.filter(m => m.role === 'system')
+            .flatMap(m => m.content ?? []).filter(b => b.type === 'text').map(b => b.text).join('\n') === inductionPrompt) {
+          extension = inductionDeadline();
+          deadline = extension.signal;
+        }
         deadline ??= AbortSignal.timeout(long ? longReplyTimeoutMs : replyTimeoutMs);
         const signal = requestSignal = AbortSignal.any([bound, deadline]);
         signal.throwIfAborted();
@@ -342,7 +372,7 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
       }
       let replay;
       try {
-        for await (const chunk of responseChunks(response, options.model, toolNames, signal, result.requestedTier)) {
+        for await (const chunk of responseChunks(response, options.model, toolNames, signal, result.requestedTier, extension?.progress)) {
           if (chunk.type === 'finish') replay = chunk.replayState?.response?.output;
           yield chunk;
         }
@@ -364,6 +394,8 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
       }
       if (receiving) throw malformed('response');
       throw new LlmError('ChatGPT 订阅请求结果未确认，未自动重发。', 'CHATGPT_REQUEST_FAILED');
+    } finally {
+      extension?.close();
     }
   }
 }
