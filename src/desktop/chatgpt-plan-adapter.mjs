@@ -321,7 +321,8 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
           }
           throw new LlmError('本机会话检查未通过，请求未发送。' + code, 'CHATGPT_LOCAL_REQUEST_REJECTED');
         }
-        const useFast = role === 'main' && fast === true;
+        const history = role === 'history-compression';
+        const useFast = (role === 'main' || history) && fast === true;
         if (sol && role !== 'consolidation') throw new LlmError('试验仅限后台整理。', 'CHATGPT_REQUEST_UNSUPPORTED');
         const tier = sol ? 'ultrafast' : useFast ? 'priority' : null;
         const body = serializeRequest(payload, tier);
@@ -330,7 +331,7 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
           ? createHash('sha256').update(JSON.stringify(['arcfold-main-v1', accountId, sessionId, options.model, options.sessionId])).digest('hex')
           : undefined;
         // One deadline covers connection retries, delayed headers and the entire body.
-        const long = role === 'main' || role === 'learning' || role === 'consolidation';
+        const long = history || role === 'main' || role === 'learning' || role === 'consolidation';
         if (!deadline && role === 'consolidation' && options.messages.filter(m => m.role === 'system')
             .flatMap(m => m.content ?? []).filter(b => b.type === 'text').map(b => b.text).join('\n') === inductionPrompt) {
           extension = inductionDeadline();

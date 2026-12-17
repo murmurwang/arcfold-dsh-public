@@ -4,6 +4,32 @@ import { ownedCompactionClass } from './host-context.mjs';
 export const name = 'arcfold-tree-host';
 export const inject = ['arcfoldTreeMode'];
 
+export function watchIdleHistory(scope, runtime) {
+  const waits = new Map();
+  scope.on('agent/status', ({ agent, status }) => {
+    clearTimeout(waits.get(agent));
+    waits.delete(agent);
+    if (status !== 'idle' || runtime.mainAgents.get(agent.session.id) !== agent ||
+        runtime.host.get('arcfoldChatGPTPlan')?.idleHistory !== true) return;
+    const timer = setTimeout(() => {
+      waits.delete(agent);
+      try {
+        if (runtime.closed || agent.status !== 'idle' || runtime.mainAgents.get(agent.session.id) !== agent ||
+            runtime.host.get('arcfoldChatGPTPlan')?.idleHistory !== true) return;
+        const header = agent.session.requestHeader();
+        if (header?.config?.model === 'gpt-6.3-astra' && header.config.provider?.startsWith('chatgpt-plan-'))
+          scope.tokenMeter.measure(agent.session, header);
+      } catch { /* Optional cache warm-up. Foreground pressure checks always remeasure. */ }
+    }, 1500);
+    timer.unref?.();
+    waits.set(agent, timer);
+  });
+  scope.effect(() => () => {
+    for (const timer of waits.values()) clearTimeout(timer);
+    waits.clear();
+  }, 'release idle history measurements');
+}
+
 // Preserve the actual legacy implementation when the flag is off. With the
 // flag on, no ordinary file/process capability starts before its private fence.
 export async function apply(ctx, config) {
@@ -34,5 +60,6 @@ export async function apply(ctx, config) {
       compactNow(agent, ...args) { if (!runtime.mainAgents.has(agent.session.id)) throw new Error('Only a main session supports native compaction'); return super.compactNow(agent, ...args); }
     }
     await owner.plugin(MainCompaction, options);
+    owner.inject(['tokenMeter'], scope => watchIdleHistory(scope, runtime));
   });
 }

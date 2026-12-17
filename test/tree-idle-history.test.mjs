@@ -1,0 +1,42 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { watchIdleHistory } from '../src/tree/host.mjs';
+
+test('idle meter coalesces, cancels and rechecks ownership without generating a summary', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const plan = {};
+  const header = { config: { provider: 'chatgpt-plan-demo', model: 'gpt-6.3-astra' } };
+  const agent = { status: 'idle', session: { id: 's', requestHeader: () => header } };
+  const runtime = { mainAgents: new Map([['s', agent]]), host: { get: () => plan } };
+  let listener, dispose;
+  const calls = [];
+  watchIdleHistory({ on(_, fn) { listener = fn; }, effect(fn) { dispose = fn(); },
+    tokenMeter: { measure(...args) { calls.push(args); } } }, runtime);
+  const idle = () => listener({ agent, status: 'idle' });
+  idle();
+  t.mock.timers.tick(2000);
+  assert.equal(calls.length, 0);
+  plan.idleHistory = true;
+  idle();
+  t.mock.timers.tick(1000);
+  idle();
+  t.mock.timers.tick(1499);
+  assert.equal(calls.length, 0);
+  t.mock.timers.tick(1);
+  assert.deepEqual(calls, [[agent.session, header]]);
+  idle();
+  listener({ agent, status: 'busy' });
+  t.mock.timers.tick(1600);
+  idle();
+  runtime.mainAgents.delete('s');
+  t.mock.timers.tick(1600);
+  runtime.mainAgents.set('s', agent);
+  idle();
+  header.config.provider = 'other';
+  t.mock.timers.tick(1600);
+  header.config.provider = 'chatgpt-plan-demo';
+  idle();
+  dispose();
+  t.mock.timers.tick(1600);
+  assert.equal(calls.length, 1);
+});

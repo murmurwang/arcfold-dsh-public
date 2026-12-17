@@ -165,16 +165,24 @@ function configuredPlanFetch(ctx, home, continuation) {
   }
 }
 
+// Per-desktop opt-ins survive replacement of the plugin packages.
+export function historyPreferences(home) {
+  try {
+    const prefs = JSON.parse(readFileSync(join(home, 'arcfold-chatgpt-plan', 'history.json'), 'utf8'));
+    return { fast: prefs?.fast === true, idle: prefs?.idle === true };
+  } catch { return { fast: false, idle: false }; }
+}
+
 export function installChatGPTPlan(ctx, home, { continuation = false, solConsolidation = false } = {}) {
   if (process.platform !== 'darwin') return;
   const fetcher = configuredPlanFetch(ctx, home, continuation);
   const oauth = createChatGPTPlanOAuth({ openBrowser, fetcher });
   return mountChatGPTPlan(ctx, {
-    fetcher, solConsolidation, session: createChatGPTPlanSession({ vault: createChatGPTPlanVault(home), oauth, fetcher, solConsolidation }),
+    fetcher, history: historyPreferences(home), solConsolidation, session: createChatGPTPlanSession({ vault: createChatGPTPlanVault(home), oauth, fetcher, solConsolidation }),
   });
 }
 
-export function mountChatGPTPlan(ctx, { session, fetcher, solConsolidation = false }) {
+export function mountChatGPTPlan(ctx, { session, fetcher, history = {}, solConsolidation = false }) {
   const host = ctx.root;
   let stateReady = false;
   let state = { selected: null, accounts: [], learning: null }, registration, llm, registered = [];
@@ -195,6 +203,8 @@ export function mountChatGPTPlan(ctx, { session, fetcher, solConsolidation = fal
     const identity = runtime.owner.assertRequest(options);
     const job = runtime.jobs.get(identity.metadata.treeJobId);
     if (!runtime.backgroundCanRun(job)) throw blocked();
+    if (history.fast === true && job.role === 'consolidation' && job.trigger?.nativeCompaction === true &&
+        job.input?.nativeCompaction?.sessionId && options.model === 'gpt-6.3-astra') return 'history-compression';
     if (job.role === 'main') onSent?.(runtime.whenMainSent?.(options.sessionId));
     return job.role;
   } });
@@ -241,6 +251,7 @@ export function mountChatGPTPlan(ctx, { session, fetcher, solConsolidation = fal
   };
   const runtime = () => host.get('arcfoldTreeRuntime');
   const service = Object.freeze({
+    idleHistory: history.idle === true,
     backgroundSelection, canRunBackground, isProvider: isChatGPTPlanProvider,
     reviewSelection(main, configured) {
       if (!state.learning && !isChatGPTPlanProvider(main.provider)) return configured;
