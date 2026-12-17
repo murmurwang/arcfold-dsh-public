@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import { ProxyAgent, fetch as undiciFetch } from 'undici';
+import { Client, ProxyAgent, fetch as undiciFetch } from 'undici';
 import { ChatGPTPlanAdapter, chatGPTPlanProvider, isChatGPTPlanProvider } from './chatgpt-plan-adapter.mjs';
 import { createChatGPTPlanOAuth, chatGPTPlanError } from './chatgpt-plan-oauth.mjs';
 import { createChatGPTPlanSession } from './chatgpt-plan-session.mjs';
@@ -17,6 +17,54 @@ async function openBrowser(url) {
   catch { throw chatGPTPlanError('chatgpt_browser_unavailable', '无法打开系统浏览器，请检查默认浏览器设置。'); }
 }
 
+// Race only the proxy CONNECT + TLS handshake. The Client owns the one
+// HTTP request and can write it only to the single winning socket.
+function firstReadyTunnel(connect, signal) {
+  return (options, callback) => {
+    let done = false, started = 0, failed = 0, stagger, deadline;
+    const controller = new AbortController();
+    const finish = (error, socket) => {
+      if (done) { socket?.destroy(); return; }
+      done = true;
+      clearTimeout(stagger);
+      clearTimeout(deadline);
+      signal?.removeEventListener('abort', cancel);
+      controller.abort();
+      callback(error, socket);
+    };
+    const cancel = () => finish(signal.reason ?? new Error('Cancelled'));
+    const start = () => {
+      if (done) return;
+      started++;
+      connect({ ...options, signal: controller.signal }, (error, socket) => {
+        if (done) { socket?.destroy(); return; }
+        if (!error) return finish(null, socket);
+        if (++failed === started) finish(error);
+      });
+    };
+    if (signal?.aborted) return cancel();
+    signal?.addEventListener('abort', cancel, { once: true });
+    stagger = setTimeout(start, 4000);
+    deadline = setTimeout(() => finish(Object.assign(new Error('Proxy handshake timed out'),
+      { code: 'UND_ERR_CONNECT_TIMEOUT' })), 25000);
+    start();
+  };
+}
+
+// Use a separate tunnel for each inference. Never fall back to direct or replay a POST.
+export async function proxyPlanInference(uri, url, init) {
+  const dispatcher = new ProxyAgent({ uri, requestTls: { allowH2: true, timeout: 22000 },
+    factory: (origin, options) => new Client(origin, { ...options,
+      connect: firstReadyTunnel(options.connect, init.signal) }),
+    allowH2: true, pingInterval: 12_000, connections: 1 });
+  try {
+    return await undiciFetch(url, { ...init, dispatcher, redirect: 'error' });
+  } finally {
+    // Graceful close waits for the response body. Awaiting here would block streaming.
+    void dispatcher.close().catch(() => dispatcher.destroy().catch(() => {}));
+  }
+}
+
 function configuredPlanFetch(ctx, home) {
   try {
     const address = readFileSync(join(home, 'arcfold-chatgpt-plan', 'local-http-proxy'), 'utf8').trim();
@@ -26,7 +74,9 @@ function configuredPlanFetch(ctx, home) {
       throw new Error('Invalid local ChatGPT proxy');
     const dispatcher = new ProxyAgent({ uri: target.href });
     ctx.effect(() => () => dispatcher.close(), 'Close the ChatGPT subscription connection');
-    return (url, init) => undiciFetch(url, { ...init, dispatcher });
+    return (url, init) => url === 'https://api.openai.com/v1/responses' && init?.method === 'POST'
+      ? proxyPlanInference(target.href, url, init)
+      : undiciFetch(url, { ...init, dispatcher });
   } catch (error) {
     if (error.code === 'ENOENT') return undefined;
     // Leave the desktop usable, but do not silently switch an explicit route to direct.

@@ -99,13 +99,30 @@ export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch }) {
         return prior.models.map(row => ({ ...row }));
       const listing = { accountId, sessionId };
       latestListing = listing;
-      if (prior) delete prior.listedAt;
+      // A transient directory outage may keep the last display list visible.
+      // Never extend its lifetime or grant permission to send from that list.
+      const unavailable = () => {
+        bound.throwIfAborted();
+        if (latestListing !== listing) throw changed();
+        if (prior) prior.displayOnly = true;
+        const elapsed = Date.now() - prior?.listedAt;
+        if (directory && sessionId && prior?.sessionId === sessionId && prior.models.length &&
+            elapsed >= 0 && elapsed < 15 * 60000) return prior.models.map(row => ({ ...row }));
+        throw chatGPTPlanError('chatgpt_models_unavailable', '暂时无法读取 ChatGPT 可用模型。');
+      };
+      if (prior && !directory) delete prior.listedAt;
 
       let response;
       try { response = await fetcher(modelEndpoint, { redirect: 'error',
         headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.any([bound, AbortSignal.timeout(15000)]) }); }
-      catch { throw chatGPTPlanError('chatgpt_models_unavailable', '暂时无法读取 ChatGPT 可用模型。'); }
-      if (response.status === 401 || response.status === 403) throw denied();
+      catch { return unavailable(); }
+      bound.throwIfAborted();
+      if (listing !== latestListing) throw changed();
+      if (response.status === 401 || response.status === 403) {
+        catalog.delete(accountId);
+        throw denied();
+      }
+      if (response.status === 408 || response.status === 429 || response.status >= 500) return unavailable();
       if (!response.ok) throw chatGPTPlanError('chatgpt_models_unavailable', '暂时无法读取 ChatGPT 可用模型。');
       const body = await response.json().catch(() => null);
       if (!Array.isArray(body?.models)) throw chatGPTPlanError('chatgpt_models_unavailable', 'ChatGPT 模型列表格式不可用。');
@@ -157,7 +174,7 @@ export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch }) {
         const account = current.accounts[accountId], available = catalog.get(accountId);
         const row = available?.models.find(item => item.id === model);
         if (current.active !== accountId || !account || !allowsPlan(account) || account.blocked ||
-            available?.sessionId !== account.sessionId || !row?.speed || row.speed !== speed) throw changed();
+            available?.sessionId !== account.sessionId || available.displayOnly || !row?.speed || row.speed !== speed) throw changed();
         account.fastModels = { ...account.fastModels };
         if (fast) account.fastModels[model] = speed;
         else delete account.fastModels[model];
@@ -197,11 +214,11 @@ export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch }) {
       return { disconnected: true, remoteRevoked: removed ? await oauth.revoke(removed) : null };
     },
     async request(accountId, model, send, signal) {
-      if (!catalog.has(accountId)) await models(accountId, signal);
+      if (!catalog.has(accountId) || catalog.get(accountId).displayOnly) await models(accountId, signal);
       const dispatched = await authorized(accountId, (token, bound, sessionId, fastModels) => {
         const available = catalog.get(accountId);
         const row = available?.models.find(item => item.id === model);
-        if (available?.sessionId !== sessionId || !row)
+        if (available?.sessionId !== sessionId || available.displayOnly || !row)
           throw chatGPTPlanError('chatgpt_model_unavailable', '此模型已不在 ChatGPT 订阅的可用列表中，请重新选择。');
         // Start the request under the account lock but never hold it while
         // waiting for headers. Observe rejection immediately, even if the

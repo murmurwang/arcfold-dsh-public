@@ -286,6 +286,12 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
         let role;
         try { role = this.assertRequest(options); } catch (error) {
           const code = typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{0,70}$/.test(error.code) ? '（' + error.code + '）' : '';
+          if (error?.code === 'MAIN_INPUT_GUARD') {
+            // Only show known local guidance. Never surface arbitrary error text.
+            const stale = error.message === '目标背景在发送前又有更新，本轮未发送。请点继续以重新准备。';
+            throw new LlmError(stale ? '目标背景在发送前更新，这一步未发送。请点继续，使用最新背景。'
+              : '当前回合、目标或原始消息未通过核对，这一步未发送。请确认当前目标后重试。', 'CHATGPT_LOCAL_REQUEST_REJECTED');
+          }
           throw new LlmError('本机会话检查未通过，请求未发送。' + code, 'CHATGPT_LOCAL_REQUEST_REJECTED');
         }
         const useFast = role === 'main' && fast === true;

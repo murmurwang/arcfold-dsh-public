@@ -92,7 +92,11 @@ class RuntimeContextBuilder extends ContextBuilder {
       value.segments = [...value.segments, { key: `turn-authority:${digest([...turn.nodeIds].sort())}`, nodeId: null, version: digest(authority), text: canonicalJson(authority), sourceRefs: turn.userSourceRefs, itemVersions: [], summaryVersions: [] }];
       value.renderedHash = digest(value.segments); value.bytes = backgroundTextBytes(value.segments.map(s => s.text));
     }
-    return { ...value, key: digest(value) };
+    // A turn assigned elsewhere advances the global counter even if no
+    // component of this request changed. Keep the revision for audit, but
+    // compare the actual scoped input, including authority and source versions.
+    const { treeRevision: _auditRevision, ...mainInput } = value;
+    return { ...value, key: digest(role === 'main' ? mainInput : value) };
   }
 }
 
@@ -305,16 +309,24 @@ export class TreeRuntime {
     return new HookService({ repository: this.repo, readScope: id => this.builder.scope(id), resolveSource: this.resolveSource, workspace: this.host.workingDirectory.get(agent.session) });
   }
   async prepare(payload, decision) {
-    if (decision.kind === 'reject' || !decision.messages.length) return decision;
+    if (decision.kind === 'reject') return decision;
     const { agent, turn: nativeTurn, signal } = payload, sessionId = agent.session.id;
+    const continuation = !decision.messages.length;
+    if (continuation && this.mainJob(sessionId, nativeTurn)?.status !== 'submitted') return decision;
     signal.throwIfAborted();
-    this.answerReview.beginTurn(sessionId, nativeTurn);
-    await this.settlements.get(sessionId);
+    if (!continuation) {
+      this.answerReview.beginTurn(sessionId, nativeTurn);
+      await this.settlements.get(sessionId);
+    }
     const combined = AbortSignal.any([signal, this.shutdown.signal]), slot = await this.requestSlots.acquire(combined);
     let release;
     try { release = await this.admissions.acquire(combined); }
     catch (error) { slot(); throw error; }
     this.mainAdmissions.set(sessionId, { release, slot });
+    // A tool result starts another model step with no new inbox messages.
+    // Serialize its projection and dispatch too, without redoing attribution,
+    // hooks, snapshots, or any tool. The stream/turn-end handlers release it.
+    if (continuation) return decision;
     try { return await this.prepareAdmitted(payload, decision); }
     catch (error) { this.releaseMain(sessionId); throw error; }
   }
