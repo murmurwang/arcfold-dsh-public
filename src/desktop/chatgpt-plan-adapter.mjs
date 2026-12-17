@@ -170,7 +170,7 @@ function replayOutput(output) {
   });
 }
 
-async function* responseChunks(response, model, toolNames, signal) {
+async function* responseChunks(response, model, toolNames, signal, requestedTier) {
   const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
   // Plan inference can return SSE without Content-Type. In that case the
   // stream must still pass the same event, model, terminal and usage checks.
@@ -246,6 +246,8 @@ async function* responseChunks(response, model, toolNames, signal) {
   yield { type: 'usage', usage: { inputTokens: usage.promptTokens - usage.cachedTokens,
     outputTokens: usage.completionTokens, cacheReadTokens: usage.cachedTokens } };
   yield { type: 'finish', reason: { kind: blocks.some(row => row.block.type === 'tool-call') ? 'tool-calls' : 'stop' },
+    // Only the validated final response can attest to the tier. Keep it out of model history.
+    [Symbol.for('arcfold.chatgptPlanTier')]: { requested: requestedTier, reported: completed.service_tier },
     replayState: { response: { version: replayVersion, output } } };
 }
 
@@ -286,7 +288,8 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
           const code = typeof error?.code === 'string' && /^[A-Z][A-Z0-9_]{0,70}$/.test(error.code) ? '（' + error.code + '）' : '';
           throw new LlmError('本机会话检查未通过，请求未发送。' + code, 'CHATGPT_LOCAL_REQUEST_REJECTED');
         }
-        const body = serializeRequest(payload, role === 'main' && fast === true);
+        const useFast = role === 'main' && fast === true;
+        const body = serializeRequest(payload, useFast);
         // The login registration spans conversations. Use only the verified main chat for cache affinity.
         const chatKey = role === 'main' && sessionId && typeof options.sessionId === 'string' && options.sessionId.trim()
           ? createHash('sha256').update(JSON.stringify(['arcfold-main-v1', accountId, sessionId, options.model, options.sessionId])).digest('hex')
@@ -301,7 +304,7 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
             ...(chatKey ? { 'session-id': chatKey } : {}),
             ...attributionHeaders(), Accept: 'text/event-stream', 'Content-Type': 'application/json', Authorization: 'Bearer ' + token,
           } });
-          return { response, signal };
+          return { response, signal, requestedTier: useFast ? 'priority' : 'standard' };
         } catch (error) {
           signal.throwIfAborted();
           const { failure, retry } = sendFailure(error);
@@ -324,7 +327,7 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
         throw remoteFailure(content?.error?.code ?? content?.code, response.status,
           content?.error?.param, responseRequestId(response.headers));
       }
-      yield* responseChunks(response, options.model, toolNames, signal);
+      yield* responseChunks(response, options.model, toolNames, signal, result.requestedTier);
     } catch (error) {
       if (deadline?.aborted && requestSignal?.reason === deadline.reason) throw timedOut(receiving);
       if (requestSignal?.aborted || options.signal?.aborted) throw interrupted();
