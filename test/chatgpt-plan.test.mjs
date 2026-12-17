@@ -792,3 +792,68 @@ test('late model listings cannot restore invalidated entries or replace a newer 
   assert.equal((await session.models('a', undefined, { directory: true }))[0].label, 'new');
   assert.equal(calls, 2);
 });
+
+function offlineDirectory(t) {
+  t.mock.timers.enable({ apis: ['Date'], now: 1000000 });
+  const account = { accessToken: 'fixture', sessionId: 'first', expiresAt: Date.now() + 3600000,
+    scopes: ['resource.invoke', 'chatgpt.tokens.use.direct'] };
+  const current = { active: 'a', accounts: { a: account } };
+  const state = { calls: 0, status: 200, account, current };
+  const session = createChatGPTPlanSession({ vault: { transaction: fn => fn(current, async () => {}) },
+    fetcher: async () => {
+      state.calls++;
+      if (!state.status) throw new Error('offline');
+      return Response.json({ models: [{ slug: 'gpt-6.3-astra', display_name: 'A' + state.calls, visibility: 'list' }] },
+        { status: state.status });
+    } });
+  return Object.assign(state, { session, read: () => session.models('a', undefined, { directory: true }) });
+}
+
+test('directory reuse and temporary fallback share the original timestamp', async t => {
+  const f = offlineDirectory(t);
+  const first = await f.read();
+  f.status = 0;
+  t.mock.timers.tick(59999);
+  assert.deepEqual(await f.read(), first);
+  assert.equal(f.calls, 1);
+  t.mock.timers.tick(1);
+  assert.deepEqual(await f.read(), first);
+  assert.equal(f.calls, 2);
+  t.mock.timers.tick(839999);
+  for (const status of [408, 429, 503]) {
+    f.status = status;
+    assert.deepEqual(await f.read(), first);
+  }
+  t.mock.timers.tick(1);
+  await assert.rejects(f.read());
+  assert.equal(f.calls, 6);
+});
+
+for (const status of [401, 403]) test('directory denial clears the prior list ' + status, async t => {
+  const f = offlineDirectory(t);
+  await f.read();
+  t.mock.timers.tick(60000);
+  f.status = status;
+  await assert.rejects(f.read());
+  f.status = 0;
+  await assert.rejects(f.read());
+});
+
+test('fallback cannot authorize a send, a manual refresh or a different login', async t => {
+  const f = offlineDirectory(t);
+  await f.read();
+  t.mock.timers.tick(60000);
+  f.status = 503;
+  await f.read();
+  let sends = 0;
+  await assert.rejects(f.session.request('a', 'gpt-6.3-astra', () => { sends++; }));
+  assert.equal(sends, 0);
+  await assert.rejects(f.session.models('a'));
+  f.status = 200;
+  await f.read();
+  f.status = 0;
+  f.account.sessionId = 'other';
+  await assert.rejects(f.read());
+  f.current.active = null;
+  await assert.rejects(f.read());
+});

@@ -118,3 +118,55 @@ test('a late snapshot change is still blocked by the final synchronous guard wit
   assert.equal(failure.currentSnapshotKey, lateKey);
   assert.ok(!JSON.stringify(f.repo.meta().runtimeDiagnostics).includes('SECRET_SYNTHETIC'));
 });
+
+test('unrelated attribution advances the tree counter after preparation without invalidating main input', async t => {
+  const f = await bootstrapFixture(t, reply, { nativeModels: true });
+  const agent = await f.main('parallel-attribution');
+  let before, after;
+  f.runtime.owner.prepareInput = request => {
+    if (request.sessionId !== agent.session.id || before) return;
+    before = f.runtime.builder.capture(agent.session.id);
+    const meta = f.repo.meta();
+    f.repo.transaction(() => f.repo.save('tree_meta', { ...meta, treeRevision: meta.treeRevision + 1 }, meta.revision));
+    after = f.runtime.builder.capture(agent.session.id);
+  };
+  const turn = await f.turn(agent, '只更新了全局计数');
+  assert.equal(after.treeRevision, before.treeRevision + 1);
+  assert.equal(after.renderedHash, before.renderedHash);
+  assert.equal(turn.status,'settled');
+  assert.equal(f.requests.filter(r=>r.role==='main').length,1);
+  assert.equal(before.key,after.key);
+});
+
+import { defineTool } from '@deepseek-ai/dsh-tools';
+test('a second step reserves preparation until dispatch when a concurrent attribution wants to rename a goal', {timeout:20000},async t=>{
+  let calls=0,tools=0,waiting,conflict=false,prepared=0;
+  const f=await bootstrapFixture(t,row=>{
+    if(row.role!=='main')return reply(row);
+    return ++calls===1?{tool:{id:'first-once',name:'counter',args:{}}}:'done';
+  },{nativeModels:true});
+  const agent=await f.main('serial-after-tools',async ctx=>ctx.tools.register(defineTool({
+    name:'counter',description:'count',parameters:{},output:{schema:{type:'json'},render:()=>[{type:'text',text:'ok'}]},
+    execute(){tools++;return {ok:true}}
+  })));
+  f.runtime.owner.prepareInput=async options=>{
+    if(options.sessionId!==agent.session.id||++prepared!==2)return;
+    waiting=f.runtime.admissions.acquire(f.runtime.shutdown.signal).then(unlock=>{
+      try {
+        conflict=calls<2;
+        const node=f.repo.get('tree_nodes',f.repo.rootId());
+        f.repo.transaction(()=>f.repo.save('tree_nodes',{...node,name:'并发改名'},node.revision));
+      }finally{unlock()}
+    });
+    await new Promise(r=>setImmediate(r));
+  };
+  const turn=await f.turn(agent,'运行一次工具');
+  await waiting;
+  assert.equal(prepared,2);
+  assert.equal(conflict,false);
+  assert.equal(calls,2);
+  assert.equal(tools,1);
+  assert.equal(turn.status,'settled');
+  assert.equal(f.runtime.admissions.active,0);
+  assert.equal(f.runtime.requestSlots.active,0);
+});
