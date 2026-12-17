@@ -183,11 +183,35 @@ export class TreeRuntime {
         return known ? { nodeIds: this.repo.list('tree_nodes', n => !n.deleted).map(n => n.id) } : null;
       }) });
   }
+  // A diagnostic only records, so it must never take the host down. Many callers
+  // run it inside a .catch, where a throw became an unhandled error and the host
+  // exited (12/17: tree.sqlite locked past the busy timeout). When the write
+  // fails the entry goes to stderr and waits in memory, bounded, for the next
+  // successful write. Other writes keep their own error handling.
+  static PENDING_DIAGNOSTICS = 100;
   diagnostic(kind, error, extra = {}) {
     const value = { kind, code: error.code ?? 'HOST_ERROR', message: error.message, ...extra };
-    this.repo.command('recordTreeRuntimeDiagnostic', { requestId: digest(['runtime-diagnostic', value]), expected: {}, input: value }, program, () => {
-      const meta = this.repo.meta(); this.repo.save('tree_meta', { ...meta, runtimeDiagnostics: { ...meta.runtimeDiagnostics, [digest(value)]: { ...value, at: this.repo.now() } } }, meta.revision); return value;
-    });
+    const pending = this.pendingDiagnostics ??= [], dropped = this.droppedDiagnostics ?? 0;
+    // With entries waiting, the request differs from an earlier identical one, so
+    // its receipt cannot short-circuit the write and lose them.
+    const requestId = digest(['runtime-diagnostic', value, ...(pending.length || dropped ? [pending.map(p => p.id), dropped] : [])]);
+    try {
+      this.repo.command('recordTreeRuntimeDiagnostic', { requestId, expected: {}, input: value }, program, () => {
+        const meta = this.repo.meta(), added = {};
+        for (const entry of pending) added[entry.id] = entry.record;
+        added[digest(value)] = { ...value, at: this.repo.now() };
+        if (dropped) {
+          const note = { kind: 'diagnostics_dropped', code: 'DIAGNOSTICS_DROPPED', message: `${dropped} diagnostics were dropped while the tree database could not be written`, count: dropped };
+          added[digest([note, requestId])] = { ...note, at: this.repo.now() };
+        }
+        this.repo.save('tree_meta', { ...meta, runtimeDiagnostics: { ...meta.runtimeDiagnostics, ...added } }, meta.revision); return value;
+      });
+      this.pendingDiagnostics = []; this.droppedDiagnostics = 0;
+    } catch (failure) {
+      try { console.error('arcfold: runtime diagnostic not saved', JSON.stringify({ ...value, saveError: failure?.code ?? failure?.message })); } catch {}
+      pending.push({ id: digest(value), record: { ...value, at: this.repo.now() } });
+      while (pending.length > TreeRuntime.PENDING_DIAGNOSTICS) { pending.shift(); this.droppedDiagnostics = (this.droppedDiagnostics ?? 0) + 1; }
+    }
   }
   async freezeSession(session) {
     const before = session.snapshotEvents();
