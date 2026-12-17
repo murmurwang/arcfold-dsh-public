@@ -857,3 +857,48 @@ test('fallback cannot authorize a send, a manual refresh or a different login', 
   f.current.active = null;
   await assert.rejects(f.read());
 });
+
+test('Sol trial requires an advertised tier, Medium and consolidation; main selection stays unchanged', async t => {
+  const account = { accessToken: 'fixture', sessionId: 'first', expiresAt: Date.now() + 3600000,
+    scopes: ['resource.invoke', 'chatgpt.tokens.use.direct'] };
+  const model = 'gpt-6.2-sol', current = { active: 'a', accounts: { a: account } };
+  const options = { ...networkOptions, provider: chatGPTPlanProvider('a'), model, reasoningEffort: 'medium', tools: [] };
+  const tiers = [{ id: 'ultrafast' }];
+  const session = createChatGPTPlanSession({ solConsolidation: true, vault: { transaction: fn => fn(current, async () => {}) },
+    fetcher: async () => Response.json({ models: [
+      { slug: networkOptions.model, display_name: 'Astra', visibility: 'list' },
+      { slug: model, display_name: 'Sol', visibility: 'list', service_tiers: tiers },
+    ] }) });
+  t.after(() => session.close());
+  let role = 'consolidation', sends = 0;
+  const config = { session, assertRequest: () => role, fetcher: async (_, init) => {
+    sends++;
+    assert.equal(JSON.parse(init.body).service_tier, 'ultrafast');
+    const text = await completedPlanResponse('trial', [], model).text();
+    return new Response(text.replace('"status":"completed"', '"status":"completed","service_tier":"default"'), { headers: { "content-type": "text/event-stream" } });
+  } };
+  await assert.rejects(drain(new ChatGPTPlanAdapter(config), options));
+  const adapter = new ChatGPTPlanAdapter({ ...config, solConsolidation: true });
+  assert.deepEqual((await adapter.listModels(options.provider)).map(m => m.id), [networkOptions.model]);
+  let receipt;
+  await drain(adapter, options, chunk => { if (chunk.type === 'finish') receipt = chunk[Symbol.for('arcfold.chatgptPlanTier')]; });
+  assert.deepEqual(receipt, { requested: 'ultrafast', reported: 'default' });
+  for (role of ['main', 'attribution', 'answer_review', 'learning']) await assert.rejects(drain(adapter, options));
+  role = 'consolidation';
+  await assert.rejects(drain(adapter, { ...options, reasoningEffort: 'low' }));
+  tiers.length = 0;
+  await session.models('a');
+  await assert.rejects(drain(adapter, options));
+  assert.equal(sends, 1);
+});
+
+test('a confirmed write suppresses a transport retry even for a connection-shaped error', async () => {
+  let sent = 0;
+  const adapter = new ChatGPTPlanAdapter({
+    assertRequest(_options, bind) { bind(() => sent++); return 'main'; },
+    session: { request: (_account, _model, send) => send('fixture', AbortSignal.timeout(3000), 'test') },
+    fetcher: async (_, init) => { init.onSent(); throw transportError(temporaryDns); },
+  });
+  await assert.rejects(drain(adapter, networkOptions), { code: 'CHATGPT_NETWORK_FAILED' });
+  assert.equal(sent, 1);
+});

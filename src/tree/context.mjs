@@ -496,7 +496,9 @@ export class ContextBuilder extends DomainService {
   }
   assertCurrent(sessionId, snapshot) { if (this.capture(sessionId, snapshot.role).key !== snapshot.key) fail('CONTEXT_STALE', 'Scope, versions or source availability changed before dispatch'); return true; }
   expose(sessionId, invocationId, boundaryIndex, snapshot) {
-    this.assertCurrent(sessionId, snapshot);
+    // Callers supplying an earlier snapshot still have to prove it is current.
+    if (snapshot === undefined) snapshot = this.capture(sessionId);
+    else this.assertCurrent(sessionId, snapshot);
     const mounted = this.mounted.get(sessionId);
     if (mounted && (mounted.snapshotKey !== snapshot.key || mounted.messages.some(m => !this.reusableComponent(m.source)))) fail('CONTEXT_STALE', 'Native projection must be refreshed before exposure');
     const messages = mounted?.messages, visibleVersions = mounted?.visibleItemVersions ?? snapshot.itemVersions;
