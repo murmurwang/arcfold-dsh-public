@@ -192,11 +192,11 @@ async function domFixture(t, f) {
   return { dom, root, source, calls, transport, flush, click, type, render: async component => { await act(async () => root.render(component)); await flush(); await flush(); } };
 }
 
-test('jsdom through official RPC renders empty metrics, edits a node and preserves source text as text', async t => {
+test('jsdom through official RPC shows only the goal tree, edits a node and preserves source text as text', async t => {
   const f = uiFixture(t), a = f.create('我核对页面'), dom = await domFixture(t, f);
   await dom.render(React.createElement(TreeView, { source: dom.source }));
-  assert.ok(document.querySelector('.tree-columns')); assert.equal(document.querySelector('.tree-metrics'), null);
-  await dom.click('指标'); assert.match(document.body.textContent, /暂无数据/); assert.doesNotMatch(document.body.textContent, /100%/); await dom.click('目标树');
+  assert.ok(document.querySelector('.tree-columns'));
+  const tabs = [...document.querySelectorAll('.tree-toolbar nav button')].map(b => b.textContent); assert.ok(tabs.includes('目标树')); assert.ok(!tabs.includes('指标')); assert.ok(!tabs.includes('给开发者的报告'));
   await dom.click('我核对页面'); assert.equal(document.querySelector('.tree-node-title').open, false); await act(async () => document.querySelector('.tree-node-title > summary').click()); assert.equal(document.querySelector('.tree-node-title').open, true); await dom.type('事项名称', '我核对新的页面名称'); await dom.click('保存名称');
   assert.equal(f.repo.get('tree_nodes', a).name, '我核对新的页面名称'); assert.match(document.body.textContent, /我核对新的页面名称/);
   f.asModel('learning', [a]); f.propose(a, { understandings: [{ content: '<script>window.bad=true</script> 保留原话', source: 'assistant_inferred', sourceRefs: [f.ref] }] }); await dom.click('刷新');
@@ -296,8 +296,8 @@ test('turn strips are absent while the current goals and turn records remain int
   assert.deepEqual(f.repo.list('tree_jobs'), before);
 });
 
-test('U08 jsdom previews a redacted local report and exports only after an explicit click', async t => {
-  const f = uiFixture(t), dom = await domFixture(t, f);
+test('U08 report preview stays redacted and reading it writes no export record', async t => {
+  const f = uiFixture(t);
   const id = 'legacy-report';
   f.repo.command('fixtureLegacyReport', f.cmd({ id, sourceRefs: [f.ref] }), { kind: 'program', id: 'fixture' }, () => {
     f.repo.save('tree_reports', { id, producerRole: 'learning', category: '遗漏范围限定检查', fingerprint: digest(id),
@@ -305,11 +305,8 @@ test('U08 jsdom previews a redacted local report and exports only after an expli
       stopgapIds: [], suggestedFix: '合成建议', status: 'unhandled', exportAudit: [] });
     return { id };
   });
-  await dom.render(React.createElement(TreeView, { source: dom.source })); await dom.click('给开发者的报告'); await dom.click('遗漏范围限定检查');
-  assert.match(document.body.textContent, /原始问题描述已隐藏/); assert.equal(f.repo.list('tree_reports')[0].exportAudit.length, 0);
-  const urls = [], old = URL.createObjectURL, oldRevoke = URL.revokeObjectURL; URL.createObjectURL = blob => { urls.push(blob); return 'blob:local-report'; }; URL.revokeObjectURL = () => {};
-  t.after(() => { URL.createObjectURL = old; URL.revokeObjectURL = oldRevoke; });
-  await dom.click('生成本地下载'); assert.equal(urls.length, 1); assert.equal(f.repo.list('tree_reports')[0].exportAudit.length, 1); assert.equal(f.repo.list('tree_reports')[0].exportAudit[0].includeEvidence, false); assert.equal(document.querySelector('a[download]').href, 'blob:local-report');
+  const preview = await f.call('reports.details', { reportId: id, includeEvidence: false });
+  assert.match(JSON.stringify(preview), /原始问题描述已隐藏/); assert.equal(f.repo.list('tree_reports')[0].exportAudit.length, 0);
 });
 
 test('client lost-response recovery only reads receipt and never automatically resends mutation', async t => {
