@@ -59,7 +59,10 @@ test('subscription receipts persist only the actual send choice and validated te
       } });
     const run = async () => {
       for await (const chunk of records.stream(options, () => adapter.stream(options))) {
-        if (chunk.type === 'finish') assert.doesNotMatch(JSON.stringify(chunk.replayState), /service_tier|private-data/);
+        if (chunk.type === 'finish') {
+          assert.deepEqual(Object.getOwnPropertySymbols(chunk), []);
+          assert.doesNotMatch(JSON.stringify(chunk), /service_tier|private-data/);
+        }
       }
     };
     if (id === 'interrupted') await assert.rejects(run, { code: 'CHATGPT_STREAM_INTERRUPTED' });

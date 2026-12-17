@@ -63,7 +63,13 @@ export class NativeModelRecords {
         }
         if (chunk.type === 'finish') {
           finish = chunk.reason?.kind ?? 'unknown';
-          if (subscription) serviceTier = planTier(chunk);
+          if (subscription) {
+            serviceTier = planTier(chunk);
+            // The host requires plain protocol data. Consume the private tier here.
+            const { [Symbol.for('arcfold.chatgptPlanTier')]: _tier, ...terminal } = chunk;
+            yield terminal;
+            continue;
+          }
         }
         yield chunk;
       }
