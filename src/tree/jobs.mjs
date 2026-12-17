@@ -23,6 +23,12 @@ export function retiredJob(job) {
 export const CONTEXT_REJECTED = 'CONTEXT_WINDOW_EXCEEDED';
 export const LEARNING_PROVIDER_ERROR = 'LEARNING_PROVIDER_ERROR';
 export const LEARNING_BACKLOG_SKIPPED = 'LEARNING_BACKLOG_SKIPPED';
+export function interruptedInduction(job, code) {
+  return job.role === 'consolidation' && job.trigger?.kind === 'induction' &&
+    job.input?.outputProtocol === INDUCTION_PROTOCOL && job.modelConfig?.budgetScope === 'dsh-native' &&
+    job.modelConfig.provider?.startsWith('chatgpt-plan-') &&
+    (code === 'CHATGPT_STREAM_INTERRUPTED' || code === 'CHATGPT_RESPONSE_TIMEOUT');
+}
 export function providerErrorLearning(job) {
   return job?.role === 'learning' && job.status === 'failed' && job.error?.code === LEARNING_PROVIDER_ERROR && !job.trigger?.retriesProviderError;
 }
@@ -239,10 +245,12 @@ export class TreeJobs {
   }
   failProviderError(id, { nativeLogRef, eventsHash, code, message }) {
     const job = this.get(id);
-    if (job.role !== 'learning' || !['submitted', 'unknown'].includes(job.status) || !job.invocationIds.length) fail('PROVIDER_ERROR_STATE', 'An ended learning request with guarded identities is required');
+    const interrupted = interruptedInduction(job, code);
+    if ((!interrupted && job.role !== 'learning') || !['submitted', 'unknown'].includes(job.status) || !job.invocationIds.length)
+      fail('PROVIDER_ERROR_STATE', 'An ended learning request or interrupted induction with guarded identities is required');
     text(nativeLogRef, 'native failure receipt', 4096); text(eventsHash, 'native failure hash', 128); text(code, 'provider error code', 256); text(message, 'provider error message', 4096);
-    this.#command('recordLearningProviderError', digest(['provider-error', id, eventsHash]), { jobId: id, nativeLogRef, eventsHash, code }, { [recordKey('tree_jobs', id)]: job.revision }, () => {
-      this.#replace(job, { status: 'failed', leaseOwner: null, nativeLogRef, eventsHash, error: { code: LEARNING_PROVIDER_ERROR, message, nativeCode: code } });
+    this.#command(interrupted ? 'recordInductionInterruption' : 'recordLearningProviderError', digest(['provider-error', id, eventsHash]), { jobId: id, nativeLogRef, eventsHash, code }, { [recordKey('tree_jobs', id)]: job.revision }, () => {
+      this.#replace(job, { status: 'failed', leaseOwner: null, nativeLogRef, eventsHash, error: { code: interrupted ? 'INDUCTION_INTERRUPTED' : LEARNING_PROVIDER_ERROR, message, nativeCode: code } });
       return { jobId: id, status: 'failed' };
     }); return this.get(id);
   }

@@ -1,5 +1,5 @@
 import { canonicalJson, digest, fail } from './contracts.mjs';
-import { WRITER_TOOLS, TERMINAL_JOBS, CONTEXT_REJECTED, retiredJob } from './jobs.mjs';
+import { WRITER_TOOLS, TERMINAL_JOBS, CONTEXT_REJECTED, interruptedInduction, retiredJob } from './jobs.mjs';
 import { directoryContext, contextMatches } from '../learning-runner.mjs';
 import { compilePrompt } from './prompts.mjs';
 import { modelView, projectJobMessage } from './model-view.mjs';
@@ -259,7 +259,7 @@ export class TreeModelOwner {
         return this.jobs.failBeforeInvocation(id, { nativeLogRef: `${job.nativeSessionId}#${end.seq}`, eventsHash: digest(events), reason: end.data.reason.error?.message ?? 'Native request guard rejected before admission' });
     }
     if (!result && events && job.role !== 'main' && job.invocationIds.length) {
-      const rejection = this.#learningProviderFailure(job, events);
+      const rejection = this.#providerFailure(job, events);
       if (rejection) return rejection.code === CONTEXT_REJECTED ? this.jobs.failRejected(id, rejection) : this.jobs.failProviderError(id, rejection);
     }
     if (!result) fail('RESULT_UNKNOWN', 'No complete durable native result for this exact job');
@@ -286,20 +286,24 @@ export class TreeModelOwner {
   // error, produced no assistant output, and every
   // guarded request has a durable failed native record. Anything less stays
   // unknown. Native-model route only; metered accounting is unchanged.
-  #learningProviderFailure(job, events) {
-    if (job.role !== 'learning' || !nativeModel(job.modelConfig)) return null;
+  #providerFailure(job, events) {
+    if (!nativeModel(job.modelConfig) || !['learning', 'consolidation'].includes(job.role)) return null;
     const own = events.filter(e => e.type === 'user/message' && e.data.source?.jobId === job.id); if (own.length !== 1) return null;
     const start = events.findLast(e => e.type === 'turn/start' && e.seq < own[0].seq);
     const end = start && events.find(e => e.type === 'turn/end' && e.data.turn === start.data.turn && e.seq > own[0].seq);
     const error = end?.data.reason?.kind === 'error' ? end.data.reason.error : null;
     if (!error || typeof error.code !== 'string' || !error.code) return null;
+    const induction = job.role === 'consolidation';
+    if (induction && !interruptedInduction(job, error.code)) return null;
     if (!matchesJobMessage(own[0].data, job.nativeMessage)) return null;
     if (events.some(e => e.type === 'assistant/message' && e.seq > start.seq && e.seq < end.seq)) return null;
     for (const invocationId of job.invocationIds) {
       const invocation = this.jobs.repo.get('tree_invocations', invocationId), record = invocation && this.ledgerLookup(invocation.ledgerRequestId);
+      if (induction && (!invocation || invocation.state === 'result_received' || record?.kind !== 'dsh-native-response-v1' ||
+          record.requestId !== invocation.ledgerRequestId)) return null;
       if (!invocation || invocation.jobId !== job.id || invocation.nativeSessionId !== job.nativeSessionId || invocation.nativeTurn !== start.data.turn || record?.status !== 'failed' || record.finish !== 'error') return null;
     }
-    return { nativeLogRef: `${job.nativeSessionId}#${end.seq}`, eventsHash: digest(events), code: error.code, message: String(error.message || 'Provider ended the learning request with an error').slice(0, 4096) };
+    return { nativeLogRef: `${job.nativeSessionId}#${end.seq}`, eventsHash: digest(events), code: error.code, message: String(error.message || 'Provider ended the request with an error').slice(0, 4096) };
   }
   run(id, { signal } = {}) {
     if (this.running.has(id)) return this.running.get(id); const promise = this.#run(id, signal); this.running.set(id, promise);
