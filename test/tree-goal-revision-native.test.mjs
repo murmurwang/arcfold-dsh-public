@@ -32,8 +32,8 @@ async function conversation(t, attribution) {
 
 test('attribution moves the guide under the open day before the answer; main gets the new path in the same turn', async t => {
   const { f, ids, mains, turn } = await conversation(t, (n, ids, repo, row) => {
-    if (n === 1) return [{ action: 'create', name: OPEN_DAY }];
-    if (n === 2) return [{ action: 'create', name: GUIDE }];
+    if (n === 1) return [{ action: 'create', selected: true, name: OPEN_DAY }];
+    if (n === 2) return [{ action: 'create', selected: true, name: GUIDE }];
     if (n === 3) return [{ action: 'move', nodeId: ids.article, parentId: ids.app, reason: '用户确认导览图属于开放日筹备' }, { action: 'continue', nodeId: ids.article }];
     return [{ action: 'continue', nodeId: row.input.scope.nodeIds[0] }];
   });
@@ -53,9 +53,9 @@ test('attribution moves the guide under the open day before the answer; main get
 
 test('attribution renames a goal and adds a parent before the answer; the turn and its learning sit on the new parent', async t => {
   const { f, ids, mains, turn } = await conversation(t, (n, ids, repo, row) => {
-    if (n === 1) return [{ action: 'create', name: '把计划拆成每日待办' }];
+    if (n === 1) return [{ action: 'create', selected: true, name: '把计划拆成每日待办' }];
     if (n === 2) return [{ action: 'rename', nodeId: ids.plan, name: '从两条主线推导计划', reason: '用户把计划概括成两条主线' },
-      { action: 'add_parent', nodeId: ids.plan, name: OPEN_DAY, reason: '用户说出了更上层的目的' }];
+      { action: 'add_parent', selected: true, nodeId: ids.plan, name: OPEN_DAY, reason: '用户说出了更上层的目的' }];
     return [{ action: 'continue', nodeId: row.input.scope.nodeIds[0] }];
   });
   ids.plan = (await turn(1, '先把计划拆成每日待办。')).nodeIds[0];
@@ -78,8 +78,8 @@ test('attribution renames a goal and adds a parent before the answer; the turn a
 
 test('a move that cannot apply falls back to the previous goal; the tree is unchanged and main still answers', async t => {
   const { f, ids, turn } = await conversation(t, (n, ids, repo, row) => {
-    if (n === 1) return [{ action: 'create', name: OPEN_DAY }];
-    if (n === 2) return [{ action: 'create_child', parentId: ids.app, name: GUIDE }];
+    if (n === 1) return [{ action: 'create', selected: true, name: OPEN_DAY }];
+    if (n === 2) return [{ action: 'create_child', selected: true, parentId: ids.app, name: GUIDE }];
     if (n === 3) return [{ action: 'move', nodeId: ids.app, parentId: ids.article, reason: '合成：挪到自己的下级下面' }, { action: 'continue', nodeId: ids.app }];
     return [{ action: 'continue', nodeId: row.input.scope.nodeIds[0] }];
   });
@@ -94,7 +94,7 @@ test('a move that cannot apply falls back to the previous goal; the tree is unch
 });
 
 test('main has no goal tool and is not told to revise goals', async t => {
-  const { mains, turn } = await conversation(t, () => [{ action: 'create', name: OPEN_DAY }]);
+  const { mains, turn } = await conversation(t, () => [{ action: 'create', selected: true, name: OPEN_DAY }]);
   await turn(1, '下周要办好社区开放日。');
   const body = mains[0].body;
   assert.equal(body.tools.some(tool => tool.name === 'arcfold_revise_goal'), false);

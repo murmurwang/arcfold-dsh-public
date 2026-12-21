@@ -54,7 +54,7 @@ test('native DeepSeek and pi-ai routes complete attribution, main and learning w
 
 test('concurrent native conversations retain their own provider and reasoning settings', async t => {
   const f = await bootstrapFixture(t, row => row.role === 'attribution'
-    ? { actions: [{ action: 'create', name: row.input.sources.find(source => source.role === 'user').text }], statusChanges: [] }
+    ? { actions: [{ action: 'create', selected: true, name: row.input.sources.find(source => source.role === 'user').text }], statusChanges: [] }
     : reply(row), { nativeModels: true });
   const a = await f.main('native-first'), b = await f.main('native-second');
   b.model.select(second);

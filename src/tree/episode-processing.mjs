@@ -1,7 +1,7 @@
 import { progressFor, updateProgress } from './episode-summary.mjs';
 import { digest } from './contracts.mjs';
 import { episodePrompt } from './episode-prompt.mjs';
-import * as research from './research.mjs';
+import * as research from './cognition-research.mjs';
 
 const identity = ({ id, version }) => ({ id, version });
 const same = (a,b) => a.id === b.id && a.version === b.version;

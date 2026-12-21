@@ -11,7 +11,7 @@ test('native provider receives the other session’s same-goal answer without si
       const user = row.input.sources.find(source => source.role === 'user').text;
       const name = user.includes('相册') ? '相册' : '活动';
       const node = runtime.repo.list('tree_nodes', item => item.name === name)[0];
-      return { actions: [node ? { action: 'switch', nodeId: node.id } : { action: 'create_child', parentId: runtime.repo.rootId(), name }], statusChanges: [] };
+      return { actions: [node ? { action: 'switch', nodeId: node.id } : { action: 'create_child', selected: true, parentId: runtime.repo.rootId(), name }], statusChanges: [] };
     }
     if (row.role === 'learning') return checkpointResult();
     if (row.role === 'verification') return emptyVerification();
@@ -38,13 +38,13 @@ test('a new session leaving a goal schedules exactly one induction per completed
     if (row.role === 'attribution') {
       const name = row.input.sources.find(s => s.origin === 'user').text.split('：')[0];
       const node = runtime.repo.list('tree_nodes', item => item.name === name)[0];
-      return { actions: [node ? { action: 'switch', nodeId: node.id } : { action: 'create', name }], statusChanges: [] };
+      return { actions: [node ? { action: 'switch', nodeId: node.id } : { action: 'create', selected: true, name }], statusChanges: [] };
     }
     if (row.role === 'learning') return checkpointResult();
     if (row.role === 'verification') return emptyVerification();
     if (row.role === 'consolidation') return inductionResult(row.input);
     return '合成答复';
-  });
+  }, { historicalScheduler: true });
   f.runtime.attribution.timers = { setTimeout: callback => setTimeout(callback, 60_000), clearTimeout };
   const a = await f.main('session-a'), b = await f.main('session-b');
   const turn = async (agent, text) => {

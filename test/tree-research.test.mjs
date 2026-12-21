@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { fixture } from './fixtures/tree-domain/helpers.mjs';
 import { digest } from '../src/tree/contracts.mjs';
 import { commitGroup, freezeScope, learningView } from '../src/tree/cognition.mjs';
-import { runResearch, runWithReads } from '../src/tree/research.mjs';
+import { runResearch, runWithReads } from '../src/tree/cognition-research.mjs';
 
 function scenario(t, purpose = 'time') {
   const { repo, create, source } = fixture(t);
