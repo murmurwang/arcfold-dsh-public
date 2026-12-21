@@ -86,7 +86,7 @@ test('archived method reads and current item reads preserve exact versions in th
 test('native item reader returns full text for three kinds and rejects wrong versions and outside paths', async t => {
   let create = null, queue = [];
   const f = await integratedFixture(t, ({ role, input }) => {
-    if (role === 'attribution') return { actions: [create ? { action: 'create', name: create } : { action: 'continue', nodeId: input.scope.nodeIds[0] }], statusChanges: [] };
+    if (role === 'attribution') return { actions: [create ? { action: 'create', name: create, selected: true } : { action: 'continue', nodeId: input.scope.nodeIds[0] }], statusChanges: [] };
     if (role !== 'main') return minimal[role];
     const tool = queue.shift();
     return tool ? { tool: { ...tool, name: 'arcfold_read_item' } } : '合成的工具调用跑完。';
@@ -125,7 +125,7 @@ test('native item reader returns full text for three kinds and rejects wrong ver
     return payload.value;
   };
   assert.deepEqual(read('read-fact'), { itemId: factId, version: 1, kind: 'fact', scopeNodeId: root, sourceKind: 'user_expressed', content: factText });
-  assert.deepEqual(read('read-understanding'), { itemId: understandingId, version: 2, kind: 'understanding', scopeNodeId: goal, sourceKind: 'user_expressed', content: '合成新版理解' });
+  assert.deepEqual(read('read-understanding'), { itemId: understandingId, version: 2, kind: 'understanding', scopeNodeId: goal, basis: '合成推导', sourceKind: 'user_expressed', content: '合成新版理解' });
   assert.deepEqual(read('read-method'), { itemId: methodId, version: 1, kind: 'method', scopeNodeId: root, sourceKind: 'assistant_inferred',
     content: { short: null, long, servesItemId: factId, extra }, scripts: [] });
   for (const id of ['wrong-version', 'outside-path']) {

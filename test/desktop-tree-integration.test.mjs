@@ -67,7 +67,7 @@ test('Desktop background work follows each originating conversation model, even 
 
 test('two conversations do not exchange their background model choices', async t => {
   const answer = ({ role, input }) => {
-    if (role === 'attribution') return { actions: [{ action: 'create', name: input.sources.find(source => source.role === 'user').text }], statusChanges: [] };
+    if (role === 'attribution') return { actions: [{ action: 'create', selected: true, name: input.sources.find(source => source.role === 'user').text }], statusChanges: [] };
     if (role === 'learning') return checkpointResult();
     if (role === 'verification') return emptyVerification();
     if (role === 'consolidation') return input.outputProtocol === INDUCTION_PROTOCOL ? inductionResult(input) : minimal.consolidation;

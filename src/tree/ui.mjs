@@ -225,6 +225,8 @@ export class TreeUIService {
       let targetIds = p.nodeIds;
       if (endpoint === 'turn.undoCreate') { const n = node(p.nodeId); if (n.revision !== p.expectedRevision || !turn.createdNodeIds.includes(n.id)) fail('REVISION_CONFLICT', 'Created node changed');
         if (this.repo.list('tree_links', l => l.nodeId === n.id && l.active && l.turnId !== turn.id).length || this.repo.list('tree_nodes', c => c.parentId === n.id && !c.deleted).length) fail('NEED_ASSIGNMENT_CORRECTION', 'This node has later experience; correct this turn instead');
+        if (!turn.nodeIds.includes(n.id)) return tree.undoUnselected(command({ turnId: turn.id, nodeId: n.id },
+          { ...expected('tree_turns', turn.id, turn.revision), ...expected('tree_nodes', n.id, n.revision) }));
         targetIds = turn.nodeIds.filter(id => id !== n.id); if (!targetIds.length) targetIds = [n.parentId]; }
       array(targetIds, 'nodeIds', p.create ? 7 : 8).forEach(node);
       if (p.create) {

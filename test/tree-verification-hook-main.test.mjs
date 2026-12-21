@@ -12,7 +12,7 @@ test('a verified harden reminder reaches the next main request only in its metho
   const reminder = '交付草稿前逐项核对合成清单。';
   let createGoal = '整理草稿', methodId, longItemId, readNext = false, verify = true;
   const f = await integratedFixture(t, ({ role, input }) => {
-    if (role === 'attribution') return { actions: [createGoal ? { action: 'create', name: createGoal } : { action: 'continue', nodeId: input.scope.nodeIds[0] }], statusChanges: [] };
+    if (role === 'attribution') return { actions: [createGoal ? { action: 'create', selected: true, name: createGoal } : { action: 'continue', nodeId: input.scope.nodeIds[0] }], statusChanges: [] };
     if (role === 'learning') return checkpointResult({ signals: verify ? input.turns.filter(turn =>
       turn.sources.some(source => source.role === 'user' && source.text.includes('请核对清单'))).map(turn =>
       ({ type: 'intent_missed', turnId: turn.turnId, sourceId: turn.sources.find(source => source.role === 'user').id, subject: { kind: 'item', id: methodId } })) : [] });

@@ -38,20 +38,13 @@ export class AttributionService {
     const prior = this.repo.list('tree_turns', t => t.sessionId === sessionId && t.nativeTurn < nativeTurn).sort((a, b) => b.nativeTurn - a.nativeTurn)[0];
     const selection = this.selection(sessionId), candidates = this.candidates(this.repo.now(), sessionId), candidateIds = new Set(candidates.map(n => n.id));
     const previousNodeIds = (prior?.nodeIds ?? [selection.nodeId ?? this.repo.rootId()]).filter(id => candidateIds.has(id)), scopeNodes = previousNodeIds.length ? previousNodeIds : [selection.nodeId ?? this.repo.rootId()];
-    const context = this.builder.build(scopeNodes, 'attribution');
-    // The explicit branch is the complete discovery range for this judgement.
-    // Ancestor knowledge is inherited, but the global discovery list is omitted.
-    if (selection.nodeId) context.segments = context.segments.filter(s => s.key !== 'global-overview');
-    const priorAnswer = prior ? this.sources.turn(sessionId, prior.nativeTurn).sources.filter(s => s.origin === 'model' && this.sources.resolve(s.ref)).at(-1) : null;
-    const sources = [...userSources, ...(priorAnswer ? [priorAnswer] : [])], knownItems = this.builder.activeItems(context.ancestorPaths.flat()).map(({ item }) => ({ id: item.id, version: item.activeVersion, nodeId: item.nodeId, kind: item.kind, userProtected: item.userProtected }));
-    // Candidate node revisions also change when an unrelated turn is linked.
-    // Recheck the actual candidate fields atomically at commit instead of
-    // rejecting a correct judgment on every unrelated bookkeeping update.
-    const revisions = {};
-    for (const i of knownItems) revisions[`tree_items:${i.id}`] = this.repo.get('tree_items', i.id).revision;
-    return { input: { inputVersion: CONTRACT, role: 'attribution', scope: { nodeIds: scopeNodes, ancestorPaths: context.ancestorPaths, treeRevision: context.treeRevision }, sources, knownItems,
+    const ancestorPaths = scopeNodes.map(id => this.repo.ancestors(id).map(n => n.id));
+    const priorAnswer = prior && prior.nodeIds.every(id => candidateIds.has(id)) ? this.sources.turn(sessionId, prior.nativeTurn, { requireEnd: false }).sources.filter(s => s.origin === 'model' && this.sources.resolve(s.ref)).at(-1) : null;
+    const sources = [...userSources, ...(priorAnswer ? [priorAnswer] : [])];
+    return { input: { inputVersion: CONTRACT, role: 'attribution', outputProtocol: 'goals-v2',
+      scope: { nodeIds: scopeNodes, ancestorPaths, treeRevision: this.repo.meta().treeRevision }, sources, knownItems: [],
       allowedIds: { nodeIds: candidates.map(n => n.id), fileIds: [], subjectIds: [] }, changeReceipts: [], candidates,
-      context: context.segments, currentTurn: { sessionId, nativeTurn, userSourceIds: userSources.map(s => s.id), selectionRevision: selection.revision, selectedBranchId: selection.nodeId } }, revisions, scopeNodes };
+      context: [], currentTurn: { sessionId, nativeTurn, userSourceIds: userSources.map(s => s.id), selectionRevision: selection.revision, selectedBranchId: selection.nodeId } }, revisions: {}, scopeNodes };
   }
   applyResult(result, { job, requestId }) {
     const input = job.input, { sessionId, nativeTurn, userSourceIds } = input.currentTurn;
@@ -72,7 +65,7 @@ export class AttributionService {
       if (structuralTargets.some(nodeId => revisions.get(nodeId) !== frozenRevisions.get(nodeId))) fail('JOB_STALE', 'A goal selected for a structural change changed while the model ran');
       const expected = { ...job.inputRevisionSet, ...Object.fromEntries(current.map(n => [`tree_nodes:${n.id}`, n.revision])) };
       const resolve = id => { const source = input.sources.find(s => s.id === id); if (!source || !this.sources.resolve(source.ref)) fail('JOB_STALE', 'Attribution source changed'); return source.ref; };
-      const refs = userSourceIds.map(resolve), tree = new TreeService({ repository: this.repo, resolveSource: ref => this.sources.resolve(ref), context: () => ({ actor: { kind: 'model', id: job.id, role: 'attribution' }, nodeIds: input.scope.nodeIds, candidateNodeIds: input.allowedIds.nodeIds }) });
+      const refs = userSourceIds.map(resolve), tree = new TreeService({ repository: this.repo, resolveSource: ref => this.sources.resolve(ref), context: () => ({ actor: { kind: 'model', id: job.id, role: 'attribution' }, nodeIds: input.scope.nodeIds, candidateNodeIds: input.allowedIds.nodeIds, explicitSelection: input.outputProtocol === 'goals-v2', branchId: input.currentTurn.selectedBranchId }) });
       return tree.applyAttribution({ requestId, expected, input: { sessionId, nativeTurn, userSourceRefs: refs, sourceRefs: refs,
         actions: result.actions, statusChanges: result.statusChanges.map(s => ({ nodeId: s.nodeId, status: s.status, sourceRefs: [resolve(s.sourceId)] })), attributionRunId: job.id } });
     });
@@ -80,8 +73,10 @@ export class AttributionService {
   fallback(sessionId, nativeTurn, messages, reason, runId = null) {
     const old = this.existing(sessionId, nativeTurn); if (old) return old;
     const refs = this.sources.claimed(sessionId, messages).map(s => s.ref); if (!refs.length) fail('PROGRAM_NOT_USER', 'No human original to route');
-    const tree = new TreeService({ repository: this.repo, resolveSource: ref => this.sources.resolve(ref), context: () => ({ actor: { kind: 'program', id: 'tree-attribution' } }) });
     const branchId = this.selection(sessionId).nodeId;
+    const fallbackCandidates = this.candidates(this.repo.now(), sessionId).map(n => n.id);
+    const tree = new TreeService({ repository: this.repo, resolveSource: ref => this.sources.resolve(ref),
+      context: () => ({ actor: { kind: 'program', id: 'tree-attribution' }, fallbackCandidates, branchId }) });
     tree.applyAttribution({ requestId: digest(['attribution-fallback', sessionId, nativeTurn]), expected: {}, input: { sessionId, nativeTurn, userSourceRefs: refs, sourceRefs: refs, actions: branchId ? [{ action: 'continue', nodeId: branchId }] : [], statusChanges: [], failure: reason.slice(0, 2000), attributionRunId: runId } });
     return this.existing(sessionId, nativeTurn);
   }

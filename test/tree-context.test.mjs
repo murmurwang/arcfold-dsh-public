@@ -25,7 +25,7 @@ const selected = (...segments) => ({ segments, itemVersions: segments.flatMap(se
   segment.layerRows.filter(r => r.itemVersion !== undefined).map(r => ({ itemId: r.id, version: r.itemVersion }))) });
 const retained = plan => [...plan.retained, ...plan.additions];
 
-test('only changed rows are appended and their effective versions match the full layer', () => {
+test('only the affected layer is rebuilt when an item version changes or leaves', () => {
   const root = selectedLayer('root', [understandingRow('root-item', '根目标保留')]);
   const steady = understandingRow('steady', '这个未变化的事实。'.repeat(100));
   const summary = { version: 1, oneLine: '概要保持', body: { status: '进展保持', next: '旧下一步', pending: ['待定保持'] } };
@@ -34,16 +34,14 @@ test('only changed rows are appended and their effective versions match the full
   const after = selected(root, selectedLayer('goal', [steady, understandingRow('rewrite', '新版\n第二行', 2), understandingRow('add', '新条目')],
     { ...summary, version: 2, body: { ...summary.body, next: '新下一步' } }));
   const plan = planTreeContext(after, base, () => true);
-  assert.deepEqual(plan.retire, []);
-  assert.deepEqual(plan.retained, base);
+  assert.deepEqual(plan.retire, [base[1]]);
+  assert.deepEqual(plan.retained, [base[0]]);
   const [delta] = plan.additions;
   assert.equal(plan.additions.length, 1);
-  assert.equal(delta.source.layer.mode, 'changes');
-  assert.deepEqual(delta.source.layer.rows.map(r => r.id), ['rewrite', 'add', 'goal/下一步', 'remove']);
-  assert.deepEqual(delta.source.itemVersions, [{ itemId: 'rewrite', version: 2 }, { itemId: 'add', version: 1 }]);
+  assert.equal(delta.source.layer.mode, 'full');
+  assert.deepEqual(delta.source.itemVersions, after.itemVersions.slice(1));
   assert.match(delta.content[0].text, /rewrite 理解 · 新版 ↵ 第二行/);
-  assert.match(delta.content[0].text, /^remove 撤回$/m);
-  assert.doesNotMatch(delta.content[0].text, /进展保持|待定保持|这个未变化/);
+  assert.doesNotMatch(delta.content[0].text, /原版|将被撤回/);
   assert.equal(Object.hasOwn(delta.source, 'sourceRefs'), false);
   assert.deepEqual(visibleTreeItems(after, retained(plan)), after.itemVersions);
   assert.throws(() => visibleTreeItems(after, base), { code: 'CONTEXT_STALE' });
@@ -53,7 +51,7 @@ test('only changed rows are appended and their effective versions match the full
 test('accumulated changes over one full layer replace just that layer and restart its byte count', () => {
   const root = selectedLayer('root', []);
   const steady = understandingRow('steady', 'stable text '.repeat(90));
-  const snapshot = (value, version) => selected(root, selectedLayer('goal', [steady, understandingRow('changing', value.repeat(38), version)]));
+  const snapshot = (value, version) => selected(root, selectedLayer('goal', [steady], { version, oneLine: value.repeat(38) }));
   const first = snapshot('initial text ', 1), firstMessages = planTreeContext(first, [], () => true).additions;
   const second = snapshot('updated text ', 2), firstChange = planTreeContext(second, firstMessages, () => true);
   assert.equal(firstChange.additions[0].source.layer.mode, 'changes');
@@ -148,12 +146,11 @@ test('main selects current goals first, sorts by current version and caps each i
   assert.deepEqual(snapshot.ancestorPaths, [[root, group, a], [root, group, branch, b]]);
   const main = snapshot.segments.find(s => s.nodeId === a), visible = main.layerRows.filter(row => row.itemVersion !== undefined);
   assert.deepEqual(visible.map(r => [r.id, r.itemVersion]), [[changed, 2], [fact, 1]]);
-  assert.match(visible[0].text, /合成新版.*前一版 合成旧版.*发展依据 合成发展依据/);
-  const prefix = fact + ' 事实 · ', hint = `…（已截断，使用 arcfold_read_item 读取条目 ${fact} 全文）`;
-  assert.ok(visible[1].text.startsWith(prefix + '用户表达；已有支持；'));
-  assert.ok(visible[1].text.endsWith(hint));
-  assert.equal([...visible[1].text.slice(prefix.length, -hint.length)].length, 600);
-  assert.doesNotMatch(visible[1].text, /[\uD800-\uDFFF]/u);
+  assert.match(visible[0].text, /版本 2.*合成新版.*依据 合成发展依据/);
+  assert.doesNotMatch(visible[0].text, /前一版|合成旧版/);
+  assert.match(visible[1].text, /版本 1.*用户表达.*已截断.*arcfold_read_item/);
+  assert.ok(visible[1].text.includes(fact));
+  assert.doesNotMatch(visible[1].text, /🧭/);
   assert.doesNotMatch(main.text, /合成全文尾部|合成已归纳/);
   assert.equal(f.builder.readableItem([a], folded), null);
   assert.equal(f.builder.build([a], 'learning').itemVersions.some(v => v.itemId === fact), false);
@@ -180,7 +177,7 @@ test('current long instructions become an ancestor directory, and main omits sum
   assert.doesNotMatch(ownLayer.text, /合成决定/);
   assert.match(f.builder.build([goal], 'learning').segments.find(s => s.nodeId === goal).text, /合成决定/);
   const scoped = f.builder.build([child]), ancestor = scoped.segments.find(s => s.nodeId === goal);
-  assert.equal(ancestor.layerRows.find(r => r.id === methodId).text, `${methodId} 方法 · ${long.name}；服务条目 ${target}；${long.description}`);
+  assert.equal(ancestor.layerRows.find(r => r.id === methodId).text, `${methodId} 方法 · 版本 1；助手推断；未核验；${long.name}；服务条目 ${target}；${long.description}`);
   assert.match(ancestor.text, /合成概要/);
   assert.doesNotMatch(ancestor.text, /合成进度|合成决定/);
   const reusable = s => f.builder.reusableComponent(s), before = planTreeContext(own, [], reusable).additions;
@@ -202,7 +199,7 @@ test('correcting assignment invalidates a method based only on a settled tool re
 test('real native A/B/A: append same-node updates, preserve common ancestor, remove private scope, compact and resume without losing human/tool originals', async t => {
   const f = await nativeContext(t, 'b3-native-switch', (_o, n) => n === 1 ? calls(['first', 'second']) : answer('Synthetic answer without private rules.'));
   const a = f.create('A'), b = f.create('B'), root = f.repo.rootId();
-  for (const [nodeId, content] of [[root, 'COMMON_ROOT'], [a, 'PRIVATE_A ' + '已有的合成背景。'.repeat(100)], [b, 'PRIVATE_B']]) { f.asModel('learning', [nodeId]); f.propose(nodeId, { understandings: [{ content, source: 'assistant_inferred', sourceRefs: [f.ref] }] }); }
+  for (const [nodeId, content] of [[root, 'COMMON_ROOT'], [a, 'PRIVATE_A ' + '已有的合成背景。'.repeat(60)], [b, 'PRIVATE_B']]) { f.asModel('learning', [nodeId]); f.propose(nodeId, { understandings: [{ content, source: 'assistant_inferred', sourceRefs: [f.ref] }] }); }
   f.target(a);
   const mount = async owner => { await f.mount(owner); for (const name of ['first', 'second']) f.host.tool(owner, name, async () => ({ name, done: true })); };
   let agent = await f.host.agent('b3-native-switch', mount);
@@ -319,7 +316,7 @@ test('the turn table retains a bounded prefix across 30 turns and supplies curre
   const mains = [];
   const f = await integratedFixture(t, (row, { repo }) => {
     if (row.role === 'attribution') return { actions: [turnNo === 1 || turnNo === 31
-      ? { action: 'create', name: turnNo === 1 ? '目标甲' : '目标乙' }
+      ? { action: 'create', selected: true, name: turnNo === 1 ? '目标甲' : '目标乙' }
       : { action: 'continue', nodeId: active }], statusChanges: [] };
     if (row.role === 'learning') return checkpointResult();
     if (row.role !== 'main') return minimal[row.role] ?? '合成答复。';

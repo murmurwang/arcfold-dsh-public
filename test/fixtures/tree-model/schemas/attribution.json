@@ -42,11 +42,15 @@
                 "minLength": 1,
                 "pattern": "^[^\\u0000]*$",
                 "maxLength": 80
+              },
+              "selected": {
+                "type": "boolean"
               }
             },
             "required": [
               "action",
-              "name"
+              "name",
+              "selected"
             ],
             "additionalProperties": false
           },
@@ -68,12 +72,16 @@
                 "minLength": 1,
                 "pattern": "^[^\\u0000]*$",
                 "maxLength": 80
+              },
+              "selected": {
+                "type": "boolean"
               }
             },
             "required": [
               "action",
               "parentId",
-              "name"
+              "name",
+              "selected"
             ],
             "additionalProperties": false
           },
@@ -170,13 +178,17 @@
                 "minLength": 1,
                 "pattern": "^[^\\u0000]*$",
                 "maxLength": 200
+              },
+              "selected": {
+                "type": "boolean"
               }
             },
             "required": [
               "action",
               "nodeId",
               "name",
-              "reason"
+              "reason",
+              "selected"
             ],
             "additionalProperties": false
           }

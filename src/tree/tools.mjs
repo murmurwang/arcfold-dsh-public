@@ -30,7 +30,7 @@ const descriptions = {
   arcfold_read_item: '按编号读取当前路径上一条有效事实、理解或方法的全文和准确版本。用于背景中截断的条目或只列出名称的长方法。预期版本失效时按当前版本重查。读取不扩大权限。',
   arcfold_read_method: '兼容旧调用的读取工具。读取当前范围内一个有效方法的完整说明、准确版本和脚本逻辑编号。',
   arcfold_remember: '只在用户本轮明确要求记住或以后沿用时，写一条事实、理解或方法。sourceIds 只能用本轮用户发言的编号。省略目标时挂当前唯一目标。方法用 serves 指向有效的事实或理解，extra 说明多出的步骤、格式、工具或时机，提供 short 或 long。',
-  arcfold_revise: '只在本轮用户明确要求改写或撤回已记条目时使用。先读取版本。改写事实或理解时 content 为新正文，改写方法时 content 为 short 和 long 对象。撤回时不传 content。sourceIds 只能用本轮用户发言的编号。',
+  arcfold_revise: '只在本轮用户明确要求改写或撤回已记条目时使用。先读取版本。仅修改所指部分，保留仍成立的限制和例外。本轮临时做法不改长期约定。改写事实或理解时 content 为完整新正文，改写方法时 content 为 short 和 long 对象。撤回时不传 content。sourceIds 只能用本轮用户发言的编号。',
   arcfold_run_method_script: '通过受限执行入口运行当前有效方法脚本。自动检查版本、权限和快照；参数不接受路径、命令或权限覆盖。',
   arcfold_request_script: '根据本轮真实证据排入专用脚本作者。新方法省略methodId/expectedVersion，不要求先有方法。evidenceIds只取本轮授权背景evidence中的id。fileRefs只取背景fileRefs中已登记的逻辑编号，不是文件名或路径；背景fileRefs为空时必须传[]。工作区文件名及读写目标写在purpose中，由作者只读工具核实；无需让用户另外上传工作区文件。purpose只描述业务输入、输出与约束，不另设计命令行开关或要求将作者私有脚本写到工作区。宿主固定以--input临时JSON参数文件调用，试跑加--dry-run；正式执行由arcfold_run_method_script的可信权限控制，不需要额外apply/write开关。返回任务状态，不自动执行；不要无限轮询。',
 };
@@ -122,7 +122,8 @@ export async function executeTreeTool(ctx, runtime, name, args, exec) {
       return value;
     });
     const scopeNodeId = row.item.nodeId, sourceKind = row.version.sourceKind;
-    if (!row.method) return { ...value, kind: row.item.kind, scopeNodeId, sourceKind, content: row.version.content };
+    if (!row.method) return { ...value, kind: row.item.kind, scopeNodeId, sourceKind, content: row.version.content,
+      ...(row.version.subject ? { subject: row.version.subject } : {}), ...(row.version.basis ? { basis: row.version.basis } : {}) };
     const { short, long, servesItemId, extra } = row.method;
     const scripts = row.method.scripts.map(s => {
       const artifact = repo.list('tree_script_artifacts', a => a.scriptId === s.id && a.version === s.version && a.methodId === itemId)[0];

@@ -20,6 +20,7 @@ import { NativeSources, ExperienceService } from './experience.mjs';
 import { backgroundTextBytes, ContextBuilder, mountTreeContext } from './context.mjs';
 import { AttributionService } from './attribution.mjs';
 import { TreeService } from './tree.mjs';
+import { EpisodeScheduler } from './episode-scheduler.mjs';
 import { ConsolidationService } from './consolidation.mjs';
 import { WriterRouter, itemInput } from './learning.mjs';
 import { CheckpointLearningService, LEARNING_CHECKPOINT_TURNS } from './checkpoint-learning.mjs';
@@ -107,7 +108,7 @@ const retiredConsolidation = job => job.role === 'consolidation' && !job.trigger
 
 export class TreeRuntime {
   constructor({ repository, host, createUserMessage, defineTool, modelConfig, ledgerLookup, resourcesFor, artifacts, createWriterOptions,
-    jobs, owner, inputTokenCount, tokenCounter, annotations, browserScope, snapshotsFor, followConversationModel = false, nativeModels = false,
+    jobs, owner, inputTokenCount, tokenCounter, annotations, browserScope, snapshotsFor, episodePolicy, followConversationModel = false, nativeModels = false,
     learningExamplesAndAnswerReview = false, answerReviewModel = null, answerReviewCatalog = async () => [], readReviewDocument }) {
     Object.assign(this, { repo: repository, host, createUserMessage, defineTool, modelConfig, resourcesFor });
     this.logs = new Map(); this.mainAgents = new Map(); this.settlements = new Map(); this.workers = new Map(); this.closed = false;
@@ -160,6 +161,10 @@ export class TreeRuntime {
       return modelConfig(role, origin.agent, selected);
     };
     this.backgroundModelConfig.source = sourceForBackground;
+    if (episodePolicy != null && typeof episodePolicy !== 'function') fail('TREE_CONFIG','Episode policy must be a trusted synchronous function');
+    this.episodes = new EpisodeScheduler({ repo: repository, allow: episodePolicy, resolveSource: this.resolveSource,
+      invoke: packet => this.invokeEpisode(packet) });
+    this.jobs.assertEpisode = job => this.verifyEpisode(job);
     this.writers = new WriterRouter({ repository, jobs: this.jobs, modelConfig: this.backgroundModelConfig, artifacts, createWriterOptions, defineTool });
     this.owner.mountWriterTools = (ctx, job) => this.writers.mount(ctx, job);
     this.signals = new EpisodeSignals({ repository, resolveSource: this.resolveSource, experience: this.experience, readScope: this.readScope });
@@ -223,6 +228,36 @@ export class TreeRuntime {
       this.logs.set(session.id, events); return events;
     } finally { await reader.close(); }
   }
+  verifyEpisode(job) {
+    const scope = { ...job.input.episodeScope, resolveSource: this.resolveSource, allow: this.episodes.allow };
+    const ok = (kind, row, op = 'read') => this.episodes.core.authorize(this.repo, scope,
+      { kind, op, id: row.id, version: row.version }).ok;
+    return scope.nodeIds.every(id => ok('goal', { id })) &&
+      scope.sources.every(r => ok('source',r)) && scope.candidates.every(r => ok('candidate',r)) &&
+      (scope.checks ?? []).every(request => this.episodes.core.authorize(this.repo,scope,{ ...request,withRefs:scope.allow ? scope.sources.map(({id,version}) => ({id,version})) : [] }).ok) &&
+      this.backgroundCanRun(job);
+  }
+  async invokeEpisode({ prompt, input, scope, key, taskId }) {
+    this.shutdown.signal.throwIfAborted();
+    const { resolveSource, allow, ...episodeScope } = scope;
+    const turnIds = [...new Set(scope.sources.map(src => src.turnId).filter(Boolean))];
+    const nodeIds = [input.turns?.[0]?.paths?.[0]?.at(-1) ?? scope.rootId];
+    const origin = { nodeIds, ...(turnIds.length ? { turnId:turnIds.at(-1) } : {}) };
+    const config = this.backgroundModelConfig('learning',origin);
+    const existing = this.repo.get('tree_jobs',digest(['model_job','learning',key]));
+    if (this.repo.list('tree_jobs', j => j.trigger?.taskId === taskId &&
+        ['submitted','unknown'].includes(j.status)).length) fail('RESULT_UNKNOWN','Resolve prior submission first');
+    const job = existing ?? this.jobs.enqueue({ role:'learning',key,nodeIds,config,revisionSet:{},
+      trigger:{ kind:'episode',producerRole:'program',taskId,...origin },
+      input:{ outputProtocol:'episode-v1',instructions:prompt,payload:input,episodeScope,
+        scope:{ nodeIds },sources:scope.sources,knownItems:scope.candidates,allowedIds:{},
+        turns:turnIds.map(turnId => ({ turnId })) } });
+    if (!this.verifyEpisode(job)) fail('JOB_STALE','Episode authorization changed');
+    if (['submitted','unknown'].includes(job.status)) fail('RESULT_UNKNOWN','Awaiting durable episode result');
+    const result = await this.owner.run(job.id,{ signal:this.shutdown.signal });
+    if (result.status !== 'committed') fail(result.error?.code ?? 'EPISODE_FAILED','Episode request incomplete');
+    return result.validatedResult;
+  }
   async recover(timing = untimed) {
     // Read historical sources before checking a received job. No Agent is resumed.
     await timing.step('recover-read-sessions', async () => {
@@ -237,7 +272,7 @@ export class TreeRuntime {
     });
     const recovered = await timing.step('recover-model-owner', () => this.owner.recover(job =>
       ['submitted', 'unknown'].includes(job.status) || !retiredConsolidation(job) &&
-      (job.role !== 'learning' || job.input.outputProtocol === CHECKPOINT_LEARNING)));
+      (job.role !== 'learning' || ['episode-v1', CHECKPOINT_LEARNING].includes(job.input.outputProtocol))));
     timing.step('recover-cancel-prepared', () => {
       for (const job of this.repo.list('tree_jobs', row => row.role === 'answer_review' && ['queued', 'prepared'].includes(row.status)))
         this.jobs.transition(job.id, 'cancelled', { error: { code: 'ANSWER_REVIEW_INTERRUPTED', message: 'Turn interrupted before review submission' } });
@@ -246,7 +281,7 @@ export class TreeRuntime {
         this.jobs.transition(job.id, 'stale', { error: { code: 'VERIFICATION_PROTOCOL_RETIRED', message: 'Earlier routine verification is retained as history' } });
       }
       for (const job of this.repo.list('tree_jobs', j => j.role === 'learning' &&
-          j.input.outputProtocol !== CHECKPOINT_LEARNING && ['queued', 'prepared', 'result_received', 'validated'].includes(j.status))) {
+          !['episode-v1', CHECKPOINT_LEARNING].includes(j.input.outputProtocol) && ['queued', 'prepared', 'result_received', 'validated'].includes(j.status))) {
         this.jobs.transition(job.id, 'stale', { error: { code: 'LEARNING_PROTOCOL_RETIRED', message: 'Original learning evidence retained after the switch to checkpoints' } });
       }
       for (const job of this.repo.list('tree_jobs', j => retiredConsolidation(j) && ['queued', 'prepared', 'result_received', 'validated'].includes(j.status))) {
@@ -265,6 +300,7 @@ export class TreeRuntime {
         try { this.settleTurn(turn.id, { recovery: true }); } catch (error) { this.diagnostic('experience_recovery', error, { turnId: turn.id }); }
       }
     });
+    this.episodes?.initialize();
     const replayStarted = performance.now();
     timing.step('recover-replay-committed', () => this.withReadScope(() => { for (const job of this.repo.list('tree_jobs', j => j.role && j.status === 'committed' && !retiredJob(j))) this.afterCommit(job); }));
     this.diagnostic('recovery_timing', { code: 'RECOVERY_TIMING', message: 'Committed job recovery completed' }, { durationMs: Math.round(performance.now() - replayStarted) });
@@ -282,6 +318,7 @@ export class TreeRuntime {
       const before = this.repo.list('tree_nodes'), receipt = this.attribution.applyResult(result, context);
       this.metrics.observeTree(receipt, before, { logicalTurnId: receipt.result.turnId }); return receipt;
     }
+    if (job.role === 'learning' && job.input.outputProtocol === 'episode-v1') return { taskId:job.trigger.taskId };
     if (job.role === 'learning' && job.input.outputProtocol !== CHECKPOINT_LEARNING)
       fail('JOB_STALE', 'Legacy learning output is retained for review after upgrading');
     if (retiredConsolidation(job)) fail('JOB_STALE', 'Legacy consolidation output is retained as history');
@@ -400,6 +437,10 @@ export class TreeRuntime {
       this.resourcesFor(this.host.workingDirectory.get(agent.session)).cancelSession?.(sessionId);
     } });
     if (fresh) {
+      if (this.episodes && scope.leaveEvents?.length) {
+        this.episodes.boundary('switch',scope.leaveEvents.map(e => e.nodeId));
+        this.kick();
+      }
       for (const event of scope.enterEvents) add(hooks.evaluate({ sessionId, moment: 'node_enter', nodeId: event.nodeId, eventKey: `${scope.token}:enter:${event.nodeId}`, fields: { nodeId: event.nodeId, nodeName: this.repo.get('tree_nodes', event.nodeId).name }, signal }));
       add(hooks.evaluate({ sessionId, moment: 'user_message', eventKey: `${turn.id}:human`, fields: { userMessage: this.sources.claimed(sessionId, decision.messages).map(s => s.text).join('\n') }, origin: 'user', signal }));
     }
@@ -588,7 +629,21 @@ export class TreeRuntime {
     if (hooks.claimContinuation(result, message.id, signal).claimed) agent.steer(message);
   }
   observe(session, event) {
-    if (this.closed || !this.mainAgents.has(session.id) || event.type !== 'turn/end') return;
+    if (this.closed || !this.mainAgents.has(session.id)) return;
+    if (event.type === 'turn/start') this.episodes?.activity(session.id,true);
+    if (event.type === 'tool/result' && this.episodes && !this.episodes.active.has(session.id)) {
+      const pending = this.settlements.get(session.id) ?? Promise.resolve();
+      const save = pending.then(async () => {
+        await this.freezeSession(session);
+        const source = this.sources.project(session.id,event);
+        if (source) this.episodes.late(session.id,source);
+      }).catch(error => this.diagnostic('episode_late',error));
+      this.settlements.set(session.id,save);
+      return save;
+    }
+    if (event.type !== 'turn/end') return;
+    this.episodes?.activity(session.id,false);
+    this.scheduleIdle();
     this.releaseMain(session.id);
     this.answerReview.endTurn(session.id);
     const previous = this.settlements.get(session.id) ?? Promise.resolve();
@@ -603,7 +658,13 @@ export class TreeRuntime {
       }
       // A failed revision must not block settlement or this turn's learning.
       try { this.applyGoalRevisions(turn.id, job); } catch (error) { this.diagnostic('goal_revision_apply', error, { turnId: turn.id }); }
-      this.settleTurn(turn.id); this.kick();
+      this.settleTurn(turn.id);
+      if (this.episodes) {
+        const settled = this.repo.get('tree_turns',turn.id);
+        this.episodes.record(settled);
+        if (settled.directCompletions?.length) this.episodes.boundary('complete',settled.directCompletions);
+      }
+      this.kick();
       } finally { release(); }
     }).catch(error => this.diagnostic('turn_settlement', error, { sessionId: session.id, nativeTurn: event.data.turn }));
     this.settlements.set(session.id, promise); return promise;
@@ -679,8 +740,11 @@ export class TreeRuntime {
     await this.freezeSession(agent.session); await this.settlements.get(agent.session.id); signal?.throwIfAborted();
     const start = agent.session.snapshotEvents().findLast(e => e.type === 'compaction/start');
     if (!start) fail('COMPACTION_OWNER', 'Native compaction transaction required');
-    const goals = new Set(this.repo.list('tree_turns', turn => turn.sessionId === agent.session.id && turn.status === 'settled').flatMap(turn => turn.nodeIds));
-    for (const nodeId of goals) {
+    const goals = new Set(this.repo.list('tree_turns', turn => turn.sessionId === agent.session.id && ['settled','failed','interrupted'].includes(turn.status)).flatMap(turn => turn.nodeIds));
+    if (this.episodes) {
+      this.episodes.boundary('compact',[...goals]);
+      this.kick();
+    } else for (const nodeId of goals) {
       const node = this.repo.get('tree_nodes', nodeId);
       if (!node || node.deleted) continue;
       try { this.learning.requestCompaction(nodeId); }
@@ -805,6 +869,14 @@ export class TreeRuntime {
   // Direct callers plan all goals synchronously. The background worker
   // passes a cursor to bound each turn and preserve the initial order.
   planScan(batch = { offset: 0, size: Infinity }) {
+    if (this.episodes) {
+      if (!this.episodeWorker) {
+        this.episodeWorker = this.episodes.drain()
+          .catch(error => { if (!this.closed) this.diagnostic('episode_worker',error); })
+          .finally(() => { this.episodeWorker = null; });
+      }
+      return false;
+    }
     if (!batch.ids) {
       this.learning.planCorrections((error, detail) => { if (!busy.has(error.code)) this.diagnostic('learning_checkpoint', error, detail); });
       const nodes = this.repo.list('tree_nodes', row => !row.deleted && row.lastOwnTurnAt);
@@ -864,14 +936,21 @@ export class TreeRuntime {
     queueMicrotask(() => { this.scanPending = false; void this.scan().then(progress => { if (progress) this.kick(); }).catch(error => { if (!this.closed) this.diagnostic('worker_scan', error); }); });
   }
   async idle() {
-    for (;;) { await Promise.all([...this.settlements.values()]); const progress = await this.scan(); await Promise.all([...this.workers.values()]); if (!progress && !this.workers.size && !this.scanPending) return; }
+    for (;;) { await Promise.all([...this.settlements.values()]); const progress = await this.scan(); await this.episodeWorker; await Promise.all([...this.workers.values()]); if (!progress && !this.workers.size && !this.scanPending) return; }
   }
-  start() { this.timer = setInterval(() => this.kick(), 60000); this.timer.unref(); }
-  async close() { this.closed = true; clearInterval(this.timer); this.shutdown.abort(); for (const id of this.mainAdmissions.keys()) this.releaseMain(id); await this.owner.close(); await Promise.allSettled([...this.settlements.values(), ...this.workers.values(), this.scanPromise]); }
+  scheduleIdle() {
+    clearTimeout(this.idleTimer);
+    const s = this.episodes?.state;
+    if (!s || s.idleSince === null || s.done === s.epoch || this.closed) return;
+    this.idleTimer = setTimeout(() => this.kick(),Math.max(0,s.idleSince + 600000 - this.episodes.now()));
+    this.idleTimer.unref();
+  }
+  start() { this.scheduleIdle(); this.timer = setInterval(() => this.kick(), 60000); this.timer.unref(); }
+  async close() { this.closed = true; clearInterval(this.timer); clearTimeout(this.idleTimer); this.shutdown.abort(); for (const id of this.mainAdmissions.keys()) this.releaseMain(id); await this.owner.close(); await Promise.allSettled([...this.settlements.values(), ...this.workers.values(), this.scanPromise, this.episodeWorker]); }
 }
 
 /** Explicit separate namespace; the legacy bridge/writers are never provided. */
-export async function installTreeRuntime(ctx, config, { legacyFilename } = {}) {
+export async function installTreeRuntime(ctx, config, { legacyFilename, episodePolicy } = {}) {
   // The business plugin starts before filesystem/working-directory providers.
   // Runtime capabilities resolve from the native root at operation time, as in
   // the existing bridge; they are checked before admitting any operation.
@@ -996,7 +1075,7 @@ export async function installTreeRuntime(ctx, config, { legacyFilename } = {}) {
       const bytes = await fs.readBytes(target, signal, maxBytes);
       return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     };
-    runtime = timing.step('create-runtime', () => new TreeRuntime({ repository: repo, host, createUserMessage, defineTool, modelConfig, nativeModels, learningExamplesAndAnswerReview, answerReviewModel, answerReviewCatalog, readReviewDocument,
+    runtime = timing.step('create-runtime', () => new TreeRuntime({ repository: repo, episodePolicy, host, createUserMessage, defineTool, modelConfig, nativeModels, learningExamplesAndAnswerReview, answerReviewModel, answerReviewCatalog, readReviewDocument,
       followConversationModel: config.followConversationModel === true, ledgerLookup: id => nativeModels ? nativeRecords?.get(id) : ledger.get(id), artifacts, resourcesFor: resourceFor, tokenCounter,
       createWriterOptions: job => ({ workspaceIO: resourceFor(job.modelConfig.cwd).io, runtimeRoot, protectedRoots }),
       browserScope: context => ctx.sessions.get(context.sessionId) ? { nodeIds: repo.list('tree_nodes', n => !n.deleted).map(n => n.id) } : null }));

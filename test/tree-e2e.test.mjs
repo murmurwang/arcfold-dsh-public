@@ -32,7 +32,7 @@ const answer = ({ role, input }) => {
 test('E01 owner can remove a duplicate target and move the turn back through actual UI commands', async t => {
   let calls = 0;
   const f = await integratedFixture(t, row => {
-    if (row.role === 'attribution') return { actions: [{ action: 'create', name: calls++ ? '误建的步骤' : '原目标' }], statusChanges: [] };
+    if (row.role === 'attribution') return { actions: [{ action: 'create', selected: true, name: calls++ ? '误建的步骤' : '原目标' }], statusChanges: [] };
     return answer(row);
   });
   // This test exercises UI recovery rather than the separate 12-second
@@ -60,9 +60,9 @@ test('a deleted target in a mixed old scope does not hide surviving leave hooks 
   const f = await integratedFixture(t, row => {
     if (row.role !== 'attribution') return answer(row);
     calls++;
-    if (calls === 1) return { actions: [{ action: 'create', name: '原目标' }], statusChanges: [] };
-    if (calls === 2) return { actions: [{ action: 'continue', nodeId: target }, { action: 'create', name: '误建目标' }], statusChanges: [] };
-    return { actions: [{ action: 'create', name: '下一个目标' }], statusChanges: [] };
+    if (calls === 1) return { actions: [{ action: 'create', selected: true, name: '原目标' }], statusChanges: [] };
+    if (calls === 2) return { actions: [{ action: 'continue', nodeId: target }, { action: 'create', selected: true, name: '误建目标' }], statusChanges: [] };
+    return { actions: [{ action: 'create', selected: true, name: '下一个目标' }], statusChanges: [] };
   });
   f.runtime.attribution.timers = { setTimeout: fn => setTimeout(fn, 30000), clearTimeout };
   const agent = await f.main('e01-mixed-scope-test');
@@ -83,7 +83,7 @@ test('B7 corrected mixed-source item reaches a bounded recheck owner', async t =
     if (row.role === 'attribution') {
       const label = row.input.sources.filter(s => s.origin === 'user').at(-1).text.match(/目标([AB])/)[1];
       const node = native.repo.list('tree_nodes', n => n.name === '目标' + label)[0];
-      return { actions: [node ? { action: 'switch', nodeId: node.id } : { action: 'create_child', parentId: native.repo.rootId(), name: '目标' + label }], statusChanges: [] };
+      return { actions: [node ? { action: 'switch', nodeId: node.id } : { action: 'create_child', selected: true, parentId: native.repo.rootId(), name: '目标' + label }], statusChanges: [] };
     }
     if (row.role === 'verification' && row.input.sourceRecheck) {
       const target = row.input.knownItems[0], sourceIds = row.input.sources.map(s => s.id);
@@ -341,7 +341,7 @@ test('B7 E01/E05 thirty logical turns, three goals, two native sessions and real
     if (row.role === 'attribution') {
       const label = row.input.sources.filter(s => s.origin === 'user').at(-1).text.match(/事项([ABC])/)[1];
       const node = native.repo.list('tree_nodes', n => n.name === '事项' + label)[0];
-      return { actions: [node ? { action: 'switch', nodeId: node.id } : { action: 'create_child', parentId: native.repo.rootId(), name: '事项' + label }], statusChanges: [] };
+      return { actions: [node ? { action: 'switch', nodeId: node.id } : { action: 'create_child', selected: true, parentId: native.repo.rootId(), name: '事项' + label }], statusChanges: [] };
     }
     if (row.role === 'learning') {
       const nodeId = row.input.scope.nodeId, label = native.repo.get('tree_nodes', nodeId).name.at(-1);
@@ -353,7 +353,7 @@ test('B7 E01/E05 thirty logical turns, three goals, two native sessions and real
     if (row.role === 'verification') return emptyVerification();
     if (row.role === 'consolidation') return row.input.outputProtocol === INDUCTION_PROTOCOL ? inductionResult(row.input) : summary();
     return '已收到这条合成信息。';
-  });
+  }, { historicalScheduler: true });
   const first = await f.main('scope-main-one'), second = await f.main('scope-main-two');
   const rootId = f.repo.rootId(), retiredDirective = '合成旧补充指令哨兵';
   const opening = await f.turn(first, '事项A：我纠正之前的要求，合成材料' + '原文保留。'.repeat(80));
