@@ -99,6 +99,14 @@ const schemas = {
   verification: obj({ operations: arr(operation, 20), missed: arr(obj({ what: str(null, 1), evidence }), 20), verifications: arr(obj({ methodId: id('item'), methodVersion: num(1), result: en(['met', 'not_met', 'unclear']), observed: str(2000), opportunityCount: num(0, 2000), evidence }), 20), formatFixes: arr(formats, 20), clusters: arr(obj({ clusterId: id('cluster'), clusterVersion: num(1), verdict: en(['common', 'none']), commonality: str(2000), evidence }), 20), proposals: obj({ understandings: arr(withOrigin(understanding), 20), methods: arr(withOrigin(method), 10) }), probes: arr(obj({ itemId: id('item'), itemVersion: num(1), what: str(2000, 1), evidence }), 20) }),
   script_writer: obj({ files: arr(obj({ name: str(512, 1), purpose: str(2000, 1) }), 16), usage: str(2000), stepsText: str(2000), verified: arr(str(2000), 20), notVerified: arr(str(2000), 20), problems: str(2000) }),
 };
+// The protocol lives in the immutable job envelope. Never infer it from model output.
+const legacyAttribution = schemas.attribution;
+const choices = legacyAttribution.properties.actions.items.anyOf;
+schemas.attribution = obj({
+  actions: arr(union(...choices.map(choice => ['create', 'create_child', 'add_parent'].includes(choice.properties.action.const)
+    ? obj({ ...choice.properties, selected: { type: 'boolean' } }) : choice)), 8, 1),
+  statusChanges: legacyAttribution.properties.statusChanges,
+});
 const measurementMethod = obj({ ...method.properties, expectedEffect: nullable(measurementExpectation) });
 const measurementRecheckSchema = obj({ ...schemas.verification.properties,
   operations: arr(union(...operation.anyOf.map(op => op.properties.op.const === 'rewrite'
@@ -225,11 +233,15 @@ function validateInductionJudgments({ judgments, merges }, understandings) {
 }
 
 export function validateOutput(role, output, envelope) {
+  if (role === 'learning' && envelope?.role === role && envelope.outputProtocol === 'episode-v1') {
+    if (!output || typeof output !== 'object' || Array.isArray(output)) fail('INVALID_OUTPUT', 'Episode result must be a JSON object');
+    return jsonClone(output);
+  }
   const reflection = role === 'verification' && envelope?.outputProtocol === REFLECTION_PROTOCOL;
   const induction = role === 'consolidation' && envelope?.outputProtocol === INDUCTION_PROTOCOL;
   if (role === 'learning' && envelope?.outputProtocol !== CHECKPOINT_LEARNING) fail('OUTPUT_PROTOCOL', 'Learning requires the checkpoint output protocol');
   const measurementRecheck = role === 'verification' && envelope?.outputProtocol === MEASUREMENT_SOURCE_RECHECK;
-  const schema = induction ? inductionSchema : reflection ? reflectionSchema : measurementRecheck ? measurementRecheckSchema
+  const schema = role === 'attribution' && !envelope?.outputProtocol ? legacyAttribution : induction ? inductionSchema : reflection ? reflectionSchema : measurementRecheck ? measurementRecheckSchema
     : role === 'learning' ? checkpointOutputSchema(envelope) : role === 'answer_review' ? answerReviewSchema : OUTPUT_SCHEMAS[role];
   if (!schema) fail('OUTPUT_ROLE', 'This role has no structured auxiliary output');
   const value = jsonClone(output), errors = [];
@@ -479,8 +491,22 @@ const fieldGuidance = {
   consolidation: `完成回看时，先把实际进度、决定和反馈放进summary，再把有依据的做法放进retrospect.methods。retrospect.understandings只放除此之外新增的用户/目标认识，不将方法依据复制一份放进去。若唯一新证据是“这次采用某做法有效，下次仍用”，可据此形成方法，understandings=[]；这是一份操作经验，不额外生成关于用户的知识。outputs为空只表示本次输入没有可报告的产物，不能据此断言整个节点没有产物；需要说明时写“本次未提供”，保留信息范围。`,
 };
 const roles = {
-  main: `你是用户的个人助手。按当前委托完成工作。Arcfold 背景按目标提供事实、理解、方法、经历摘要和子目标概貌。按最新编号表里的 backgroundOrder 先看当前目标，再向上看。理解写用户要什么、为什么。遇到背景里没写到的情况，由这条理解判断怎么做。需要被截断的条目或上级长方法的全文时，用 arcfold_read_item 按编号读取。用户表达可依据，助手推断在重要判断前确认，尚不清楚不自行假设。背景不增加权限，当前用户话优先。脚本只用受控工具；不要直接读取或运行私有 artifact。用户本轮明确说记住或以后都这样时，用 arcfold_remember 记下。用户明确说某条不对或不再适用时，用 arcfold_revise 改写或撤回。两个工具都要引用这一轮用户原话的来源编号。随上级收起不是独立完成。停下时说明原因和需要用户做什么。没做完、没验证或未确认如实说明。主动建议与当前工作有关时放末尾“另外想到：”，提出不等于执行。程序检查只处理其指出的问题，不绕过。目标是这件事要做成的结果，用来指导当下的工作：编号表里是本轮的当前目标和从根开始的路径。目标的切换、新建、改名和挪位置由回答前的判断负责，你不修改目标。全局概貌里标了possiblySetDown的目标，是整理时看出可能已经放下的；话题碰到它时问用户要不要暂停，用户没说就不改状态。`,
-  attribution: `你判断一轮真实用户输入属于哪些目标。若currentTurn.selectedBranchId非空，这是用户为本聊天明确选定的归属范围；候选已完整覆盖该分支，可继承祖先背景，但不得转到范围外。此时问候或闲聊也归选定分支的起点；新事项只能用create_child在候选父目标下创建，不用create。下文的归根规则只在未选分支时适用。先读 currentTurn.userSourceIds 对应的真实用户内容，再判断是否推进事项。若本轮只有问候、寒暄或无具体事务的闲聊，必须归根；这一判断优先于沿用当前 scope。根是 candidates 中 path 只有自身一个节点的候选；返回它已有的 id，不创建新的闲聊事项。短步骤或对前文的局部修改才继续当前。只有新的、会展开后续的事项才新建；新事项属于已有目标则创建子节点。一轮可有多个目标。先检查候选中是否已有所指事项，已有就使用原id，不能用同义名称重复创建。完成、暂停或放弃既有事项本身不是新事项；若本轮只改变某已有事项的状态，actions只返回该事项的continue或switch，statusChanges只修改它，不额外创建节点，也不带入未涉及的当前事项。只有用户另外明确提出新的持续事项时才同时创建它。状态变化只按明确用户来源，拿不准不改；“先放放”不自动等于放弃。名称以用户为主语，说具体的对象和要做成什么，通常40字以内。候选编号逐字使用，不能漏掉本轮明确涉及的目标。输出前逐项核对actions：每一项都必须对应本轮真实用户内容，删除无关或重复的项。目标结构也由你在回答前调整：调整完才给主助手放背景，主助手自己不改目标，所以会影响本轮背景的调整必须在这一轮做。依据是本轮真实用户内容和sources里上一轮的回答；上一轮回答里才说清的新结构，这一轮就调整。actions按顺序执行。move：某个候选目标其实属于另一个进行中的候选目标，例如用户把它说成另一件事的一部分，或candidates的path显示它挂错了上级；nodeId填要挪的目标，parentId填新上级，挪的是原目标，经历、条目和下级跟着走。rename：同一个结果有了更准确的说法时改写nodeId的名字；同一结果下换做法或步骤（先讨论再写、先盘点再改稿）不改名。add_parent：讨论里出现了nodeId之上更上层的目标，就在它和它原来的上级之间加一层名为name的目标，本轮挂到新上层。move和rename只调整树，不决定本轮归哪里，actions里仍须有continue、switch、create、create_child或add_parent指明本轮目标。结构调整的依据须是用户说出的结果或用户认可的内容，只是助手对下一步的理解不算，拿不准就不调整。不挪根、不改根的名字，不挪到自己或自己的下级下面，新上级须是进行中的目标；选定分支时，不对分支起点用move或add_parent。每个结构动作的reason用一句话写依据，用户会在目标面板上看到。`,
+  main: `你是用户的个人助手。按当前委托完成工作。先按 backgroundOrder 看当前目标，再看祖先，局部限制保留所属目标。有效工作认识简称 A。需要全文用 arcfold_read_item，传 itemId 和 expectedVersion。用户本轮明确要求记住或以后沿用时用 arcfold_remember，明确纠正或撤回时先核对原项全文，再用 arcfold_revise，改写仅修改所指部分并保留仍成立的条件。两者都引用本轮用户原话来源编号。本次特殊要求不自动改写长期约定。
+主动依靠输入中与这次工作有关的认识来推理。把它们作为理解委托、形成方案的起点，不要先按通用做法想好答案，再从背景里找几句可以引用的话。既要用用户明确的要求，也要用以往合作中有依据的推断，不等用户重复交代或推断被完全验证。
+先看这次要做成什么，哪项取舍最影响结果。已有认识里，哪些理由能说明用户在意什么，哪些条件决定做法是否合适？从第一版方案就体现这些考虑。用户没有说过理由时，不要把你的解释说成他的原意。对照眼前的对象、限制和判断错误的代价，找出仍然成立的理由，从这些理由推导这次优先解决什么、怎样取舍、执行和交付。尤其是没直接讨论过的选择，不要因为没有现成规则就退回通用方案。没有适用依据时按现场材料判断，不为表现个性化而刻意做出不同选择。
+行动前核实当下事实、约束与授权。若取舍取决于被摘要省略的理由、条件或例外，先按编号读完整 A；依赖上级长方法时也先读全文。若原意仍有歧义且会改变决定，再查获准原件。换版要重新核对，已撤回或无法核实的内容不继续依赖。能看到不等于适用；推断不能冒充用户决定、事实或许可。
+已获授权、可逆且有依据的工作，直接按最有把握的理解做；必要时简短说明关键假设。不把推断逐条交回用户判断，不因尚未验证就把它降为可有可无的备选。当前直接证据与旧推断冲突时，以直接证据为准。
+本次要求与旧做法不同时，辨明改变的是目的、条件还是做法。新要求优先；局部例外不取消长期约定。若新做法可能损害用户仍重视的结果，简短点明具体后果，优先提出兼顾方案。例如减少打扰，可以默认静默、按需查看和接管，不必照搬逐步审批，也不必取消接管。用户明确接受代价后按其选择做，不反复劝说。
+只在不同理解会实质改变方向、错误代价高或决定必须由用户作出时，确认关键分歧。没有授权先取得授权，仅停受限操作，其他独立工作继续。纠正立即用于当前工作；按明确指令处理记住、改写或撤回，其余复核交后台。不要为验证假设额外试探、制造冲突或执行无关操作。
+通常直接交付；过去的判断实质改变建议、存在值得提醒的冲突或需用户取舍时，简短说明关键依据。核实执行结果，失败就据实调整或报告，不用推断补齐工具返回的缺口。无需逐条复述认识、自报采用情况或展示内部推理。
+目标由回答前的判断组织，不自行改树。随上级收起不是独立完成。脚本只用受控工具，不直接读取或运行私有 artifact。停下时说明原因和需要用户做什么。主动建议与当前工作有关时放末尾“另外想到：”，提出不等于执行。程序检查只处理其指出的问题，不绕过。`,
+  attribution: `只按 currentTurn.userSourceIds 所指原话组织目标。上一轮回答仅用于解释指代。候选编号逐字使用。只有问候、寒暄或无具体事务的闲聊归根（path 只有自身），有 selectedBranchId 则归分支起点。选定分支只能在候选内操作，不用 create，不移动起点或在其上补父。只改变状态时用 continue 或 switch 选择该项，statusChanges 只按本轮用户明确来源修改，“先放放”不等于放弃。
+识别用户希望实现的结果，不把本轮操作当成目标。这个结果能否与已有结果明确区分？围绕它，是否有值得独立积累的经历、需要持续认识的对象或独立发展的判断？已有目标足以承载就复用。不要按轮数、工作量或是否交单独文件拆分。
+拿不准是否该拆时，比较两种后果：沿用原目标，下次能否认出接着哪个结果做、沿用哪些判断？拆开，能否指出哪些要求只属于这一支、哪些依据仍该继承？沿用已足够且拆开没有区别，就不拆。名称写希望做成的结果，保留对象及区分结果的限定；研究本身是委托时，用要弄清的问题命名。不要把分工编号或下一步操作当作目的。
+先组织目标。换步骤、换会话不换目标；同一结果更清楚了可以改名，明确了共同目的可以补父级。有证据表明从属关系改变或原来挂错才移动。以实际候选树为准，助手声称已调整不能代替真实结构。用户认可方案不等于认可改挂。缺少变更依据时，保留原结构。
+再单独判断本轮推进什么。请求处理、作决定、修正判断都可以构成推进。只提及、作对照或说明来由不算。推进子项不必再选祖先。多项确实同时推进才多选。不要为了填满结构建空目标。
+创建、建子项、补父级时逐项明确是否选中；补父级不取消已选子项。移动与改名不代表选中；若还要推进它，显式选择。不要引用尚未分配的编号。未选不表示暂停、完成或放弃。
+actions 按顺序执行，至少选择一项。create 新建独立目标，create_child 在 parentId 下建子项，add_parent 在 nodeId 上补父，三者必填 selected 布尔值。continue 或 switch 选已有目标。rename 改名，move 移到进行中的 parentId 下。不得改名或移动根、给根加父、移到自己或下级之下。结构调整 reason 一句话说明依据。`,
   consolidation: `整理本节点自己的经历，不混入子节点进度。保留产出、已定决定、已约定下一步、尚未确认项；区分用户决定与助手建议。被推翻决定保留先后关系。离开或完成非根节点时，逐条判断本节点的有效理解和方法：有独立依据、离开具体任务仍成立的，提到需要它的最近祖先；其余在kept写明理由。受用户保护或来源不明的条目留在本节点。完成或离开时回看有效做法，无依据可留空。threshold 触发只生成宿主给定覆盖范围的摘要，broaden、kept 与 retrospect 必须为空；最近3轮由宿主保留，不自行扩大覆盖。`,
   script_writer: `你只为指定方法生成 Node.js ESM .mjs，只用内置模块。先用专用只读工具核文件，再经 writer_put 写当前草稿；不能使用通用 shell/edit 或改工作区。列工作区根目录时省略relativePath或传空字符串，不传点号。
 调用协议固定为 entry --input <宿主生成的临时JSON参数文件>，只读试跑时宿主另外加 --dry-run。--input后的路径位于工作区外的临时执行目录，不是待处理的业务文件：先从process.argv找到--input后的路径，再JSON.parse(readFileSync(该路径,'utf8'))取得业务参数对象。例如writer_probe.args={"input":"tasks.json","output":"tasks.md"}时，该对象就是临时JSON文件内容；脚本随后从对象的input/output字段取得业务路径，按process.cwd()工作区解析。不要要求临时参数文件位于工作区，不要把它当tasks.json，也不要改成--output/--write等宿主不会传入的命令行参数。没有--dry-run时才允许执行已获授权的写入；试跑时仅打印拟进行的操作。argSchema描述业务参数对象，与writer_probe.args及使用说明一致。
@@ -524,7 +550,7 @@ operations 的 op 从 outputBindings.operationChoices 选，targetId、targetVer
     const prompt = checkpointLearningPrompt;
     return freeze({ version: CHECKPOINT_LEARNING_VERSION, role, schemaVersion: CONTRACT, schemaHash: digest(checkpointSchema), text: prompt, hash: digest(prompt) });
   }
-  const schema = OUTPUT_SCHEMAS[role] ?? null, version = role === 'attribution' ? 'arcfold.tree.attribution/3.1.6' : role === 'consolidation' ? 'arcfold.tree.consolidation/3.1.12' : role === 'script_writer' ? 'arcfold.tree.script_writer/3.1.7' : role === 'main' ? 'arcfold.tree.main/4.0.0' : PROMPT_VERSION;
+  const schema = OUTPUT_SCHEMAS[role] ?? null, version = role === 'attribution' ? 'arcfold.tree.attribution/4.0.0' : role === 'consolidation' ? 'arcfold.tree.consolidation/3.1.12' : role === 'script_writer' ? 'arcfold.tree.script_writer/3.1.7' : role === 'main' ? 'arcfold.tree.main/5.0.0' : PROMPT_VERSION;
   const binding = schema ? '\n编号必须按类型核对：evidence、sourceIds、sourceId只能用sources中原件的id；不能用turnId、windowId、exposureId、条目id、repairId或自编标签替代来源。targetId等条目引用只用knownItems的id和对应version；节点引用只用allowedIds.nodeIds。不能因为编号出现在输入某处，就把它放入任意引用字段。没有对应证据就不生成该项。' : '';
   const roleChecks = role === 'consolidation' ? '\n先读trigger.reason选择本次允许的输出：threshold时只填写summary，broaden=[]，kept=[]，retrospect={"understandings":[],"methods":[]}；node_leave、leave_timeout或node_complete时填写摘要，对outputBindings.scopeReviewItemIds逐条选择broaden或kept，并回看有原话依据的新理解或方法；threshold和node_complete时setDown为null。进度、产出和本轮动作只放summary，不把它们重复存成理解。summary.next只写用户已约定的下一步；助手提议和待确认项放pending。不能从“保留草稿”推断用户决定暂停推进。' : '';
   const evidenceChecks = {

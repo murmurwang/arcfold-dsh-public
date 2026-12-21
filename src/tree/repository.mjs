@@ -277,6 +277,7 @@ export class TreeRepository {
     this.#db.prepare('INSERT INTO records VALUES (?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET revision=excluded.revision,updated_at=excluded.updated_at,body=excluded.body')
       .run(kind, saved.id, saved.revision, saved.createdAt, saved.updatedAt, body);
     this.#writeVersion++;
+    if (kind === 'tree_nodes' || kind === 'tree_items') this.#recordChange(kind, old, saved);
     const cache = this.#lightCaches.get(kind);
     if (cache) {
       const omit = LIGHT_OMIT[kind] ?? [], parsed = JSON.parse(body);
@@ -297,6 +298,37 @@ export class TreeRepository {
     const key = recordKey(kind, saved.id), previous = this.#changes.get(key);
     this.#changes.set(key, { kind, id: saved.id, before: previous?.before ?? old?.revision ?? 0, after: saved.revision });
     return saved;
+  }
+  cognitionChanges(cursor) {
+    integer(cursor, 'cursor', 0);
+    return this.#db.prepare("SELECT body FROM records WHERE kind='tree_cognition_changes' AND id>? ORDER BY id")
+      .all(String(cursor).padStart(16,'0')).map(row => JSON.parse(row.body));
+  }
+  #recordChange(kind, old, row) {
+    const node = kind === 'tree_nodes';
+    // The system root is created before tree_meta. A rename of an independent
+    // goal matters, but status, activity, evidence and summary writes do not.
+    if (node && row.parentId === null) return;
+    const fields = node ? ['name', 'parentId', 'deleted'] : ['nodeId', 'activeVersion', 'lifecycle', 'stale'];
+    if (old && fields.every(k => old[k] === row[k])) return;
+    if (!node && old?.lifecycle !== 'active' && row.lifecycle !== 'active') return;
+    const rootOf = value => {
+      if (!value || value.deleted) return null;
+      const parent = node ? value.parentId : value.nodeId;
+      if (!parent || this.get('tree_nodes', parent)?.deleted) return null;
+      const path = this.ancestors(parent);
+      return path[1]?.id ?? (node ? value.id : parent);
+    };
+    const roots = new Set([rootOf(old), rootOf(row)]);
+    const cause = !node && row.cognitionCause?.revision === row.revision ? row.cognitionCause : null;
+    for (const rootId of roots) {
+      if (!rootId) continue;
+      const last = this.#db.prepare("SELECT id FROM records WHERE kind='tree_cognition_changes' ORDER BY id DESC LIMIT 1").get();
+      const seq = Number(last?.id ?? 0) + 1;
+      this.save('tree_cognition_changes', { id: String(seq).padStart(16, '0'), seq, rootId,
+        nodeId: node ? row.id : row.nodeId, itemId: node ? null : row.id, version: node ? row.revision : row.activeVersion,
+        origin: cause?.purpose ?? (node ? 'structure' : 'direct'), cutoff: cause?.cutoff ?? null });
+    }
   }
   requireExpected(command, kind, id) {
     if (!Object.hasOwn(command.expected, recordKey(kind, id))) fail('EXPECTED_REQUIRED', 'A current version is required for this command');

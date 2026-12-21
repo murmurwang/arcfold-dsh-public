@@ -66,7 +66,7 @@ export function movedLearning(job) {
 }
 const priority = { attribution: 0, script_writer: 1, learning: 2, consolidation: 3, verification: 4, main: 0 };
 const triggers = {
-  main: ['user_turn'], attribution: ['human_input'], learning: ['learning_checkpoint'],
+  main: ['user_turn'], attribution: ['human_input'], learning: ['learning_checkpoint', 'episode'],
   consolidation: ['threshold', 'induction', 'leave_timeout', 'node_complete'], verification: ['signal_reflection', 'assignment_correction', 'window'],
   script_writer: ['explicit_script_request', 'learned_script_request'], answer_review: ['final_answer'],
 };
@@ -95,13 +95,16 @@ export class TreeJobs {
   #replace(job, updates) { return this.repo.save('tree_jobs', { ...job, ...updates }, job.revision); }
   assertCurrent(job) {
     if (retiredJob(job)) fail('JOB_STALE', 'This background job is no longer supported');
-    if (job.role === 'learning' && job.input?.outputProtocol !== CHECKPOINT_LEARNING)
+    if (job.input?.outputProtocol === 'episode-v1') {
+      if (job.role !== 'learning' || job.trigger.kind !== 'episode' || this.assertEpisode?.(job) !== true)
+        fail('JOB_STALE', 'Episode permission or version changed');
+    } else if (job.role === 'learning' && job.input?.outputProtocol !== CHECKPOINT_LEARNING)
       fail('JOB_STALE', 'Legacy learning output is retained for review after upgrading');
     if (job.role === 'answer_review' && job.input.scope.treeRevision !== this.repo.meta().treeRevision)
       fail('JOB_STALE', 'Answer review scope changed');
     if (job.invalidated || ['stale', 'cancelled'].includes(job.status)) fail('JOB_STALE', 'Job scope was invalidated');
     for (const [key, revision] of Object.entries(job.inputRevisionSet)) { const index = key.indexOf(':'); if (index < 1 || this.repo.get(key.slice(0, index), key.slice(index + 1))?.revision !== revision) fail('JOB_STALE', 'A frozen input revision changed'); }
-    if (job.role === 'learning') {
+    if (job.role === 'learning' && job.trigger.kind !== 'episode') {
       const [nodeId] = job.nodeIds, node = this.repo.get('tree_nodes', nodeId), checkpoint = job.input.checkpoint;
       if (!node || node.deleted || (node.learnedThroughTurnId ?? null) !== checkpoint.base ||
           (node.currentSummaryId ?? null) !== checkpoint.summaryId ||
@@ -132,7 +135,12 @@ export class TreeJobs {
     if (!trigger || !triggers[role].includes(trigger.kind)) fail('JOB_TRIGGER', 'Role requires an explicit host trigger');
     if (['main', 'attribution', 'learning'].includes(role) && !['main', 'user', 'program'].includes(trigger.producerRole)) fail('RECURSIVE_JOB', 'Auxiliary events cannot recursively schedule user learning');
     if (['main', 'attribution'].includes(role) && trigger.origin !== 'user') fail('PROGRAM_NOT_USER', 'Only real human input starts a logical user turn');
-    if (role === 'learning') {
+    const episode = role === 'learning' && trigger.kind === 'episode';
+    if (episode) {
+      if (trigger.producerRole !== 'program' || input.outputProtocol !== 'episode-v1' ||
+          !input.payload || !input.instructions?.trim() || !trigger.taskId)
+        fail('JOB_TRIGGER', 'Only a frozen program batch may request episode processing');
+    } else if (role === 'learning') {
       if (trigger.producerRole !== 'program' || input.outputProtocol !== CHECKPOINT_LEARNING || !input.turns?.length)
         fail('JOB_TRIGGER', 'A learning checkpoint needs its frozen host batch');
       oneOf(trigger.reason, ['node_leave', 'leave_timeout', 'node_complete', 'compaction', 'turn_count', 'assignment_correction'], 'checkpoint reason');
@@ -159,10 +167,12 @@ export class TreeJobs {
         fail('JOB_TRIGGER', 'Answer review requires its live main turn');
     }
     if (role === 'learning' && nodeIds.length !== 1) fail('JOB_SCOPE', 'Each learning job belongs to one node');
-    const id = digest(['model_job', role, key]), prompt = compilePrompt(role, input.outputProtocol, { learningExamples: Boolean(input.learningExamples) }), modelConfig = freezeModelConfig(role, config);
+    const id = digest(['model_job', role, key]), prompt = episode
+      ? { version: 'episode-v1', text: input.instructions, hash: digest(input.instructions) }
+      : compilePrompt(role, input.outputProtocol, { learningExamples: Boolean(input.learningExamples) }), modelConfig = freezeModelConfig(role, config);
     const envelope = { ...jsonClone(input), inputVersion: CONTRACT, role, jobId: id, trigger: jsonClone(trigger) };
     if (canonicalJson(envelope.scope?.nodeIds) !== canonicalJson(nodeIds) || !Array.isArray(envelope.sources) || !Array.isArray(envelope.knownItems) || !envelope.allowedIds) fail('INPUT_CONTRACT', 'A complete frozen scope and reference envelope is required');
-    if (['learning', 'consolidation', 'verification'].includes(role)) envelope.outputBindings = outputBindings(envelope);
+    if (!episode && ['learning', 'consolidation', 'verification'].includes(role)) envelope.outputBindings = outputBindings(envelope);
     for (const nodeId of nodeIds) { const node = this.repo.get('tree_nodes', nodeId); if (!node || node.deleted) fail('JOB_SCOPE', 'Unknown scope node'); }
     const inputHash = digest(envelope), inputRevisionSet = jsonClone(revisionSet), specification = { role, key, nodeIds, inputHash, inputRevisionSet, modelConfig, promptHash: prompt.hash };
     const specificationHash = digest(specification), existing = this.repo.get('tree_jobs', id);

@@ -51,6 +51,7 @@ function walk(value, modelProjection = true) {
 
 /** Deterministic model-facing view of a frozen auxiliary job input. */
 export function modelView(input) {
+  if (input.role === 'learning' && input.outputProtocol === 'episode-v1') return { ...input.payload, role:input.role, jobId:input.jobId, outputProtocol:input.outputProtocol };
   if (input.role === 'answer_review') return { ...pick(input, ['role', 'jobId']), ...input.review };
   if (input.role === 'learning' && input.outputProtocol === CHECKPOINT_LEARNING) {
     return walk({ ...pick(input, ['role', 'jobId', 'outputProtocol', 'catalog', 'summary', 'episode', 'signalTypes', 'earlierSignalSources']),

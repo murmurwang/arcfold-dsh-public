@@ -530,12 +530,12 @@ test('the native 0.8.1 compaction prompt and output path stay separate', () => {
   assert.deepEqual(validateOutput('consolidation', inductionResult(input), input), inductionResult(input));
 });
 
-test('native departure runs checkpoint learning, its signal reflection, then induction', async t => {
+test('historical scheduler compatibility: native departure runs checkpoint learning, its signal reflection, then induction', async t => {
   const f = await integratedFixture(t, ({ role, input }, { repo }) => {
     if (role === 'attribution') {
       const name = input.sources.find(source => source.role === 'user').text.split('：')[0];
       const node = repo.list('tree_nodes', row => row.name === name)[0];
-      return { actions: [node ? { action: 'switch', nodeId: node.id } : { action: 'create', name }], statusChanges: [] };
+      return { actions: [node ? { action: 'switch', nodeId: node.id } : { action: 'create', name, selected: true }], statusChanges: [] };
     }
     if (role === 'learning') return checkpointResult({ signals: input.turns.map(turn =>
       ({ type: 'intent_missed', turnId: turn.turnId, sourceId: turn.sources.find(source => source.role === 'user').id, subject: { kind: 'goal', id: input.scope.nodeId } })) });
@@ -544,7 +544,7 @@ test('native departure runs checkpoint learning, its signal reflection, then ind
     };
     if (input?.outputProtocol === INDUCTION_PROTOCOL) return inductionResult(input);
     return '合成答复。';
-  }, { requestTimeoutMs: 15000 });
+  }, { historicalScheduler: true, requestTimeoutMs: 15000 });
   f.runtime.attribution.timers = { setTimeout: callback => setTimeout(callback, 30000), clearTimeout };
   const chat = await f.main('learn-reflect-induct');
   const first = await f.turn(chat, '甲：这句意思读错了。');

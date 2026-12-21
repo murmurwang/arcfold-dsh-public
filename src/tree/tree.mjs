@@ -75,9 +75,14 @@ export class TreeService extends DomainService {
           if (input.failure) fail('ATTRIBUTION_FAILED', text(input.failure, 'failure', 2000));
           array(input.actions, 'actions', 8); if (!input.actions.length) fail('INVALID_FIELD', 'An attribution action is required', 400);
           let selected = [];
+          const explicit = this.context().explicitSelection === true;
           for (const action of input.actions) {
             oneOf(action.action, ['continue', 'switch', 'create', 'create_child', 'move', 'rename', 'add_parent'], 'action');
-            let target;
+            let target, choose = true;
+            if (explicit && ['create', 'create_child', 'add_parent'].includes(action.action)) {
+              if (typeof action.selected !== 'boolean') fail('INVALID_FIELD', 'Creation requires selected');
+              choose = action.selected;
+            }
             if (['continue', 'switch'].includes(action.action)) { shape(action, ['action', 'nodeId']); this.candidate(action.nodeId); target = this.node(action.nodeId).id; }
             else if (action.action === 'move') {
               // The goal keeps its id, name, items, summaries and children; only
@@ -103,23 +108,21 @@ export class TreeService extends DomainService {
               // this turn's learning settles, and its one line is hidden until then.
               this.replace('tree_nodes', node, { name: action.name, nameOrigin: 'model', summaryNameStale: true }); continue;
             } else if (action.action === 'add_parent') {
-              // A new goal between the goal and its old parent; the turn moves to
-              // the new goal, as the goal stays below it.
-              shape(action, ['action', 'nodeId', 'name', 'reason']); text(action.name, 'name', 80); text(action.reason, 'reason', 200);
+              shape(action, ['action', 'nodeId', 'name', 'reason'], explicit ? ['selected'] : []); text(action.name, 'name', 80); text(action.reason, 'reason', 200);
               this.candidate(action.nodeId); const node = this.node(action.nodeId);
               if (node.id === this.repo.rootId()) fail('ROOT_INVARIANT', 'The root goal has no parent');
               target = randomUUID(); this.repo.save('tree_nodes', { id: target, parentId: node.parentId, name: action.name, status: 'active', statusOrigin: 'model', sourceRefs: userRefs, lastOwnTurnAt: null, lastSummaryWatermark: null }); createdNodeIds.push(target);
               this.replace('tree_nodes', this.node(node.id), { parentId: target }); moved.push(node.id);
-              selected = selected.filter(id => id !== node.id);
+              if (!explicit) selected = selected.filter(id => id !== node.id);
               goalChanges.push({ op: 'add_parent', nodeId: target, childId: node.id, name: action.name, reason: action.reason });
             }
             else {
-              shape(action, action.action === 'create' ? ['action', 'name'] : ['action', 'parentId', 'name']); text(action.name, 'name', 80);
+              shape(action, action.action === 'create' ? ['action', 'name'] : ['action', 'parentId', 'name'], explicit ? ['selected'] : []); text(action.name, 'name', 80);
               const parentId = action.action === 'create' ? this.repo.rootId() : this.node(action.parentId).id;
               this.candidate(parentId);
               target = randomUUID(); this.repo.save('tree_nodes', { id: target, parentId, name: action.name, status: 'active', statusOrigin: actor.kind === 'user' ? 'user' : 'model', sourceRefs: userRefs, lastOwnTurnAt: null, lastSummaryWatermark: null }); createdNodeIds.push(target);
             }
-            this.#reactivate(target); selected.push(target);
+            if (choose) { this.#reactivate(target); selected.push(target); }
           }
           for (const change of array(input.statusChanges, 'statusChanges', 8)) {
             shape(change, ['nodeId', 'status', 'sourceRefs']); oneOf(change.status, ['paused', 'completed', 'abandoned'], 'status'); this.refs(change.sourceRefs, { user: true });
@@ -135,10 +138,21 @@ export class TreeService extends DomainService {
         if (!['ATTRIBUTION_FAILED', 'INVALID_SHAPE', 'INVALID_FIELD', 'NODE_NOT_FOUND', 'ROOT_INVARIANT', 'INVALID_SOURCE', 'SOURCE_CHANGED', 'USER_SOURCE_REQUIRED', 'TREE_CYCLE', 'USER_PROTECTED'].includes(error.code)) throw error;
         fallback = { code: error.code, reason: error.message, visible: true }; createdNodeIds = []; goalChanges = []; moved = []; relocated = [];
         const prior = this.repo.list('tree_turns', t => t.sessionId === input.sessionId && t.nativeTurn < input.nativeTurn).sort((a, b) => b.nativeTurn - a.nativeTurn)[0];
-        nodeIds = (prior?.nodeIds ?? []).filter(id => { const n = this.repo.get('tree_nodes', id); return n && !n.deleted; });
-        if (!nodeIds.length) nodeIds = [this.repo.rootId()];
+        const { fallbackCandidates, candidateNodeIds, branchId } = this.context();
+        const allowed = fallbackCandidates ?? candidateNodeIds;
+        const valid = id => {
+          const node = this.repo.get('tree_nodes', id);
+          return node && !node.deleted && (!allowed || allowed.includes(id));
+        };
+        const previous = prior?.nodeIds ?? [];
+        nodeIds = previous.length && previous.every(valid) ? previous : [branchId ?? this.repo.rootId()];
+        if (!nodeIds.every(valid)) fail('ATTRIBUTION_RANGE', 'No valid fallback in the current candidate range');
       }
-      const turn = this.repo.save('tree_turns', { id, sessionId: input.sessionId, nativeTurn: input.nativeTurn, logicalTurnId, userSourceRefs: userRefs, sourceRefs: refs, nodeIds, createdNodeIds, ...(goalChanges.length ? { goalChanges } : {}), assignmentRevision: 1, status: 'open', startedAt: this.repo.now(), attributionRunId: input.attributionRunId ?? null, fallback });
+      const ancestorPaths = nodeIds.map(id => this.repo.ancestors(id).map(n => n.id));
+      const directCompletions = fallback ? [] : [...new Set(input.statusChanges.filter(c => c.status === 'completed')
+        .map(c => c.nodeId).filter(id => this.node(id).status === 'completed' && this.node(id).statusOrigin !== 'cascade'))];
+      const unselectedCreations = createdNodeIds.filter(id => !nodeIds.includes(id)).map(id => ({ id, revision: this.node(id).revision }));
+      const turn = this.repo.save('tree_turns', { id, ancestorPaths, directCompletions, unselectedCreations, sessionId: input.sessionId, nativeTurn: input.nativeTurn, logicalTurnId, userSourceRefs: userRefs, sourceRefs: refs, nodeIds, createdNodeIds, ...(goalChanges.length ? { goalChanges } : {}), assignmentRevision: 1, status: 'open', startedAt: this.repo.now(), attributionRunId: input.attributionRunId ?? null, fallback });
       for (const nodeId of nodeIds) {
         this.repo.save('tree_links', { id: digest(['link', id, 1, nodeId]), turnId: id, nodeId, assignmentRevision: 1, active: true, sourceRefs: refs });
         this.replace('tree_nodes', this.node(nodeId), { lastOwnTurnAt: turn.startedAt });
@@ -252,6 +266,27 @@ export class TreeService extends DomainService {
       }
       if (reassigned || moved.length || relocated.length || created) this.#touchStructure();
       return { turnId, nodeIds, assignmentRevision, revisions: revisions.map(({ id, op, state, reason, createdNodeId }) => ({ id, op, state, ...(reason ? { reason } : {}), ...(createdNodeId ? { createdNodeId } : {}) })) };
+    });
+  }
+  undoUnselected(command) {
+    return this.repo.command('undoUnselected', command, this.actor([], true), () => {
+      shape(command.input, ['turnId', 'nodeId']);
+      const { turnId, nodeId } = command.input;
+      this.repo.requireExpected(command, 'tree_turns', turnId);
+      this.repo.requireExpected(command, 'tree_nodes', nodeId);
+      const turn = this.repo.get('tree_turns', turnId), node = this.node(nodeId);
+      const original = turn?.unselectedCreations?.find(row => row.id === nodeId);
+      if (!original || original.revision !== node.revision || !turn.createdNodeIds.includes(nodeId) ||
+          turn.nodeIds.includes(nodeId) || turn.goalChanges?.some(c => c.op === 'add_parent' && c.nodeId === nodeId) ||
+          node.lastOwnTurnAt || node.currentSummaryId ||
+          this.repo.list('tree_nodes', n => n.parentId === nodeId).length ||
+          this.repo.list('tree_links', l => l.nodeId === nodeId).length ||
+          this.repo.list('tree_items', i => i.nodeId === nodeId).length ||
+          Object.values(this.repo.meta().attributionSelections ?? {}).some(s => s.nodeId === nodeId))
+        fail('NEED_ASSIGNMENT_CORRECTION', '目标已使用或发生结构变化，请单独纠正目标结构。');
+      this.replace('tree_nodes', node, { deleted: true, deletionReason: 'undo_unselected_creation' });
+      this.#touchStructure();
+      return { turnId, nodeIds: turn.nodeIds, removed: [nodeId], jobs: [] };
     });
   }
   correctAssignment(command) {

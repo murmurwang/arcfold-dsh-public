@@ -13,7 +13,7 @@ export function liveBasis(repo, model, seen = new Set()) {
     if (seen.has(itemId)) continue;
     seen.add(itemId);
     const prior = repo.get('tree_item_versions', versionKey(itemId, version));
-    if (!prior || !liveBasis(repo, prior.model, seen)) return false;
+    if (!prior || !liveBasis(repo, prior.model, seen) || !liveBasis(repo, prior.cognitionBasis, seen)) return false;
   }
   return true;
 }

@@ -1,4 +1,5 @@
 import { canonicalJson, digest, fail, jsonClone } from './contracts.mjs';
+import { workView } from './cognition.mjs';
 import { DomainService } from './tree.mjs';
 import { TREE_CONTEXT_SOURCE, assertOwnedCompaction } from './host-context.mjs';
 
@@ -8,7 +9,7 @@ const versionId = (id, version) => digest(['item_version', id, version]);
 const retired = 'arcfold/tree-context-retired';
 // Earlier layers can still carry uncapped items or summary decisions. Refresh
 // them once on resume, using the same full/delta projection.
-const layerFormat = 'lines-v2';
+const layerFormat = 'lines-v3';
 const layerInstruction = '同一编号以最后一行为准；标为撤回的不再适用。';
 const itemBodyLimit = 600;
 const statusNames = { active: '进行中', paused: '已暂停', completed: '已完成', abandoned: '已放弃' };
@@ -20,7 +21,7 @@ const labelled = (label, value) => value ? label + ' ' + value : '';
 const changesHeading = id => id + ' 目标背景更新';
 export const backgroundTextBytes = texts => texts.reduce((size, text) => size + Buffer.byteLength(text), 0);
 
-function selectItem({ item, version, method, previous }, own) {
+function selectItem({ item, version, method }, own) {
   const type = { fact: '事实', understanding: '理解', method: '方法' }[item.kind];
   const ownLong = Boolean(own && method?.long);
   let parts;
@@ -32,12 +33,14 @@ function selectItem({ item, version, method, previous }, own) {
     if (!long || ownLong) parts.push(labelled('何时用', short?.situation), labelled('怎样做', short?.action),
       labelled('依据', short?.basis), labelled('何时不用', short?.notApplicable));
   } else {
-    parts = [version.content, sourceNames[version.sourceKind], validationNames[item.validation],
-      labelled('前一版', previous?.content), labelled('发展依据', previous?.basis)];
+    parts = [version.content, labelled('依据', version.basis)];
   }
-  const body = singleLine(parts.filter(Boolean).join('；')), chars = [...body], truncated = chars.length > itemBodyLimit;
-  const origin = truncated && !method ? [sourceNames[version.sourceKind], validationNames[item.validation]].join('；') + '；' : '';
-  const text = truncated ? origin + chars.slice(0, itemBodyLimit - [...origin].length).join('') + `…（已截断，使用 arcfold_read_item 读取条目 ${item.id} 全文）` : body;
+  const origin = ['版本 ' + item.activeVersion, sourceNames[version.sourceKind] ?? '来源未明', validationNames[item.validation],
+    labelled('对象', version.subject)].filter(Boolean).join('；');
+  const body = singleLine([origin, ...parts].filter(Boolean).join('；')), chars = [...body], truncated = chars.length > itemBodyLimit;
+  // A prefix may end just before an exception. Offer a handle, never a partial instruction.
+  const text = truncated ? singleLine('版本 ' + item.activeVersion + '；' + (sourceNames[version.sourceKind] ?? '来源未明') +
+    '；已截断，使用 arcfold_read_item 读取条目 ' + item.id + ' 全文后再判断') : body;
   const methodDetail = !truncated && (ownLong ? 'long' : method?.short && !method.long ? 'short' : null);
   return { id: item.id, type, text, itemVersion: item.activeVersion, bodyChars: Math.min(chars.length, itemBodyLimit),
     fullText: !truncated && (!method || Boolean(methodDetail)),
@@ -185,7 +188,10 @@ export function planTreeContext(snapshot, messages, reusable) {
     if (segment.layerRows) {
       const eligible = previous.every(m => reusable(m.source) && (segment.own || !m.source.layer?.rows?.some(row => row.ownOnly)));
       const previousLayer = eligible && readLayer(segment.nodeId, previous);
-      if (previousLayer) {
+      // Never leave a replaced, removed or newly restricted item in an earlier message.
+      const current = new Map(segment.layerRows.map(row => [row.id, row]));
+      if (previousLayer && [...previousLayer.rows.values()].every(row =>
+        row.itemVersion === undefined || (current.has(row.id) && sameRow(row, current.get(row.id))))) {
         const currentIds = new Set(segment.layerRows.map(row => row.id));
         const changes = segment.layerRows.filter(row => !sameRow(row, previousLayer.rows.get(row.id)));
         for (const id of previousLayer.rows.keys()) if (!currentIds.has(id)) changes.push({ id, text: id + ' 撤回', removed: true });
@@ -258,9 +264,21 @@ export class ContextBuilder extends DomainService {
       .map(item => this.#activeRow(item, available)).filter(Boolean)
       .sort((a, b) => nodeIds.indexOf(a.item.nodeId) - nodeIds.indexOf(b.item.nodeId) || a.item.id.localeCompare(b.item.id));
   }
+  workItems(nodeIds, resolveSource = this.resolveSource) {
+    const result = [];
+    for (const view of workView(this.repo, { nodeIds, resolveSource })) {
+      if (!nodeIds.includes(view.nodeId)) continue;
+      const item = this.repo.get('tree_items', view.id);
+      if (!item || item.activeVersion !== view.version || item.nodeId !== view.nodeId) continue;
+      const row = this.#activeRow(item, resolveSource);
+      if (!row) continue;
+      const { content, sourceKind, sourceRefs, subject } = view;
+      result.push({ item, method: row.method, version: { ...row.version, content, sourceKind, sourceRefs, subject } });
+    }
+    return result;
+  }
   readableItem(nodeIds, itemId) {
-    const item = this.repo.get('tree_items', itemId);
-    return item && nodeIds.includes(item.nodeId) && ['fact', 'understanding', 'method'].includes(item.kind) ? this.#activeRow(item) : null;
+    return this.workItems(nodeIds).find(row => row.item.id === itemId) ?? null;
   }
   #activeRow(item, available = this.resolveSource) {
     if (item.lifecycle !== 'active' || item.stale || !item.activeVersion) return null;
@@ -309,7 +327,7 @@ export class ContextBuilder extends DomainService {
     try {
       for (const { itemId, version } of itemVersions) {
         const item = this.repo.get('tree_items', itemId), row = this.repo.get('tree_item_versions', versionId(itemId, version));
-        if (item?.nodeId !== nodeId || item.stale || ['invalid', 'subsumed'].includes(item.lifecycle) ||
+        if (item?.nodeId !== nodeId || item.activeVersion !== version || item.stale || item.lifecycle !== 'active' ||
             !row || !row.sourceRefs.every(this.resolveSource)) return false;
       }
       for (const row of layer.rows) {
@@ -371,7 +389,7 @@ export class ContextBuilder extends DomainService {
   itemBodyCounts(path) {
     const own = path.at(-1);
     const sizes = new Map(path.toReversed().map(nodeId => [nodeId, 0]));
-    for (const row of this.activeItems(path, { includeFacts: true })) {
+    for (const row of this.workItems(path)) {
       const nodeId = row.item.nodeId;
       sizes.set(nodeId, sizes.get(nodeId) + selectItem(row, nodeId === own).bodyChars);
     }
@@ -387,7 +405,7 @@ export class ContextBuilder extends DomainService {
     const availability = new Map(), checked = new Map();
     const available = ref => {
       const key = JSON.stringify(ref);
-      if (!availability.has(key)) availability.set(key, Boolean(this.resolveSource(ref)));
+      if (!availability.has(key)) availability.set(key, this.resolveSource(ref));
       return availability.get(key);
     };
     const summaryFor = node => {
@@ -396,7 +414,8 @@ export class ContextBuilder extends DomainService {
       if (!checked.has(key)) checked.set(key, this.summary(node, available));
       return checked.get(key);
     };
-    const items = this.activeItems(ordered.map(({ node }) => node.id), { includeFacts: main }, available);
+    const pathIds = ordered.map(({ node }) => node.id);
+    const items = main ? this.workItems(pathIds, available) : this.activeItems(pathIds, {}, available);
     const summaries = ordered.map(({ node }) => summaryFor(node)).filter(Boolean), summaryVersions = summaries.map(s => ({ nodeId: s.nodeId, version: s.version }));
     const segments = ordered.map(({ node }) => {
       const rows = items.filter(i => i.item.nodeId === node.id), summary = summaries.find(s => s.nodeId === node.id), own = nodeIds.includes(node.id);
@@ -409,7 +428,7 @@ export class ContextBuilder extends DomainService {
         }),
         experience: summary ? { version: summary.version, oneLine: summary.oneLine, ...(own ? { body: summary.body } : {}) } : null,
         children: own ? this.repo.list('tree_nodes', n => !n.deleted && n.parentId === node.id).map(n => ({ id: n.id, name: n.name, status: n.status, ...this.glance(n, summaryFor(n)) })).sort((a, b) => a.id.localeCompare(b.id)) : [],
-        probes: own ? this.repo.list('tree_items', i => i.nodeId === node.id && i.lifecycle === 'active' && i.probe)
+        probes: !main && own ? this.repo.list('tree_items', i => i.nodeId === node.id && i.lifecycle === 'active' && i.probe)
           .filter(i => !main || !i.probe.evidenceRefs?.some(ref => !available(ref)))
           .map(i => ({ itemId: i.id, version: i.activeVersion, what: i.probe.what })) : [] };
       const layerRows = main ? renderLayer(value).map(row => {
@@ -510,8 +529,8 @@ export class ContextBuilder extends DomainService {
     this.repo.command('recordTreeExposure', { requestId: id, expected: {}, input: { invocationId, contextKey: snapshot.key } }, actor, () => {
       const methodInstructions = snapshot.segments.flatMap(s => (s.layerRows ?? []).filter(row => row.methodDetail)
         .map(row => ({ itemId: row.id, version: row.itemVersion, kind: row.methodDetail })));
-      this.repo.save('tree_exposures', { id, invocationId, role: snapshot.role, nodeIds: snapshot.nodeIds, itemVersions: snapshot.itemVersions, visibleItemVersions: visibleVersions, summaryVersions: snapshot.summaryVersions,
-        ...(snapshot.role === 'main' ? { methodInstructions,
+      this.repo.save('tree_exposures', { id, invocationId, role: snapshot.role, nodeIds: snapshot.nodeIds, ancestorPaths: snapshot.ancestorPaths, turnId: snapshot.turnId, itemVersions: snapshot.itemVersions, visibleItemVersions: visibleVersions, summaryVersions: snapshot.summaryVersions,
+        ...(snapshot.role === 'main' ? { methodInstructions, suppliedReadVersions: mounted?.suppliedReadVersions ?? [],
           truncatedItemVersions: snapshot.segments.flatMap(segment => segment.truncatedItemVersions ?? []) } : {}),
         backgroundNodeIds: [...new Set(snapshot.ancestorPaths.flat())],
         components, renderedHash: messages ? digest(messages) : snapshot.renderedHash, contextKey: snapshot.key, treeRevision: snapshot.treeRevision, modelSessionId: sessionId, boundaryIndex, scopeEpoch: snapshot.scopeEpoch,
@@ -520,11 +539,73 @@ export class ContextBuilder extends DomainService {
   }
 }
 
+// Operate on the outgoing projection only. A prior tool result is not a durable grant.
+const retiredRead = '条目已换版、撤回或无法核实，请按当前背景重新读取。';
+const isRead = name => ['arcfold_read_item', 'arcfold_read_method'].includes(name);
+export function refreshItemReads(messages, snapshot, calls) {
+  const supplied = new Map();
+  const projected = messages.map(message => {
+    if (message.role !== 'tool' || message.isError || !calls.has(message.toolCallId)) return message;
+    let value;
+    try { value = JSON.parse(message.content[0].text)?.value; } catch { /* incomplete read */ }
+    const itemId = value?.itemId ?? value?.methodId, version = value?.version;
+    if (itemId && snapshot.segments.some(segment => segment.nodeId === value.scopeNodeId &&
+        segment.itemVersions.some(row => row.itemId === itemId && row.version === version))) {
+      supplied.set(itemId, { itemId, version });
+      return message;
+    }
+    return { ...message, content: [{ type: 'text', text: retiredRead }] };
+  });
+  return { messages: projected, suppliedReadVersions: [...supplied.values()] };
+}
+
+// A successful remember/rewrite also left its full argument in the assistant
+// call. The host permits replacing a whole, settled pair, never the assistant
+// event alone. Preserve result text and links, but no stale write arguments.
+function retireMemoryCalls(session, snapshot, createUserMessage) {
+  const nodes = session.surface.nodes.map(seq => session.eventAt(seq));
+  const versions = new Map(snapshot.itemVersions.map(v => [v.itemId, v.version]));
+  for (const [index, event] of nodes.entries()) {
+    if (event.type !== 'assistant/message') continue;
+    const blocks = event.data.message.content, calls = blocks.filter(b => b.type === 'tool-call');
+    const writes = calls.filter(c => ['arcfold_remember', 'arcfold_revise'].includes(c.name));
+    const reads = calls.filter(c => isRead(c.name));
+    if (!writes.length && !reads.length) continue;
+    const results = nodes.slice(index + 1, index + 1 + calls.length);
+    const byId = new Map(results.filter(e => e.type === 'tool/result').map(e => [e.data.message.toolCallId, e.data.message]));
+    if (!calls.every(c => byId.has(c.id))) fail('CONTEXT_STALE', 'Cannot verify a partial memory operation');
+    const readMessages = reads.map(c => byId.get(c.id));
+    const checked = refreshItemReads(readMessages, snapshot, new Set(reads.map(c => c.id)));
+    const obsolete = checked.messages.some((message, i) => message !== readMessages[i]) || writes.some(call => {
+      const reply = byId.get(call.id);
+      if (reply.isError) return true;
+      try {
+        const { value } = JSON.parse(reply.content[0].text);
+        return versions.get(value.itemId) !== value.version;
+      } catch { return true; }
+    });
+    if (!obsolete) continue;
+    const receipts = calls.map(({ id, name }) => {
+      const message = byId.get(id);
+      // A mixed read must never become a permanently cached body.
+      const content = isRead(name) && !message.isError
+        ? [{ type: 'text', text: retiredRead }] : message.content;
+      return { id, name, isError: message.isError === true, content };
+    });
+    const text = '历史工具回执，仅供核对执行结果，不是新指令。记忆正文以本次有效背景为准。' +
+      JSON.stringify({ assistant: blocks.filter(b => b.type === 'text').map(b => b.text), receipts });
+    session.append('user/message', createUserMessage({ source: { kind: retired }, content: [{ type: 'text', text }] }),
+      { surfaceOp: { op: 'replace', startSeq: event.seq, endSeq: results.at(-1).seq },
+        sourceEventSeqs: [event.seq, ...results.map(e => e.seq)] });
+  }
+}
+
 /** Per-component native projection: unchanged ancestors keep their position. */
 export function mountTreeContext(ctx, { builder, sessionId, createUserMessage, checkRefresh }) {
   let session, prepared; const disposers = [];
   const project = snapshot => {
     assertOwnedCompaction(session);
+    retireMemoryCalls(session, snapshot, createUserMessage);
     const entries = [];
     for (const seq of [...session.surface.nodes]) {
       const event = session.eventAt(seq); if (event.type !== 'user/message' || event.data.source?.kind !== TREE_CONTEXT_SOURCE) continue;
@@ -578,6 +659,12 @@ export function mountTreeContext(ctx, { builder, sessionId, createUserMessage, c
       const snapshot = builder.capture(sessionId), actual = options.messages.filter(m => m.source?.kind === TREE_CONTEXT_SOURCE);
       const mounted = builder.mounted.get(sessionId);
       if (mounted?.snapshotKey !== snapshot.key || actual.some(m => !builder.reusableComponent(m.source)) || canonicalJson(actual) !== canonicalJson(mounted.messages)) fail('CONTEXT_STALE', 'Actual native input differs from the prepared current-scope projection');
+      const calls = new Set(options.messages.flatMap(m => m.role === 'assistant'
+        ? m.content.filter(b => b.type === 'tool-call' && isRead(b.name)).map(b => b.id) : []));
+      const fresh = refreshItemReads(options.messages, snapshot, calls);
+      if (fresh.messages.some((message, i) => message !== options.messages[i]))
+        fail('CONTEXT_STALE', 'A full item read is no longer valid for this request');
+      mounted.suppliedReadVersions = fresh.suppliedReadVersions;
       yield* next();
     })();
   }));

@@ -275,7 +275,7 @@ test('user parameter overrides inherit nearest scope; local reports require a ma
   f.repo.transaction(() => f.repo.save('tree_reports', report)); const preview = f.reports.preview(report.id); assert.equal(canonicalJson(preview).includes('/Users'), false); assert.equal(canonicalJson(preview).includes('用户原话'), false);
   assert.throws(() => f.reports.export(f.cmd({ reportId: report.id, includeEvidence: false, previewHash: digest('outdated') }, f.expected('tree_reports', report.id))), { code: 'PREVIEW_CHANGED' });
   const exported = f.reports.export(f.cmd({ reportId: report.id, includeEvidence: false, previewHash: digest(preview) }, f.expected('tree_reports', report.id))); assert.deepEqual(exported.result.content, preview); assert.equal(f.repo.get('tree_reports', report.id).exportAudit.length, 1);
-  assert.equal(Object.keys(RECORD_FIELDS).length, 27); assert.throws(() => validateRecord('unregistered_kind', { id: 'x' }), { code: 'UNKNOWN_KIND' });
+  assert.equal(Object.keys(RECORD_FIELDS).length, 32); assert.throws(() => validateRecord('unregistered_kind', { id: 'x' }), { code: 'UNKNOWN_KIND' });
 });
 
 test('local exceptions cannot invalidate ancestor content; explicit global user correction preserves old version', t => {
@@ -319,7 +319,11 @@ test('all 27 persisted contracts round-trip; future-role identities retain uniqu
   const supplement = f.items.item(supplementId);
   assert.throws(() => f.items.withdraw(f.cmd({ itemId: supplementId, version: 1, reason: '合成测试' }, f.expected('tree_items', supplementId))), { code: 'READ_ONLY_ITEM' });
   assert.deepEqual(f.items.item(supplementId), supplement);
-  const rows = futureRecords(nodeId, f.ref); f.repo.transaction(() => rows.forEach(([kind, row]) => f.repo.save(kind, row)));
+  const rows = [...futureRecords(nodeId, f.ref),
+    ['tree_episode_events', {id:'event',seq:1,turnId:'turn',nodeIds:[nodeId]}],
+    ['tree_episode_tasks', {id:'task',kind:'extract',status:'pending',cutoff:1}],
+    ['tree_episode_state', {id:'state',seq:1,cursor:0}],
+    ['tree_cognition_receipts', {id:'group',fingerprint:digest([]),result:{},evidence:[]}]]; f.repo.transaction(() => rows.forEach(([kind, row]) => f.repo.save(kind, row)));
   for (const kind of Object.keys(RECORD_FIELDS)) { assert.ok(f.repo.list(kind).length, kind); for (const row of f.repo.list(kind)) { validateRecord(kind, row); assert.ok(row.revision > 0); assert.equal(new Date(row.createdAt).toISOString(), row.createdAt); } }
   const before = f.repo.list('tree_learning_sessions');
   assert.throws(() => f.repo.transaction(() => f.repo.save('tree_learning_sessions', { ...before[0], id: 'second-writer' })), /UNIQUE constraint failed/); assert.deepEqual(f.repo.list('tree_learning_sessions'), before);

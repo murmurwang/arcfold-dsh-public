@@ -25,7 +25,7 @@ test('attribution moves a misplaced goal under another one before the answer; th
 test('attribution renames a goal and adds a parent above it; the turn moves to the new parent', async t => {
   const f = setup(t), goal = f.create('把计划拆成每日待办');
   judged(f, [{ action: 'rename', nodeId: goal, name: '从两条主线推导计划', reason: '用户把计划概括成两条主线' },
-    { action: 'add_parent', nodeId: goal, name: OPEN_DAY, reason: '用户说出了更上层的目的' }]);
+    { action: 'add_parent', selected: true, nodeId: goal, name: OPEN_DAY, reason: '用户说出了更上层的目的' }]);
   const turn = await f.attributed(f.begin('main', 1, '整个计划是为了办好社区开放日，分两条线。'));
   assert.equal(turn.fallback, null);
   const parent = turn.nodeIds[0], node = f.repo.get('tree_nodes', goal);

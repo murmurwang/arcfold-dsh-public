@@ -60,11 +60,16 @@ export const CATEGORIES = Object.freeze(Object.fromEntries([
 export const ROLES = ['main', 'attribution', 'learning', 'consolidation', 'verification', 'script_writer', 'answer_review'];
 // Keep old exposure and call records readable after removing a runtime role.
 const RECORDED_ROLES = [...ROLES, 'improvement'];
-export const IMMUTABLE_KINDS = new Set(['tree_item_versions', 'tree_summaries', 'tree_change_events', 'tree_receipts', 'tree_methods', 'tree_supplements']);
+export const IMMUTABLE_KINDS = new Set(['tree_cognition_receipts', 'tree_cognition_changes', 'tree_item_versions', 'tree_summaries', 'tree_change_events', 'tree_receipts', 'tree_methods', 'tree_supplements']);
 
 // Minimum persisted contracts. Role-specific output schemas live in B2 and
 // cannot add authority fields to model output. Stored extension fields are host-owned.
 export const RECORD_FIELDS = Object.freeze({
+  tree_episode_events: 'seq turnId nodeIds',
+  tree_episode_tasks: 'kind status cutoff',
+  tree_episode_state: 'seq cursor',
+  tree_cognition_receipts: 'fingerprint result evidence',
+  tree_cognition_changes: 'seq rootId origin',
   tree_meta: 'schemaVersion userId rootNodeId treeRevision lastEventOrdinal',
   tree_nodes: 'parentId name status statusOrigin sourceRefs lastOwnTurnAt lastSummaryWatermark',
   tree_turns: 'sessionId nativeTurn logicalTurnId userSourceRefs sourceRefs nodeIds status startedAt',

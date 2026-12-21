@@ -29,6 +29,10 @@ export async function integratedFixture(t, script, options = {}) {
     const original = object[name].bind(object);
     object[name] = (...args) => { try { return original(...args); } catch (error) { runtime.diagnostic('native_admission', error, { gate: name }); throw error; } };
   }
+  // Normal startup calls recover() before mounting the first foreground session.
+  // The offline host starts with an empty database.
+  if (options.historicalScheduler) runtime.episodes = null;
+  else runtime.episodes.initialize();
   f.ctx.on('session/event', (session, event) => runtime.observe(session, event));
   t.after(() => runtime.close());
   async function main(id, setup = async () => {}, resume = false) {
