@@ -1,6 +1,6 @@
 import { authorize, freezeScope, learningView } from './cognition.mjs';
 import { digest } from './contracts.mjs';
-import { researchPrompt } from './research-prompt.mjs';
+import { researchPrompt } from './inquiry-prompt.mjs';
 
 const identity = ({ id, version }) => ({ id, version });
 const same = (a, b) => a.id === b.id && a.version === b.version;
