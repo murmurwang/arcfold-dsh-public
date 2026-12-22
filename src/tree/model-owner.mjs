@@ -54,7 +54,16 @@ function confirmedDirectory(session, job, position, messages, cwd) {
     context.content.some(b => b.type === 'text' && b.text.split('\n').includes(expected));
 }
 
-const requestHash = options =>digest({ messages: options.messages, tools: options.tools ?? [], toolHistory: options.toolHistory ?? null });
+// Match the native host's forAdapter projection before admission. A foreign
+// provider's private replay payload never reaches Claude; retain all visible blocks.
+const requestHash = options => {
+  const messages = options.provider !== 'arcfold-claude-subscription' ? options.messages : options.messages.map(message => {
+    const source = message.source;
+    if (message.role !== 'assistant' || source?.replayState === undefined || source.provider === options.provider) return message;
+    return { ...message, source: { kind: 'model', provider: source.provider, model: source.model } };
+  });
+  return digest({ messages, tools: options.tools ?? [], toolHistory: options.toolHistory ?? null });
+};
 export function nativePosition(session, allowRetry = false) {
   const events = session.snapshotEvents(), start = events.findLast(e => e.type === 'step/start'), turn = events.findLast(e => e.type === 'turn/start');
   if (!start || !turn || !Number.isSafeInteger(start.data.turn) || !Number.isSafeInteger(start.data.step) || turn.data.turn !== start.data.turn || turn.seq >= start.seq) fail('NATIVE_STEP', 'No live unattempted native step');
