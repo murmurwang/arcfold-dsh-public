@@ -126,6 +126,7 @@ test('no Claude-native execution, no secret replay, host tools and original role
     async (args, text, signal, sent) => {
       if (!text) return login;
       assert.equal(args[args.indexOf('--tools') + 1], '');
+      assert.equal(args[args.indexOf('--max-turns') + 1], '1');
       assert.ok(args.includes('--strict-mcp-config') && args.includes('--no-session-persistence'));
       assert.doesNotMatch(args.join(' '), /private test/);
       assert.doesNotMatch(text, /opaque-secret|internal/);
@@ -197,4 +198,12 @@ test('account drift before confirmation cannot overwrite a paused preference or 
   await session.saveClaudeLearning(selection,signal);
   await session.saveLearning({ mode: 'paused' },signal);
   assert.equal(data.claudeLearning, undefined);
+});
+
+test('keep user words distinct from application context and fixed auxiliary tasks', () => {
+  const contents = ['user','arcfold/tree-context','runtime-context','arcfold/tree-job'].map(kind =>
+    ({ role: 'user', source: { kind, metadata: 'must-not-leak' }, content: [{ type: 'text', text: kind }] }));
+  const body = conversation({ ...input(), messages: contents });
+  assert.deepEqual(JSON.parse(body).messages.map(m => m.origin), ['human','arcfold-context','arcfold-context','task']);
+  assert.doesNotMatch(body, /must-not-leak/);
 });
