@@ -122,7 +122,7 @@ test('S08 撤权或禁止共同处理时不再发出含正文的请求', async t
   assert.equal(blocked.calls.length,0);
 });
 
-test('S07/S09 不能遗漏处理关系、旧问题或借用其他项证据', async t => {
+test('S07/S09 标记遗漏处置与问题，允许共用原件', async t => {
   const o = scenario(t);
   for (const reason of ['missing-disposition','question-disposition','foreign-evidence']) {
     const result = await runResearch({...o,invoke({input}) {
@@ -132,8 +132,9 @@ test('S07/S09 不能遗漏处理关系、旧问题或借用其他项证据', asy
       if (reason === 'foreign-evidence') response.groups.find(g => g.previous[0].questionActions.length === 1).previous[0].sourceRefs = ['E01'];
       return response;
     }});
-    assert.equal(result.reason,reason);
-    assert.equal(result.result,null);
+    assert.ok(result.complete);
+    assert.equal(result.result.missing.length,reason==='missing-disposition'?1:0);
+    assert.deepEqual(result.result.problems.filter(Boolean),reason==='question-disposition'?[reason]:[]);
   }
 });
 

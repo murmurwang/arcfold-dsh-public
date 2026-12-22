@@ -1,3 +1,4 @@
+import { measureEpisode } from './episode-capacity.mjs';
 import { canonicalJson, digest, fail } from './contracts.mjs';
 import { WRITER_TOOLS, TERMINAL_JOBS, CONTEXT_REJECTED, interruptedInduction, retiredJob } from './jobs.mjs';
 import { directoryContext, contextMatches } from '../learning-runner.mjs';
@@ -169,7 +170,7 @@ export class TreeModelOwner {
       if (measured?.then) fail('ASYNC_GUARD', 'Input counting must be synchronous');
       if (measured !== undefined) {
         if (!Number.isSafeInteger(measured) || measured < 0 || measured > (job.trigger.longContextTest === true ? 160000 : 128000)) fail('INPUT_LIMIT', 'Full request token count exceeds the test limit');
-      } else if (job.trigger.longContextTest || Buffer.byteLength(canonicalJson({ messages: options.messages, tools: options.tools ?? [], toolHistory: history ?? null })) > 96000) fail('INPUT_COUNTER_REQUIRED', 'Long input requires a trusted tokenizer; no rough estimate may bypass the limit');
+      } else if (job.trigger.longContextTest || job.input?.outputProtocol !== 'episode-v1' && Buffer.byteLength(canonicalJson({ messages: options.messages, tools: options.tools ?? [], toolHistory: history ?? null })) > 96000) fail('INPUT_COUNTER_REQUIRED', 'Long input requires a trusted tokenizer; no rough estimate may bypass the limit');
     }
     this.jobs.assertCurrent(job); return tools;
   }
@@ -179,8 +180,14 @@ export class TreeModelOwner {
       if (owner.closed) fail('OWNER_CLOSED', 'Tree model owner is closed'); options.signal?.throwIfAborted();
       await owner.prepareInput?.(options); options.signal?.throwIfAborted();
       const job = owner.jobFor(options.sessionId), tools = owner.assertProjection(job, options), position = nativePosition(owner.host.sessions.get(options.sessionId), job.role !== 'answer_review' && nativeModel(job.modelConfig));
+      let episodeMeasurement;
+      if (job.input?.outputProtocol==='episode-v1') {
+        episodeMeasurement=measureEpisode(job.modelConfig,options,{
+          count:owner.inputTokenCount,meter:owner.host.get?.('tokenMeter') ?? owner.host.tokenMeter});
+        if (!episodeMeasurement.ok) fail('EPISODE_CAPACITY',JSON.stringify(episodeMeasurement));
+      }
       const inputOriginals = job.role === 'main' ? originalMessagesInRequest(options.messages) : undefined;
-      owner.jobs.admitInvocation(job.id, { ...position, requestHash: requestHash(options), allowedTools: tools, inputOriginals });
+      owner.jobs.admitInvocation(job.id, { ...position, episodeMeasurement, requestHash: requestHash(options), allowedTools: tools, inputOriginals });
       yield* next();
     })();
   }
@@ -302,17 +309,35 @@ export class TreeModelOwner {
     const end = start && events.find(e => e.type === 'turn/end' && e.data.turn === start.data.turn && e.seq > own[0].seq);
     const error = end?.data.reason?.kind === 'error' ? end.data.reason.error : null;
     if (!error || typeof error.code !== 'string' || !error.code) return null;
+    const overload = error.code === 'CHATGPT_LEARNING_OVERLOADED';
+    if (overload && (job.role !== 'learning' || job.input.outputProtocol !== 'episode-v1' ||
+        !job.modelConfig.provider.startsWith('chatgpt-plan-') || job.invocationIds.length !== 1 ||
+        !Number.isSafeInteger(error.providerRetryAfterMs) || error.providerRetryAfterMs <= 0 ||
+        error.providerRetryAfterMs > 8640000000000000 - this.jobs.now() ||
+        events.some(e => e.seq > start.seq && (e.type === 'tool/result' || e.type === 'assistant/message')))) return null;
+    // A timeout or broken stream can still have been processed remotely.
+    if (job.input.outputProtocol==='episode-v1' && !overload && ![CONTEXT_REJECTED,
+        'CHATGPT_REQUEST_REJECTED','CHATGPT_PLAN_LIMIT','CHATGPT_PLAN_PERMISSION_REQUIRED',
+        'CHATGPT_MODEL_UNAVAILABLE'].includes(error.code)) return null;
     const induction = job.role === 'consolidation';
     if (induction && !interruptedInduction(job, error.code)) return null;
     if (!matchesJobMessage(own[0].data, job.nativeMessage)) return null;
     if (events.some(e => e.type === 'assistant/message' && e.seq > start.seq && e.seq < end.seq)) return null;
+    let receipt;
     for (const invocationId of job.invocationIds) {
       const invocation = this.jobs.repo.get('tree_invocations', invocationId), record = invocation && this.ledgerLookup(invocation.ledgerRequestId);
-      if (induction && (!invocation || invocation.state === 'result_received' || record?.kind !== 'dsh-native-response-v1' ||
+      if (overload) {
+        receipt = record?.overload;
+        if (!receipt || record.retryCount !== 0 || record.provider !== job.modelConfig.provider ||
+            record.model !== job.modelConfig.model || invocation.allowedTools?.length !== 0 || receipt.delay !== error.providerRetryAfterMs || receipt.requestId !== (error.requestId ?? null) ||
+            !error.message?.endsWith(' ' + receipt.responseId)) return null;
+      }
+      if ((induction || overload) && (!invocation || invocation.state === 'result_received' || record?.kind !== 'dsh-native-response-v1' ||
           record.requestId !== invocation.ledgerRequestId)) return null;
       if (!invocation || invocation.jobId !== job.id || invocation.nativeSessionId !== job.nativeSessionId || invocation.nativeTurn !== start.data.turn || record?.status !== 'failed' || record.finish !== 'error') return null;
     }
-    return { nativeLogRef: `${job.nativeSessionId}#${end.seq}`, eventsHash: digest(events), code: error.code, message: String(error.message || 'Provider ended the request with an error').slice(0, 4096) };
+    return { nativeLogRef: `${job.nativeSessionId}#${end.seq}`, eventsHash: digest(events), code: error.code,
+      ...(receipt ?? {}), message: String(error.message || 'Provider ended the request with an error').slice(0, 4096) };
   }
   run(id, { signal } = {}) {
     if (this.running.has(id)) return this.running.get(id); const promise = this.#run(id, signal); this.running.set(id, promise);
@@ -402,6 +427,8 @@ export class TreeModelOwner {
   #settleInterrupted(id, events) {
     const job = this.jobs.get(id);
     if (job.role !== 'learning' || job.status !== 'unknown') return null;
+    if (job.input?.outputProtocol==='episode-v1' && (job.invocationIds.length ||
+        this.jobs.repo.list('tree_invocations',i=>i.jobId===id).length)) return null;
     const own = events.filter(e => e.type === 'user/message' && e.data.source?.jobId === id), end = own.length ? disposedWithoutAnswer(events, own) : null;
     if (own.length && !end) return null;
     return this.jobs.failInterrupted(id, { eventsHash: digest(events), ...(end ? { nativeLogRef: `${job.nativeSessionId}#${end.seq}` } : {}) });

@@ -20,6 +20,7 @@ import { NativeSources, ExperienceService } from './experience.mjs';
 import { backgroundTextBytes, ContextBuilder, mountTreeContext } from './context.mjs';
 import { AttributionService } from './attribution.mjs';
 import { TreeService } from './tree.mjs';
+import { measureEpisode, projected } from './episode-capacity.mjs';
 import { EpisodeScheduler } from './episode-scheduler.mjs';
 import { ConsolidationService } from './consolidation.mjs';
 import { WriterRouter, itemInput } from './learning.mjs';
@@ -163,6 +164,11 @@ export class TreeRuntime {
     this.backgroundModelConfig.source = sourceForBackground;
     if (episodePolicy != null && typeof episodePolicy !== 'function') fail('TREE_CONFIG','Episode policy must be a trusted synchronous function');
     this.episodes = new EpisodeScheduler({ repo: repository, allow: episodePolicy, resolveSource: this.resolveSource,
+      capacity:(packet,scope)=>{
+        const config=this.backgroundModelConfig('learning',this.episodeOrigin(packet.input,scope));
+        const meter=this.host.get?.('tokenMeter') ?? this.host.tokenMeter;
+        return measureEpisode(config,projected(config,packet),{meter});
+      },
       invoke: packet => this.invokeEpisode(packet) });
     this.jobs.assertEpisode = job => this.verifyEpisode(job);
     this.writers = new WriterRouter({ repository, jobs: this.jobs, modelConfig: this.backgroundModelConfig, artifacts, createWriterOptions, defineTool });
@@ -237,24 +243,53 @@ export class TreeRuntime {
       (scope.checks ?? []).every(request => this.episodes.core.authorize(this.repo,scope,{ ...request,withRefs:scope.allow ? scope.sources.map(({id,version}) => ({id,version})) : [] }).ok) &&
       this.backgroundCanRun(job);
   }
+  episodeOrigin(input,scope) {
+    const turnId=[...new Set(scope.sources.map(src=>src.turnId).filter(Boolean))].at(-1);
+    return {nodeIds:[input.turns?.[0]?.paths?.[0]?.at(-1) ?? scope.rootId],...(turnId?{turnId}:{})};
+  }
   async invokeEpisode({ prompt, input, scope, key, taskId }) {
     this.shutdown.signal.throwIfAborted();
     const { resolveSource, allow, ...episodeScope } = scope;
     const turnIds = [...new Set(scope.sources.map(src => src.turnId).filter(Boolean))];
-    const nodeIds = [input.turns?.[0]?.paths?.[0]?.at(-1) ?? scope.rootId];
-    const origin = { nodeIds, ...(turnIds.length ? { turnId:turnIds.at(-1) } : {}) };
+    const origin=this.episodeOrigin(input,scope),{nodeIds}=origin;
     const config = this.backgroundModelConfig('learning',origin);
-    const existing = this.repo.get('tree_jobs',digest(['model_job','learning',key]));
+    let existing = this.repo.get('tree_jobs',digest(['model_job','learning',key]));
+    if (existing?.notSent && existing.status==='failed' && !existing.invocationIds.length) {
+      key=digest([key,'confirmed-not-sent',this.repo.get('tree_episode_tasks',taskId)?.retries ?? 0]);
+      existing=this.repo.get('tree_jobs',digest(['model_job','learning',key]));
+    }
     if (this.repo.list('tree_jobs', j => j.trigger?.taskId === taskId &&
-        ['submitted','unknown'].includes(j.status)).length) fail('RESULT_UNKNOWN','Resolve prior submission first');
+        (['submitted','unknown'].includes(j.status)||j.resultLost)).length) fail('RESULT_UNKNOWN','Resolve prior submission first');
+    // Never reuse the failed provider invocation. Derive each successor from
+    // its durable predecessor so restart and concurrent wakeups find the same job.
+    const task = this.repo.get('tree_episode_tasks',taskId);
+    if (task?.waitingFor && !existing) {
+      const previous = this.jobs.get(task.waitingFor);
+      const successor = this.repo.get('tree_jobs',digest(['model_job','learning',digest(['episode-overload',previous.id])]));
+      if (successor?.status !== 'committed') fail('JOB_STALE','The paused request no longer matches this step');
+    }
+    let predecessor;
+    while (existing?.status === 'failed' && existing.recovery) {
+      if (this.jobs.now() < existing.recovery.retryAt) fail('OVERLOAD_WAIT','Provider cooldown active');
+      if (existing.trigger.taskId !== taskId || digest(config) !== existing.modelConfigHash ||
+          existing.input.instructions !== prompt || digest(input) !== digest(existing.input.payload) ||
+          !this.verifyEpisode(existing) || !this.verifyEpisode({...existing,input:{...existing.input,episodeScope}}))
+        fail('JOB_STALE','Episode authorization or frozen request changed');
+      predecessor = existing;
+      key = digest(['episode-overload', predecessor.id]);
+      existing = this.repo.get('tree_jobs',digest(['model_job','learning',key]));
+    }
+    const retry = predecessor ? { retriesOverload:predecessor.id, overloadAttempt:predecessor.recovery.attempt } : {};
     const job = existing ?? this.jobs.enqueue({ role:'learning',key,nodeIds,config,revisionSet:{},
-      trigger:{ kind:'episode',producerRole:'program',taskId,...origin },
+      trigger:{ kind:'episode',producerRole:'program',taskId,...origin,...retry },
       input:{ outputProtocol:'episode-v1',instructions:prompt,payload:input,episodeScope,
         scope:{ nodeIds },sources:scope.sources,knownItems:scope.candidates,allowedIds:{},
         turns:turnIds.map(turnId => ({ turnId })) } });
-    if (!this.verifyEpisode(job)) fail('JOB_STALE','Episode authorization changed');
+    if (!this.verifyEpisode({...job,input:{...job.input,episodeScope}}) || !this.verifyEpisode(job)) fail('JOB_STALE','Episode authorization changed');
     if (['submitted','unknown'].includes(job.status)) fail('RESULT_UNKNOWN','Awaiting durable episode result');
     const result = await this.owner.run(job.id,{ signal:this.shutdown.signal });
+    if (result.status === 'unknown') fail('RESULT_UNKNOWN','Awaiting durable episode result');
+    if (result.recovery) fail('OVERLOAD_WAIT','Provider cooldown active');
     if (result.status !== 'committed') fail(result.error?.code ?? 'EPISODE_FAILED','Episode request incomplete');
     return result.validatedResult;
   }
@@ -301,6 +336,9 @@ export class TreeRuntime {
       }
     });
     this.episodes?.initialize();
+    // Recovery may have found a late durable response or a complete failure
+    // receipt. Only reopen its exact task, never infer success from a timeout.
+    this.episodes?.reconcileRecovered(recovered ?? []);
     const replayStarted = performance.now();
     timing.step('recover-replay-committed', () => this.withReadScope(() => { for (const job of this.repo.list('tree_jobs', j => j.role && j.status === 'committed' && !retiredJob(j))) this.afterCommit(job); }));
     this.diagnostic('recovery_timing', { code: 'RECOVERY_TIMING', message: 'Committed job recovery completed' }, { durationMs: Math.round(performance.now() - replayStarted) });
@@ -874,7 +912,7 @@ export class TreeRuntime {
       if (!this.episodeWorker) {
         this.episodeWorker = this.episodes.drain()
           .catch(error => { if (!this.closed) this.diagnostic('episode_worker',error); })
-          .finally(() => { this.episodeWorker = null; });
+          .finally(() => { this.episodeWorker = null; this.scheduleIdle(); });
       }
       return false;
     }
@@ -941,9 +979,13 @@ export class TreeRuntime {
   }
   scheduleIdle() {
     clearTimeout(this.idleTimer);
+    if (this.closed) return;
     const s = this.episodes?.state;
-    if (!s || s.idleSince === null || s.done === s.epoch || this.closed) return;
-    this.idleTimer = setTimeout(() => this.kick(),Math.max(0,s.idleSince + 600000 - this.episodes.now()));
+    if (!s) return;
+    const idle = s.idleSince !== null && s.done !== s.epoch && s.scanned !== s.epoch ? s.idleSince + 600000 : Infinity;
+    const wake = Math.min(idle, this.episodes.nextWake());
+    if (!Number.isFinite(wake)) return;
+    this.idleTimer = setTimeout(() => this.kick(),Math.min(2147483647,Math.max(0,wake - this.episodes.now())));
     this.idleTimer.unref();
   }
   start() { this.scheduleIdle(); this.timer = setInterval(() => this.kick(), 60000); this.timer.unref(); }
