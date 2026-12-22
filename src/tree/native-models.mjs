@@ -11,7 +11,7 @@ export function nativeAgentOptions(config) {
 
 /** Keep DSH's persisted selection and next-choice projection. Only the running
  * Arcfold turn reads its original choice; select() still records the next one. */
-export function bindNativeTurnSelection(agent) {
+export function bindNativeTurnSelection(agent, check) {
   const original = agent.model;
   let turn, frozen;
   const bound = Object.create(original);
@@ -23,7 +23,7 @@ export function bindNativeTurnSelection(agent) {
     if (turn !== start.seq) { turn = start.seq; frozen = original.current(); }
     return frozen && { ...frozen };
   };
-  bound.select = selection => original.select(selection);
+  bound.select = selection => { check?.(agent, selection); return original.select(selection); };
   agent.model = bound;
   return () => { if (agent.model === bound) agent.model = original; };
 }

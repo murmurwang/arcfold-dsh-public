@@ -409,6 +409,7 @@ export class TreeRuntime {
     signal.throwIfAborted(); await this.freezeSession(agent.session);
     if (this.nativeModels) payload = { ...payload, modelSelection: this.mainJob(sessionId, nativeTurn)?.modelConfig
       ?? await captureNativeSelection(this.host, agent, payload.modelSelection, signal) };
+    if (this.nativeModels) await this.host.get('arcfoldChatGPTPlan')?.beforeTurn?.(agent, payload.modelSelection, signal);
     let turn = this.attribution.existing(sessionId, nativeTurn), fresh = !turn;
     if (fresh) {
       if (!decision.messages.some(m => m.source?.kind === 'user')) { this.releaseMain(sessionId); return { kind: 'reject' }; }
@@ -527,7 +528,7 @@ export class TreeRuntime {
   }
   mountMain(ctx, agent) {
     const sessionId = agent.session.id; this.mainAgents.set(sessionId, agent);
-    if (this.nativeModels) ctx.effect(() => bindNativeTurnSelection(agent), 'keep the originating model until the native turn ends');
+    if (this.nativeModels) ctx.effect(() => bindNativeTurnSelection(agent, this.host.get('arcfoldChatGPTPlan')?.checkSwitch), 'keep the originating model until the native turn ends');
     this.owner.attachMain(ctx);
     mountHookContext(ctx, { service: this.hooks(sessionId), sessionId, createUserMessage: this.createUserMessage });
     mountTreeContext(ctx, { builder: this.builder, sessionId, createUserMessage: this.createUserMessage,

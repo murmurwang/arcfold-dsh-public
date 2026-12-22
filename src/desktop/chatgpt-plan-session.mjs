@@ -184,10 +184,21 @@ export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch, solCon
       }, signal);
       return { fast };
     },
+    async saveClaudeLearning(selection, signal) {
+      await vault.transaction(async (current, save) => {
+        signal?.throwIfAborted();
+        const account = current.accounts[current.active];
+        if (current.active !== selection.accountId || !allowsPlan(account) || account.blocked ||
+            current.learning && current.learning.mode !== 'conversation') throw changed();
+        current.claudeLearning = selection;
+        await save();
+      }, signal);
+    },
     async saveLearning(selection, signal) {
       await vault.transaction(async (current, save) => {
         signal?.throwIfAborted();
         if (selection?.accountId && (current.active !== selection.accountId || !allowsPlan(current.accounts[current.active]))) throw changed();
+        delete current.claudeLearning;
         current.learning = selection;
         await save();
       }, signal);
@@ -198,6 +209,7 @@ export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch, solCon
       if (vault.exists && !(await vault.exists())) return { signingIn: Boolean(attempt), error: lastError, selected: null, accounts: [], learning: null };
       return vault.transaction(current => ({
         signingIn: Boolean(attempt), error: lastError, selected: current.active,
+        ...(current.claudeLearning ? { claudeLearning: current.claudeLearning } : {}),
         learning: current.learning ?? null, accounts: Object.entries(current.accounts).map(([id, account]) => describeAccount(id, account)),
       }));
     },

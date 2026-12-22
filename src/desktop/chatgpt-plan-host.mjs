@@ -1,3 +1,5 @@
+import { ClaudePlanAdapter, claudeProvider } from './claude-plan.mjs';
+import { trialHome, switchPolicy } from './claude-switch.mjs';
 import { createHash } from 'node:crypto';
 import { planContinuation } from './chatgpt-plan-continuation.mjs';
 import { execFile } from 'node:child_process';
@@ -178,11 +180,12 @@ export function installChatGPTPlan(ctx, home, { continuation = false, solConsoli
   const fetcher = configuredPlanFetch(ctx, home, continuation);
   const oauth = createChatGPTPlanOAuth({ openBrowser, fetcher });
   return mountChatGPTPlan(ctx, {
+    claude: trialHome(home) ? switchPolicy({ defaults: () => ctx.root.get('agentDefaultModel')?.currentSelection() }) : null,
     fetcher, history: historyPreferences(home), solConsolidation, session: createChatGPTPlanSession({ vault: createChatGPTPlanVault(home), oauth, fetcher, solConsolidation }),
   });
 }
 
-export function mountChatGPTPlan(ctx, { session, fetcher, history = {}, solConsolidation = false }) {
+export function mountChatGPTPlan(ctx, { session, fetcher, claude, runClaude, history = {}, solConsolidation = false }) {
   const host = ctx.root;
   let stateReady = false;
   let state = { selected: null, accounts: [], learning: null }, registration, llm, registered = [];
@@ -227,7 +230,11 @@ export function mountChatGPTPlan(ctx, { session, fetcher, history = {}, solConso
   const active = () => state.accounts.find(account => account.id === state.selected && account.planAuthorized && !account.blocked);
   function backgroundSelection(source, role) {
     if (!stateReady) throw blocked();
-    const selected = state.learning;
+    const fromClaude = source?.provider === claudeProvider;
+    const selected = fromClaude && (!state.learning || state.learning.mode === 'conversation')
+      ? state.claudeLearning : state.learning;
+    if (fromClaude && (!claude || selected?.mode !== 'plan' || !selected.accountId ||
+      selected.provider !== chatGPTPlanProvider(selected.accountId))) throw blocked();
     if (!selected && !isChatGPTPlanProvider(source?.provider)) return source;
     if (!selected || selected.mode === 'paused') throw blocked();
     if (selected.mode === 'conversation') {
@@ -236,32 +243,67 @@ export function mountChatGPTPlan(ctx, { session, fetcher, history = {}, solConso
     }
     if (selected.accountId && (active()?.id !== selected.accountId ||
         isChatGPTPlanProvider(source?.provider) && source.provider !== selected.provider)) throw blocked();
-    if (solConsolidation && role === 'consolidation' && selected.mode === 'plan' && selected.accountId &&
+    if (!fromClaude && solConsolidation && role === 'consolidation' && selected.mode === 'plan' && selected.accountId &&
         selected.model === 'gpt-6.3-astra' && selected.provider === chatGPTPlanProvider(selected.accountId))
       return { ...selected, model: 'gpt-6.2-sol', reasoningEffort: 'medium' };
     return selected;
   }
   const canRunBackground = (selection, source, role) => {
     if (!stateReady) return false;
-    if (!isChatGPTPlanProvider(selection?.provider) && !state.learning && !isChatGPTPlanProvider(source?.provider)) return true;
+    if (selection?.provider === claudeProvider) return false;
+    if (source?.provider !== claudeProvider && !isChatGPTPlanProvider(selection?.provider) && !state.learning && !isChatGPTPlanProvider(source?.provider)) return true;
     try {
       const chosen = backgroundSelection(source, role);
       return chosen?.provider === selection?.provider && chosen?.model === selection?.model;
     } catch { return false; }
   };
   const runtime = () => host.get('arcfoldTreeRuntime');
+  const offered = new WeakMap();
+  async function beforeTurn(agent, selected, signal) {
+    claude.beforeTurn(agent, selected);
+    if (selected?.provider !== claudeProvider) return;
+    try {
+      await refresh();
+      if (state.learning?.mode === 'paused') return;
+      const account = active();
+      const provider = account && chatGPTPlanProvider(account.id);
+      const model = provider && claude.defaultFor(provider);
+      const key = JSON.stringify([provider, model, state.learning, state.claudeLearning]);
+      if (offered.get(agent) === key) return;
+      offered.set(agent, key);
+      if (state.learning?.mode === 'plan' || state.claudeLearning || !account ||
+          state.learning && state.learning.mode !== 'conversation' || !model) {
+        backgroundSelection(selected, 'learning');
+        return;
+      }
+      const available = await session.models(account.id, signal);
+      if (!available.some(row => row.id === model)) throw blocked();
+      signal.throwIfAborted();
+      if (!claude.confirm('后台学习会把相关对话内容发送给 OpenAI，消耗 Codex 额度。使用当前账号的默认模型 ' +
+        model + ' 吗？取消将保持学习挂起。')) return;
+      await session.saveClaudeLearning({ mode: 'plan', provider, accountId: account.id, model,
+        reasoningEffort: 'medium', contextWindow: 272000 }, signal);
+      await refresh();
+      runtime()?.kick();
+    } catch {
+      signal.throwIfAborted();
+      claude.confirm('后台学习已挂起。请检查 Codex 账号、默认模型和额度，或在后台学习中指定 ChatGPT 订阅。');
+    }
+  }
   const service = Object.freeze({
+    ...(claude ? { checkSwitch: claude.check, beforeTurn } : {}),
     idleHistory: history.idle === true,
     backgroundSelection, canRunBackground, isProvider: isChatGPTPlanProvider,
     reviewSelection(main, configured) {
-      if (!state.learning && !isChatGPTPlanProvider(main.provider)) return configured;
+      if (main.provider !== claudeProvider && !state.learning && !isChatGPTPlanProvider(main.provider)) return configured;
       return backgroundSelection(main);
     },
     async status({ sessionId } = {}) {
       const current = await refresh(), mainDefault = host.get('agentDefaultModel')?.currentSelection();
       const chat = sessionId && runtime()?.mainAgents.get(sessionId);
       const main = sessionId ? chat?.model.current() : mainDefault;
-      const learning = current.learning;
+      const learning = main?.provider === claudeProvider && (!current.learning || current.learning.mode === 'conversation')
+        ? current.claudeLearning ?? null : current.learning;
       return { ...current, learning, main: main ? { provider: main.provider, model: main.model } : null,
         activeAccount: active()?.id ?? null, usingPlan: isChatGPTPlanProvider(main?.provider),
         backgroundPaused: !canRunBackground(learning?.provider ? learning : main, main), usageURL };
@@ -300,7 +342,7 @@ export function mountChatGPTPlan(ctx, { session, fetcher, history = {}, solConso
     },
     async apiModels() {
       if (!llm) return [];
-      const providers = llm.listProviders().filter(row => !isChatGPTPlanProvider(row.id));
+      const providers = llm.listProviders().filter(row => !isChatGPTPlanProvider(row.id) && row.id !== claudeProvider);
       const groups = await Promise.allSettled(providers.map(async ({ id }) => (await llm.listModels(id))
         .map(model => ({ provider: id, model: model.id, label: model.name }))));
       return groups.flatMap(group => group.status === 'fulfilled' ? group.value : []);
@@ -346,6 +388,23 @@ export function mountChatGPTPlan(ctx, { session, fetcher, history = {}, solConso
   });
   ctx.inject(['llm'], owner => {
     llm = owner.llm;
+    if (claude) {
+      const route = new ClaudePlanAdapter(options => {
+        const tree = runtime();
+        if (!tree?.nativeModels) throw blocked();
+        const identity = tree.owner.assertRequest(options);
+        const job = tree.jobs.get(identity.metadata.treeJobId);
+        if (job.modelConfig.provider !== claudeProvider || !['main','attribution'].includes(job.role) &&
+            !(job.role === 'consolidation' && job.trigger?.nativeCompaction)) throw blocked();
+        // Quota exhaustion stops learning, but does not change the owner of old messages.
+        const origin = state.accounts.find(a => a.id === state.selected && a.signedIn && a.planAuthorized &&
+          (!a.blocked || a.blocked === 'CHATGPT_PLAN_LIMIT'));
+        return { account: origin && chatGPTPlanProvider(origin.id),
+          sent: job.role === 'main' ? tree.whenMainSent?.(options.sessionId) : undefined };
+      }, runClaude);
+      const remove = llm.registerAdapter([claudeProvider], route);
+      owner.effect(() => () => remove(), 'Retire Claude subscription route');
+    }
     void refresh().catch(() => {});
     owner.effect(() => () => { registration?.(); registration = undefined; llm = undefined; registered = []; }, 'Retire ChatGPT subscription routes');
   });
