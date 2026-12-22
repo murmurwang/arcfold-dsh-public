@@ -68,7 +68,18 @@ export class TreeUIService {
     if (endpoint === 'tree.list') {
       shape(payload, [], ['statusFilter', 'cursor', 'limit']); const statuses = payload.statusFilter ?? STATUSES; array(statuses, 'statusFilter', 4).forEach(s => oneOf(s, STATUSES, 'status'));
       const page = this.page(this.repo.list('tree_nodes', n => !n.deleted && scope.nodeIds.includes(n.id) && statuses.includes(n.status)), payload, 'tree:' + digest(scope.nodeIds));
-      return { nodes: page.rows.map(n => ({ ...n, oneLine: n.currentSummaryId ? this.repo.get('tree_summaries', n.currentSummaryId)?.oneLine ?? '' : '' })), nextCursor: page.nextCursor, treeRevision: this.repo.meta().treeRevision };
+      const delays = new Map();
+      for (const task of this.repo.list('tree_episode_tasks',t=>t.status==='waiting' ||
+          t.status==='failed' && (t.waitingFor || ['RESULT_UNKNOWN','LEARNING_UNKNOWN','JOB_STALE'].includes(t.error)))) {
+        const ids = task.rootId ? [task.rootId] : (task.eventIds ?? []).flatMap(id=>this.repo.get('tree_episode_events',id)?.nodeIds ?? []);
+        if (!ids.every(id=>scope.nodeIds.includes(id))) continue;
+        for (const id of new Set(ids)) {
+          const rows = delays.get(id) ?? [];
+          rows.push({ kind:task.kind, error:task.error, retryAt:task.retryAt ?? null });
+          delays.set(id,rows);
+        }
+      }
+      return { nodes: page.rows.map(n => ({ ...n, ...(delays.has(n.id) ? { researchDelays:delays.get(n.id) } : {}), oneLine: n.currentSummaryId ? this.repo.get('tree_summaries', n.currentSummaryId)?.oneLine ?? '' : '' })), nextCursor: page.nextCursor, treeRevision: this.repo.meta().treeRevision };
     }
     if (endpoint === 'node.details') {
       shape(payload, ['nodeId']); const node = this.scoped(payload.nodeId, scope), items = this.repo.list('tree_items', i => i.nodeId === node.id).map(item => ({ ...item, current: this.repo.get('tree_item_versions', versionId(item.id, item.activeVersion ?? item.draftVersion)),

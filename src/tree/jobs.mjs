@@ -85,6 +85,23 @@ export function freezeModelConfig(role, value) {
   return jsonClone(value);
 }
 
+// Episode responses are proposals. A disjoint authorized write/read set
+// can proceed while an unrelated request is being reconciled. Old jobs with
+// no frozen scope retain the conservative node lock.
+export function episodeConflict(a,b) {
+  const left=a.input?.episodeScope, right=b.input?.episodeScope;
+  const overlap=(x,y)=>x.some(k=>y.includes(k));
+  const nodeOverlap=overlap(a.nodeIds,b.nodeIds);
+  if (!left || !right || a.trigger?.kind!=='episode' || b.trigger?.kind!=='episode') return nodeOverlap;
+  if (!a.trigger.taskId || !b.trigger.taskId || a.trigger.taskId===b.trigger.taskId) return true;
+  if (![left,right].every(s=>Array.isArray(s.writableNodeIds) && Array.isArray(s.candidates) &&
+      Array.isArray(s.sources) && Array.isArray(s.nodeIds) && s.nodeIds.length)) return true;
+  if (left.rootId===right.rootId && [left,right].some(s=>s.purpose==='space')) return true;
+  return overlap(left.writableNodeIds,right.nodeIds) || overlap(right.writableNodeIds,left.nodeIds) ||
+    overlap(left.candidates.map(c=>c.id),right.candidates.map(c=>c.id)) ||
+    overlap(left.sources.map(c=>c.id),right.sources.map(c=>c.id));
+}
+
 export class TreeJobs {
   constructor({ repository, assertSources, now = () => Date.now() }) {
     if (typeof assertSources !== 'function') fail('SOURCE_RESOLVER_REQUIRED', 'Jobs require a trusted source recheck');
@@ -204,9 +221,9 @@ export class TreeJobs {
       if (!checkpointCompaction && !['main', 'attribution'].includes(job.role) && active.filter(j => !['main', 'attribution'].includes(j.role)).length >= 2) fail('WORKER_BUSY', 'Two background model jobs are already active');
       if (job.role === 'script_writer' && active.some(j => j.role === 'script_writer')) fail('WRITER_BUSY', 'Only one writer may run');
       if (!checkpointCompaction && ['learning', 'consolidation'].includes(job.role)) {
-        if (this.repo.list('tree_jobs', j => j.role === 'learning' && j.status === 'unknown' && j.nodeIds.some(n => job.nodeIds.includes(n))).length) fail('LEARNING_UNKNOWN', 'Resolve the uncertain prior learning request before starting another checkpoint');
+        if (this.repo.list('tree_jobs', j => j.role === 'learning' && (j.status === 'unknown' || j.resultLost && j.trigger?.kind==='episode') && episodeConflict(j,job)).length) fail('LEARNING_UNKNOWN', 'Resolve the uncertain prior learning request before starting another checkpoint');
         if (active.some(j => ['learning', 'consolidation'].includes(j.role) && j.nodeIds.some(n => job.nodeIds.includes(n)))) fail('NODE_BUSY', 'This node already has an active learning/consolidation writer');
-        if (this.repo.list('tree_jobs', j => j.id !== id && !j.trigger?.nativeCompaction && j.status === 'queued' && ['learning', 'consolidation'].includes(j.role) && j.nodeIds.some(n => job.nodeIds.includes(n)) && j.enqueuedOrder < job.enqueuedOrder).length) fail('NODE_ORDER', 'Earlier node experience must be processed first');
+        if (this.repo.list('tree_jobs', j => j.id !== id && !j.trigger?.nativeCompaction && j.status === 'queued' && ['learning', 'consolidation'].includes(j.role) && episodeConflict(j,job) && j.enqueuedOrder < job.enqueuedOrder).length) fail('NODE_ORDER', 'Earlier node experience must be processed first');
       }
       let nativeSessionId = `session-${randomUUID()}`;
       const contextEpoch = 1;
@@ -253,14 +270,22 @@ export class TreeJobs {
       this.#replace(job, { status: 'failed', leaseOwner: null, nativeLogRef, eventsHash, error: { code, message }, providerRejected: true }); return { jobId: id, status: 'failed' };
     }); return this.get(id);
   }
-  failProviderError(id, { nativeLogRef, eventsHash, code, message }) {
+  failProviderError(id, { nativeLogRef, eventsHash, code, message, delay, requestId, responseId }) {
     const job = this.get(id);
     const interrupted = interruptedInduction(job, code);
     if ((!interrupted && job.role !== 'learning') || !['submitted', 'unknown'].includes(job.status) || !job.invocationIds.length)
       fail('PROVIDER_ERROR_STATE', 'An ended learning request or interrupted induction with guarded identities is required');
     text(nativeLogRef, 'native failure receipt', 4096); text(eventsHash, 'native failure hash', 128); text(code, 'provider error code', 256); text(message, 'provider error message', 4096);
+    let recovery;
+    if (code === 'CHATGPT_LEARNING_OVERLOADED' && job.input.outputProtocol === 'episode-v1') {
+      const attempt = (job.trigger.overloadAttempt ?? 0) + 1;
+      const failedAt = this.now();
+      integer(delay, 'overload delay', 1, 8640000000000000 - failedAt);
+      const wait = Math.max(delay, Math.min(3600000, Math.max(30000,delay) * 2 ** Math.min(8,attempt-1)));
+      recovery = { attempt, failedAt, delay, retryAt: failedAt + wait, requestId, responseId, reason:'server_is_overloaded' };
+    }
     this.#command(interrupted ? 'recordInductionInterruption' : 'recordLearningProviderError', digest(['provider-error', id, eventsHash]), { jobId: id, nativeLogRef, eventsHash, code }, { [recordKey('tree_jobs', id)]: job.revision }, () => {
-      this.#replace(job, { status: 'failed', leaseOwner: null, nativeLogRef, eventsHash, error: { code: interrupted ? 'INDUCTION_INTERRUPTED' : LEARNING_PROVIDER_ERROR, message, nativeCode: code } });
+      this.#replace(job, { status: 'failed', leaseOwner: null, nativeLogRef, eventsHash, ...(recovery ? { recovery } : {}), error: { code: interrupted ? 'INDUCTION_INTERRUPTED' : LEARNING_PROVIDER_ERROR, message, nativeCode: code } });
       return { jobId: id, status: 'failed' };
     }); return this.get(id);
   }
@@ -276,7 +301,7 @@ export class TreeJobs {
     if (job.status !== 'prepared' || message.role !== 'user' || !message.id || message.source?.kind !== 'arcfold/tree-job' || message.source.jobId !== job.id || message.source.inputHash !== job.inputHash || canonicalJson(message.content) !== canonicalJson([{ type: 'text', text: canonicalJson(modelView(job.input)) }])) fail('MESSAGE_CONFLICT', 'Exact host-created input message required before submission');
     this.#command('bindModelMessage', digest(['native-message', id, job.specificationHash]), { jobId: id, message }, { [recordKey('tree_jobs', id)]: job.revision }, () => { this.#replace(job, { nativeMessage: jsonClone(message) }); return { jobId: id, messageId: message.id }; }); return this.get(id);
   }
-  admitInvocation(id, { turn, step, stepStartSeq, requestHash, allowedTools, inputOriginals }) {
+  admitInvocation(id, { turn, step, stepStartSeq, requestHash, allowedTools, inputOriginals, episodeMeasurement }) {
     const job = this.get(id); if (job.status !== 'submitted') fail('JOB_NOT_SUBMITTED', 'Request has no submitted job'); this.assertCurrent(job);
     for (const n of [turn, step, stepStartSeq]) integer(n, 'native position', 0);
     const position = { sessionId: job.nativeSessionId, turn, step, stepStartSeq }, requestId = `dsh-messages-${digest(position)}`, invocationId = digest(['tree_invocation', requestId]);
@@ -287,7 +312,7 @@ export class TreeJobs {
     const tools = [...allowedTools].sort();
     if (!['main', 'script_writer'].includes(job.role) && tools.length || job.role === 'script_writer' && tools.some(t => !WRITER_TOOLS.includes(t))) fail('ROLE_TOOLS', 'Role tools exceed the frozen allowlist');
     this.#command('admitModelInvocation', digest(['admit', invocationId]), { jobId: id, position, requestHash, allowedTools: tools }, { [recordKey('tree_jobs', id)]: job.revision }, () => {
-      this.repo.save('tree_invocations', { id: invocationId, jobId: id, role: job.role, nativeSessionId: job.nativeSessionId, nativeTurn: turn, nativeStep: step, stepStartSeq, ordinal: job.invocationIds.length + 1, modelConfigHash: job.modelConfigHash, promptHash: job.promptHash, inputHash: job.inputHash, requestHash, allowedTools: tools, ...(inputOriginals ? { inputOriginals } : {}), state: 'admitted', ledgerRequestId: requestId });
+      this.repo.save('tree_invocations', { id: invocationId, jobId: id, role: job.role, nativeSessionId: job.nativeSessionId, nativeTurn: turn, nativeStep: step, stepStartSeq, ordinal: job.invocationIds.length + 1, modelConfigHash: job.modelConfigHash, promptHash: job.promptHash, inputHash: job.inputHash, requestHash, allowedTools: tools, ...(episodeMeasurement ? {episodeMeasurement} : {}), ...(inputOriginals ? { inputOriginals } : {}), state: 'admitted', ledgerRequestId: requestId });
       this.#replace(job, { invocationIds: [...job.invocationIds, invocationId] }); return { invocationId, requestId };
     }); return this.repo.get('tree_invocations', invocationId);
   }

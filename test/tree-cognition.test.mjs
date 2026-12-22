@@ -64,7 +64,8 @@ test('S08/S11 path movement, revoked evidence and local scopes',t=>{
   const item=view().find(i=>i.content==='全篇不用某词');
   const frozen=freeze();
   assert.equal(authorize(repo,frozen,{op:'write',kind:'goal',id:other}).ok,false);
-  assert.equal(submit('bad',[next('x',{nodeId:root})],[prev(item,'revise',['x'])]).reason,'SCOPE_EVIDENCE_REQUIRED');
+  const denied={...frozen,allow:r=>r.op!=='transfer'};
+  assert.equal(submit('denied',[next('x',{nodeId:root})],[prev(item,'revise',['x'])],denied).reason,'FORBIDDEN');
   assert.ok(submit('move',[next('x',{content:item.content,nodeId:root})],[prev(item,'revise',['x'])]).ok);
   assert.equal(workView(repo,{nodeIds:[root]}).length,1);
   assert.equal(workView(repo,{nodeIds:[child]}).length,2);
@@ -140,7 +141,7 @@ test('S08/S11/S12 duplicate evidence, protected memory, cross-goal disclosure an
   const again=submit('again',[next('局部条件')]);
   assert.equal(again.items[0].id,a.id);
   const basis=[{id:a.id,version:a.version}];
-  assert.ok(submit('inference',[next('全局推断',{nodeId:root,basis})]).ok);
+  assert.ok(submit('inference',[next('全局推断',{nodeId:root,dependsOn:basis})]).ok);
   assert.equal(workView(repo,{nodeIds:[child]}).length,2);
   const frozen=freeze();
   scope.allow=req=>req.op!=='combine';

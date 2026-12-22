@@ -1,3 +1,4 @@
+import { capture } from './episode-horizon.mjs';
 import { digest } from './contracts.mjs';
 import * as cognition from './cognition.mjs';
 import { processBatch, researchRoot } from './episode-processing.mjs';
@@ -11,9 +12,9 @@ const relevant = change => change.origin !== 'space' &&
   !['evidence', 'conversation', 'complete', 'collapse', 'status'].includes(change.kind);
 
 export class EpisodeScheduler {
-  constructor({ repo, resolveSource, invoke, allow, now = () => Date.parse(repo.now()), maxBytes,
+  constructor({ repo, resolveSource, invoke, allow, now = () => Date.parse(repo.now()), maxBytes, capacity,
     core = cognition, reader, research }) {
-    Object.assign(this, { repo, resolveSource, invoke, allow, now, maxBytes, core, reader, research });
+    Object.assign(this, { repo, resolveSource, invoke, allow, now, maxBytes, capacity, core, reader, research });
     this.active = new Set();
   }
   get state() { return this.repo.get(STATE, GLOBAL); }
@@ -50,6 +51,16 @@ export class EpisodeScheduler {
       if (!seen.has(this.eventId(turn))) this.record(turn, inFlight.has(turn.id) || !existing && turn.status === 'settled' && turn.nodeIds.every(id => through.get(id) >= i));
     });
     for (const task of this.tasks) if (task.status === 'running') this.patch(task, { status: 'ready', recovered: true });
+  }
+  reconcileRecovered(results) {
+    for (const result of results) {
+      const job = this.repo.get('tree_jobs',result.id);
+      if (job?.trigger?.kind !== 'episode' || !(job.status === 'committed' || job.recovery)) continue;
+      const task = this.repo.get(TASK,job.trigger.taskId);
+      if (task?.status !== 'failed' || task.error !== 'RESULT_UNKNOWN' || task.uncertain !== job.id) continue;
+      if (this.retry(task.id) && this.state.done === this.state.epoch)
+        this.save(STATE,this.state,{done:null,scanned:null});
+    }
   }
   activity(id, active) {
     this.ensure();
@@ -98,7 +109,10 @@ export class EpisodeScheduler {
   }
   enqueue(kind, key, data) {
     const id = digest([GLOBAL, kind, key]);
-    return this.repo.get(TASK, id) ?? this.save(TASK, { id }, { kind, status: 'ready', cutoff: this.state.seq, ...data });
+    const cutoff=data.cutoff ?? this.state.seq;
+    const parent=data.parent && this.repo.get(TASK,data.parent);
+    return this.repo.get(TASK,id) ?? this.save(TASK,{id},{kind,status:'ready',cutoff,...data,
+      horizon:parent ? parent.horizon ?? null : capture(this.repo,cutoff)});
   }
   boundary(reason, nodeIds = null) {
     if (!['switch', 'complete', 'compact', 'idle'].includes(reason)) return;
@@ -121,9 +135,13 @@ export class EpisodeScheduler {
   }
   retry(id) {
     const t = this.repo.get(TASK, id);
-    if (t?.status !== 'failed') return;
-    if (this.repo.list('tree_jobs',j => j.trigger?.taskId === id && ['unknown','submitted'].includes(j.status)).length) return;
-    this.patch(t, { status: 'ready', retries: (t.retries ?? 0) + 1 });
+    if (t?.status !== 'failed' || t.error==='MISSING_HORIZON') return false;
+    if (this.repo.list('tree_jobs',j => j.trigger?.taskId === id && (['unknown','submitted'].includes(j.status) || j.resultLost)).length) return false;
+    this.patch(t, { status:'ready',retries:(t.retries ?? 0)+1 });
+    // Reopen only the completed idle pass. No artificial foreground event.
+    if (t.kind==='space' && this.state.done===this.state.epoch)
+      this.save(STATE,this.state,{done:this.state.epoch-1});
+    return true;
   }
   collect() {
     const state = this.state;
@@ -145,6 +163,23 @@ export class EpisodeScheduler {
     }
     this.save(STATE, state, { pending, cursor });
   }
+  // Keep the provider deadline in the task so a fresh process can wake it.
+  nextWake() {
+    const state = this.state;
+    let next = Infinity;
+    for (const task of this.repo.list(TASK,t=>t.status==='waiting')) {
+      if (task.kind === 'space' && (this.active.size || state.idleSince === null)) continue;
+      next = Math.min(next, task.kind === 'space' ? Math.max(task.retryAt,state.idleSince+IDLE) : task.retryAt);
+    }
+    return next;
+  }
+  rootsOf(t) {
+    if (t.rootId) return [t.rootId];
+    return unique((t.eventIds ?? []).flatMap(id=>{
+      const event = this.repo.get(EVENT,id);
+      return event?.paths?.map(path=>path[1] ?? path[0]) ?? event?.nodeIds.filter(n=>!this.repo.get('tree_nodes',n)?.deleted).map(n=>this.root(n)) ?? [];
+    }));
+  }
   due() {
     const s = this.state;
     return !this.active.size && s.idleSince !== null && this.now() - s.idleSince >= IDLE && s.done !== s.epoch;
@@ -158,9 +193,20 @@ export class EpisodeScheduler {
     try {
       if (t.kind === 'read') await processBatch(this, t, t.eventIds.map(id => this.repo.get(EVENT, id)));
       else await researchRoot(this, t);
-      this.patch(t, { status: 'done', error: null });
+      this.patch(t, { status: 'done', error: null, submission:null, unread:[], waitingFor:null, uncertain:null });
     } catch (e) {
-      this.patch(t, { status: 'failed', error: e.code ?? 'episode_failure', unread: e.unread ?? [] });
+      const job = e.code === 'OVERLOAD_WAIT' && this.repo.list('tree_jobs',j =>
+        j.trigger?.taskId === t.id && j.status === 'failed' && j.recovery)
+        .sort((a,b)=>b.enqueuedOrder-a.enqueuedOrder)[0];
+      if (job) {
+        this.patch(t, {status:'waiting', retryAt:job.recovery.retryAt, waitingFor:job.id,
+          error:e.code, unread:e.unread ?? []});
+      } else {
+        const unresolved = e.code === 'RESULT_UNKNOWN' ? this.repo.list('tree_jobs',j =>
+          j.trigger?.taskId === t.id && ['submitted','unknown'].includes(j.status)) : [];
+        this.patch(t, {status:'failed', error:e.code ?? 'episode_failure', unread:e.unread ?? [],
+          uncertain:unresolved.length===1 ? unresolved[0].id : null});
+      }
     }
     this.collect();
   }
@@ -173,7 +219,13 @@ export class EpisodeScheduler {
     const changed = Object.keys(completed).filter(id => previous[id] !== completed[id]);
     if (changed.length) this.boundary('complete',changed);
     if (digest(previous) !== digest(completed)) this.save(STATE,this.state,{ completed });
-    const epoch = this.due() ? this.state.epoch : null;
+    for (const task of this.repo.list(TASK,t=>t.status==='waiting')) {
+      if (task.retryAt > this.now() || task.kind === 'space' && !this.due()) continue;
+      this.patch(task,{ status:'ready', retryAt:null, retries:(task.retries ?? 0)+1 });
+    }
+    const state = this.state;
+    const resume = state.scanned !== state.epoch || this.repo.list(TASK,t=>t.status==='ready').length>0;
+    const epoch = this.due() && resume ? state.epoch : null;
     if (epoch !== null) this.boundary('idle');
     for (;;) {
       const task = this.tasks.find(t => t.status === 'ready' && t.kind !== 'space');
@@ -182,18 +234,43 @@ export class EpisodeScheduler {
     }
     if (epoch === null || !this.due() || this.state.epoch !== epoch) return;
     const pending = this.state.pending;
+    const dependencies = this.tasks.filter(t=>t.kind!=='space' &&
+      (t.status==='waiting' || t.status==='failed' && (t.waitingFor || ['RESULT_UNKNOWN','LEARNING_UNKNOWN','JOB_STALE'].includes(t.error))));
+    const blocked = new Set(dependencies.flatMap(t=>this.rootsOf(t)));
     for (const rootId of unique(pending.map(c => c.rootId))) {
       if (!this.due() || this.state.epoch !== epoch) return;
-      const changes = pending.filter(c => c.rootId === rootId);
-      const interrupted = this.tasks.find(x => x.kind === 'space' && x.rootId === rootId && ['failed','ready'].includes(x.status));
-      if (interrupted?.status === 'failed') this.retry(interrupted.id);
-      const task = interrupted ? this.repo.get(TASK,interrupted.id) : this.enqueue('space', [rootId, epoch], { rootId, changes });
-      if (task.status === 'ready') await this.execute(task);
-      const state = this.state;
-      if (task.status === 'done') this.save(STATE, state, { pending: state.pending.filter(c =>
-        c.rootId !== rootId || !task.changes.some(old => old.seq === c.seq)) });
+      if (blocked.has(rootId) || this.tasks.some(t=>t.rootId===rootId && t.kind==='space' && t.status==='waiting')) continue;
+      // A paused spatial pass owns only its original changes. Drain newer
+      // ones separately, even if both are now eligible in this idle period.
+      let changes = pending.filter(c => c.rootId === rootId);
+      while (changes.length && this.due() && this.state.epoch===epoch) {
+        const earlier=this.tasks.filter(x=>x.kind==='space' && x.rootId===rootId);
+        // A newer horizon gets a distinct identity. A failed historical pass
+        // cannot absorb later changes or masquerade as the new one.
+        const interrupted=earlier.find(x=>x.status==='ready') ?? earlier.find(x=>x.status==='failed' &&
+          (x.submission || x.cutoff===this.state.seq && digest(x.changes)===digest(changes)));
+        if (interrupted?.status === 'failed') this.retry(interrupted.id);
+        const key = earlier.some(x=>x.id===digest([GLOBAL,'space',[rootId,epoch]]) && x.status==='done')
+          ? [rootId,epoch,digest(changes)] : [rootId,epoch];
+        const task = interrupted ? this.repo.get(TASK,interrupted.id) : this.enqueue('space',key,{rootId,changes});
+        if (task.status === 'ready') await this.execute(task);
+        const state = this.state;
+        if (task.status !== 'done') break;
+        const outstanding = changes.filter(c=>!task.changes.some(old=>old.seq===c.seq));
+        if (outstanding.length===changes.length) break;
+        this.save(STATE, state, { pending: state.pending.filter(c =>
+          c.rootId !== rootId || !task.changes.some(old => old.seq === c.seq)) });
+        changes = outstanding;
+      }
     }
     const s = this.state;
-    if (s.epoch === epoch) this.save(STATE, s, { done: epoch });
+    if (s.epoch === epoch) {
+      const waiting = this.tasks.some(t=>t.status==='waiting');
+      const unfinished = this.tasks.some(t=>['failed','ready','running'].includes(t.status)) || s.pending.length>0;
+      // Scanning a queue is not proof that the research completed.
+      this.save(STATE,s,{ scanned:epoch, done:waiting ? null : epoch,
+        waitingRoots:[...blocked], researchState:waiting ? 'waiting' :
+          unfinished ? 'blocked' : 'complete' });
+    }
   }
 }

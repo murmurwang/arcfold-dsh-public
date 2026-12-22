@@ -1,3 +1,4 @@
+import { eligible } from './episode-horizon.mjs';
 import { liveBasis } from './modeling.mjs';
 import { randomUUID } from 'node:crypto';
 import { digest, fail, oneOf, shape, sourceRefs, text, validateShort, validateLong, validateMethodLink } from './contracts.mjs';
@@ -56,7 +57,7 @@ function boundQuestions(record) {
 }
 
 function itemView(repo, scope, row, learning) {
-  requireThat(active(row), 'INACTIVE_ITEM');
+  requireThat(active(row) && eligible(repo,scope,row), 'INACTIVE_ITEM');
   goal(repo, scope, row.nodeId);
   const { id, kind, nodeId, activeVersion: version, userProtected } = row;
   requireThat(permits(scope, read('candidate', id, version)), 'FORBIDDEN');
@@ -112,7 +113,8 @@ function check(repo, scope, request) {
     if (op === 'write') goal(repo, scope, row.nodeId, true);
   } else {
     goal(repo, scope, id, op === 'write');
-    if (version != null) requireThat(repo.get('tree_nodes', id).revision === version, 'STALE_PATH');
+    if (version != null) requireThat((scope.horizon ? scope.horizon.goals.find(g=>g.id===id) :
+      repo.get('tree_nodes',id))?.revision === version,'STALE_PATH');
   }
   for (const ref of withRefs) check(repo, scope, read(ref.kind ?? 'source', ref.id ?? ref, ref.version ?? 1));
 }
@@ -152,9 +154,9 @@ function validatePrevious(repo, scope, group) {
     const row = repo.get('tree_items', p.id);
     requireThat(row.nodeId === p.nodeId, 'WRONG_TARGET');
     requireThat(!row.userProtected || ['revise','keep'].includes(p.action), 'USER_PROTECTED');
-    if (scope.purpose === 'extract') requireThat(['revise','keep'].includes(p.action), 'EXTRACT_CONFLICT');
+
     const refs = evidence(repo, scope, p.sourceRefs);
-    if (scope.itemSources?.[p.id]) requireThat(p.sourceRefs.every(id => scope.itemSources[p.id].includes(id)), 'FOREIGN_EVIDENCE');
+
     const old = repo.get('tree_item_versions', versionKey(row.id, row.activeVersion));
     if (old.sourceKind === 'user_expressed' && !['keep','revise'].includes(p.action))
       verified(refs.filter(ref => !old.sourceRefs.some(r => same(r,ref))),scope.resolveSource,true);
@@ -226,7 +228,7 @@ function cause(scope, row) {
   return { purpose:scope.purpose, cutoff:scope.cutoff ?? null, revision:(row?.revision ?? 0) + 1 };
 }
 function writeCurrent(repo, scope, input, parents) {
-  shape(input,['ref','nodeId','kind','sourceKind','subject','reason','sourceRefs'],['content','questions','basis']);
+  shape(input,['ref','nodeId','kind','sourceKind','subject','reason','sourceRefs'],['content','questions','basis','dependsOn']);
   const { ref, nodeId, kind, sourceKind, subject, reason } = input;
   text(subject, 'subject'); text(reason,'reason');
   oneOf(kind, ['understanding','fact','method'], 'kind');
@@ -236,9 +238,21 @@ function writeCurrent(repo, scope, input, parents) {
   const prior = parents[0]?.p.action === 'revise' ? parents[0] : null;
   const row = prior?.row, old = prior?.old;
   const refs = evidence(repo, scope, input.sourceRefs, sourceKind === 'user_expressed' && old?.sourceKind !== sourceKind);
-  if (parents.length && scope.itemSources) requireThat(input.sourceRefs.every(id =>
-    parents.some(({p}) => scope.itemSources[p.id]?.includes(id))), 'FOREIGN_EVIDENCE');
-  for (const basis of input.basis ?? []) check(repo, scope, { op:'combine',kind:'candidate',id:basis.id,version:basis.version,withRefs:input.sourceRefs });
+  const references = list => {
+    requireThat(Array.isArray(list),'INVALID_BASIS');
+    return list.map(({id,version}) => {
+      check(repo, scope, { op:'combine',kind:'candidate',id,version,withRefs:input.sourceRefs });
+      return {itemId:id,version};
+    });
+  };
+  // Derivation is immutable. Only an explicit live requirement can expire.
+  const lineage = union([...parents.map(({p})=>({itemId:p.id,version:p.version})),
+    ...references(input.basis ?? [])]);
+  const dependencies = input.dependsOn === undefined ? old?.cognitionBasis?.basis ?? old?.model?.basis ?? [] :
+    references(input.dependsOn);
+  const cognitionBasis = {basis:dependencies};
+  for (const parent of parents) if (nodeId !== parent.row.nodeId)
+    check(repo, scope, {op:'transfer',kind:'candidate',id:parent.row.id,version:parent.old.version,withRefs:input.sourceRefs});
   const content = input.content ?? old?.content;
   if (kind === 'method') {
     if (!old || !same(content, old.content)) {
@@ -254,15 +268,12 @@ function writeCurrent(repo, scope, input, parents) {
   if (prior) {
     requireThat(kind === row.kind, 'WRONG_KIND');
     const unchanged = same(old.content, content) && sourceKind === old.sourceKind && (!old.subject || subject === old.subject);
-    if (row.userProtected) requireThat(unchanged && nodeId === row.nodeId, 'USER_PROTECTED');
-    if (scope.purpose === 'extract') requireThat(unchanged && prior.p.questionActions.every(a => a.action === 'keep'), 'EXTRACT_CONFLICT');
-    if (nodeId !== row.nodeId) {
-      requireThat(unchanged && old.sourceRefs.every(r => refs.some(s => same(r,s))), 'SCOPE_EVIDENCE_REQUIRED');
-      check(repo, scope, { op:'transfer', kind:'candidate', id:row.id,version:old.version,withRefs:input.sourceRefs });
-    }
+    if (row.userProtected) requireThat(unchanged && nodeId === row.nodeId && same(dependencies,old.cognitionBasis?.basis ?? old.model?.basis ?? []), 'USER_PROTECTED');
     if (old.sourceKind === 'user_expressed' && !unchanged)
       verified(refs.filter(ref => !old.sourceRefs.some(r => same(r,ref))), scope.resolveSource, true);
-    if (unchanged && row.nodeId === nodeId && same(boundQuestions(old), questions))
+    if (unchanged && row.nodeId === nodeId && same(boundQuestions(old), questions) &&
+        refs.every(r=>old.sourceRefs.some(s=>same(r,s))) && !input.basis?.length &&
+        same(dependencies,old.cognitionBasis?.basis ?? old.model?.basis ?? []))
       return { ref, id:row.id, version:old.version, nodeId };
   }
   // Two independently retried batches must not create a second identity from
@@ -274,7 +285,9 @@ function writeCurrent(repo, scope, input, parents) {
       requireThat(active(other), 'RETIRED_CLAIM');
       check(repo,scope,read('candidate',other.id,other.activeVersion));
       const comparable = rows => rows.map(({question,choice,clues}) => [question,choice,clues ?? null]);
-      requireThat(same(comparable(questions),comparable(boundQuestions(record))), 'USE_EXISTING_ITEM');
+      requireThat(same(comparable(questions),comparable(boundQuestions(record))) &&
+        same(record.cognitionBasis?.basis ?? record.model?.basis ?? [],dependencies) &&
+        same(record.lineage ?? [],lineage), 'USE_EXISTING_ITEM');
       return {ref,id:other.id,version:other.activeVersion,nodeId};
     }
   }
@@ -283,8 +296,7 @@ function writeCurrent(repo, scope, input, parents) {
   verified(sourceList, scope.resolveSource);
   if (kind === 'method') method(repo, id, version, content, prior);
   repo.save('tree_item_versions', { id:versionKey(id,version), itemId:id, version, content, questions,
-    subject, sourceKind, sourceRefs:sourceList, reason, cognitionBasis:input.basis ? {basis:input.basis.map(({id,version}) => ({itemId:id,version}))}
-      : old?.cognitionBasis ?? {basis:old?.model?.basis ?? []}, supersedes:old?.version ?? null });
+    subject, sourceKind, sourceRefs:sourceList, reason, cognitionBasis, lineage, supersedes:old?.version ?? null });
   const originChain = row?.originChain ?? [nodeId];
   repo.save('tree_items', { originNodeId:nodeId, userProtected:false, ...row, id, kind, nodeId,
     originChain:originChain.at(-1) === nodeId ? originChain : [...originChain,nodeId],
@@ -327,7 +339,7 @@ export function commitGroup(repo, scope, group) {
       for (const entry of items) {
         const row = repo.get('tree_items',entry.id);
         requireThat(active(row) && row.activeVersion === entry.version,'DEPENDENCY_CONFLICT');
-        itemView(repo,scope,row,true);
+        itemView(repo,{...scope,horizon:null},row,true);
       }
       const result = { ok:true, groupId, items, rejected:[] };
       const history = previous.map(p => ({ ...p, sourceRefs:evidence(repo,scope,p.sourceRefs) }));

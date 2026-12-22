@@ -24,7 +24,7 @@ const diagnosticCodes = new Set([
 export const chatGPTPlanProvider = accountId => providerPrefix + accountId;
 export const isChatGPTPlanProvider = provider => typeof provider === 'string' && provider.startsWith(providerPrefix);
 
-function wireRequest(options, sol) {
+export function wireRequest(options, sol) {
   if ((!sol && !CHATGPT_PLAN_MODELS.includes(options.model)) || options.temperature !== undefined || options.stop !== undefined
       || options.reasoningEffort !== undefined && options.reasoningEffort !== 'medium')
     throw new LlmError('此 ChatGPT 订阅模型无法使用当前请求参数。', 'CHATGPT_REQUEST_UNSUPPORTED');
@@ -67,14 +67,15 @@ function wireRequest(options, sol) {
   return { payload, toolNames: new Set(tools.map(tool => tool.name)) };
 }
 
+export const planBodyLimit = 16 * 1024 * 1024;
 function serializeRequest(payload, tier) {
   const body = JSON.stringify(tier ? { ...payload, service_tier: tier } : payload);
-  if (Buffer.byteLength(body) > 16 * 1024 * 1024)
+  if (Buffer.byteLength(body) > planBodyLimit)
     throw new LlmError('本轮内容超出 ChatGPT 订阅接入支持的大小。', 'CHATGPT_REQUEST_UNSUPPORTED');
   return body;
 }
 
-function remoteFailure(code, status, param, requestId) {
+function remoteFailure(code, status, param, requestId, role) {
   // Keep structured identifiers only. Provider messages can contain prompt
   // fragments and must not reach the session log or UI.
   const safeCode = typeof code === 'string' && /^[a-z][a-z0-9_]{0,95}$/.test(code) ? code : null;
@@ -91,6 +92,8 @@ function remoteFailure(code, status, param, requestId) {
     return failure('ChatGPT 套餐额度暂不可用。请在 ChatGPT 设置中查看额度后再发起。', 'CHATGPT_PLAN_LIMIT');
   if (status === 404 || code === 'model_not_found')
     return failure('此订阅模型当前不可用。请刷新可用模型并重新选择。', 'CHATGPT_MODEL_UNAVAILABLE');
+  if (role === 'learning' && (status === 400 || status === 422) && code === 'context_length_exceeded')
+    return failure('请求超过当前模型上下文。','CONTEXT_WINDOW_EXCEEDED');
   if (status === 400 || status === 422)
     return failure('OpenAI 拒绝了本轮请求的参数。', 'CHATGPT_REQUEST_REJECTED');
   if (status >= 500)
@@ -194,12 +197,27 @@ function inductionDeadline() {
   };
 }
 
-async function* responseChunks(response, model, toolNames, signal, requestedTier, progress) {
+// Only the matching terminal failure of an output-free learning response
+// establishes a retryable overload. A standalone error can precede a broken stream.
+function overloadDelay(headers) {
+  const delays = [];
+  for (const [key, scale] of [['retry-after-ms', 1], ['retry-after', 1000]]) {
+    const raw = headers?.[key];
+    if (raw == null) continue;
+    const ms = Math.ceil(Number(raw) * scale);
+    if (!/^\d+(?:\.\d+)?$/.test(String(raw)) || !Number.isSafeInteger(ms) || ms > 8640000000000000 - Date.now()) throw malformed('retry-delay');
+    delays.push(ms);
+  }
+  return Math.max(0, ...delays);
+}
+
+async function* responseChunks(response, model, toolNames, signal, requestedTier, progress, role) {
   const contentType = response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
   // Plan inference can return SSE without Content-Type. In that case the
   // stream must still pass the same event, model, terminal and usage checks.
   if (!response.body || contentType && contentType !== 'text/event-stream') throw malformed('content-type');
   const decoder = new TextDecoder('utf-8', { fatal: true });
+  let overload, failed, outputSeen = false;
   let identity, completed, bytes = 0, nextIndex = 0;
   const liveText = new Map();
   const pending = [];
@@ -221,9 +239,34 @@ async function* responseChunks(response, model, toolNames, signal, requestedTier
     let value;
     try { value = JSON.parse(event.data); } catch { throw malformed('event-json'); }
     if (completed || !value || typeof value.type !== 'string' || event.event && event.event !== value.type) throw malformed('event-type');
-    if (value.type === 'error' || value.type === 'response.failed')
-      throw remoteFailure(value.code ?? value.response?.error?.code, undefined,
-        value.param ?? value.response?.error?.param, responseRequestId(response.headers));
+    if (identity && (value.response_id != null && value.response_id !== identity ||
+        value.response?.id != null && value.response.id !== identity ||
+        value.response?.model != null && value.response.model !== model)) throw malformed('response-identity');
+    if (failed || (overload && value.type !== 'response.failed')) throw malformed('conflicting-terminal');
+    if (value.type === 'error' || value.type === 'response.failed') {
+      const detail = value.response?.error ?? value.error ?? value;
+      const requestId = responseRequestId(response.headers);
+      if (role !== 'learning' || detail.code !== 'server_is_overloaded')
+        throw remoteFailure(detail.code, undefined, detail.param, requestId, role);
+      if (!identity || outputSeen || !/^resp_[a-zA-Z0-9_-]{1,128}$/.test(identity) ||
+          (value.error?.code != null && value.error.code !== detail.code) ||
+          (value.code != null && value.code !== detail.code)) throw interrupted();
+      const delay = Math.max(overloadDelay(detail.headers), overloadDelay(value.headers),
+        overloadDelay({'retry-after-ms':response.headers.get('retry-after-ms'),'retry-after':response.headers.get('retry-after')}));
+      if (value.type === 'error') {
+        overload = { delay };
+        return;
+      }
+      const r = value.response;
+      if (r?.id !== identity || r.model !== model || r.status !== 'failed' ||
+          r.error?.code !== detail.code || !Array.isArray(r.output) || r.output.length) throw interrupted();
+      const providerRetryAfterMs = Math.max(delay, overload?.delay ?? 0) || 60000;
+      failed = new LlmError('模型服务过载，本次研究请求未完成。响应编号 ' + identity,
+        'CHATGPT_LEARNING_OVERLOADED', { providerRetryAfterMs, requestId: /^req_[a-z0-9]{8,100}$/i.test(requestId) ? requestId : undefined });
+      return;
+    }
+    if (!['response.created','response.in_progress','response.metadata','response.completed'].includes(value.type) ||
+        value.response?.output?.length) outputSeen = true;
     if (value.type === 'response.incomplete') throw interrupted();
     if (value.type === 'response.created') {
       if (identity || typeof value.response?.id !== 'string' || !value.response.id || value.response.model !== model)
@@ -249,6 +292,7 @@ async function* responseChunks(response, model, toolNames, signal, requestedTier
     parser.feed(decoder.decode());
   } catch (error) { throw error instanceof LlmError ? error : interrupted(error?.cause ?? error); }
   signal.throwIfAborted();
+  if (failed) throw failed;
   if (!completed) throw interrupted();
   // Deliver tool calls only after a successful terminal event and recheck the entire output first.
   const blocks = completedBlocks(completed, toolNames);
@@ -348,7 +392,7 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
             ...(chatKey ? { 'session-id': chatKey } : {}),
             ...attributionHeaders(), Accept: 'text/event-stream', 'Content-Type': 'application/json', Authorization: 'Bearer ' + token,
           } });
-          return { response, signal, requestedTier: tier ?? 'standard' };
+          return { response, signal, role, requestedTier: tier ?? 'standard' };
         } catch (error) {
           signal.throwIfAborted();
           const { failure, retry } = sendFailure(error);
@@ -369,11 +413,11 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
       if (!response.ok) {
         const content = await response.json().catch(() => null);
         throw remoteFailure(content?.error?.code ?? content?.code, response.status,
-          content?.error?.param, responseRequestId(response.headers));
+          content?.error?.param, responseRequestId(response.headers), result.role);
       }
       let replay;
       try {
-        for await (const chunk of responseChunks(response, options.model, toolNames, signal, result.requestedTier, extension?.progress)) {
+        for await (const chunk of responseChunks(response, options.model, toolNames, signal, result.requestedTier, extension?.progress, result.role)) {
           if (chunk.type === 'finish') replay = chunk.replayState?.response?.output;
           yield chunk;
         }

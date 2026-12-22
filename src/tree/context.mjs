@@ -283,7 +283,7 @@ export class ContextBuilder extends DomainService {
   #activeRow(item, available = this.resolveSource) {
     if (item.lifecycle !== 'active' || item.stale || !item.activeVersion) return null;
     const version = this.repo.get('tree_item_versions', versionId(item.id, item.activeVersion));
-    if (!version || version.sourceRefs.some(ref => !available(ref)) || !liveBasis(this.repo, version.model)) return null;
+    if (!version || version.sourceRefs.some(ref => !available(ref)) || !liveBasis(this.repo, version.model) || !liveBasis(this.repo,version.cognitionBasis)) return null;
     if (item.kind === 'method') {
       const method = this.repo.get('tree_methods', digest(['method', item.id, item.activeVersion]));
       return method && !method.pendingScriptRequests.length ? { item, version, method } : null;

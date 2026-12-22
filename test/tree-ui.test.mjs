@@ -457,3 +457,15 @@ test('goal panel shows what the judgment before the answer changed in the tree t
   assert.match(changes.textContent, /用户确认导览图属于开放日筹备/);
   assert.match(changes.textContent, /改名：我办好社区开放日 → 我办好博物馆开放日/);
 });
+
+test('goal tree shows a scoped research delay and removes it after resumption',async t=>{
+  const f=uiFixture(t),rootId=f.create('合成待研究目标');
+  const task=f.repo.transaction(()=>f.repo.save('tree_episode_tasks',{id:'delayed',rootId,kind:'time',status:'waiting',
+    cutoff:1,retryAt:Date.now()+349000,error:'OVERLOAD_WAIT'}));
+  const dom=await domFixture(t,f);
+  await dom.render(React.createElement(TreeView,{source:dom.source}));
+  assert.match(document.body.textContent,/合成待研究目标的时间研究暂停。模型服务过载。最早于/);
+  f.repo.transaction(()=>f.repo.save('tree_episode_tasks',{...task,status:'done'},task.revision));
+  await dom.click('刷新');
+  assert.doesNotMatch(document.body.textContent,/模型服务过载/);
+});

@@ -110,6 +110,6 @@ test('native user → attribution → A → combined evidence → time → idle 
   step=5;await f.turn(agent,'再做一次本地临时预览');
   const final=JSON.stringify(trace.at(-1).request);
   assert.ok(final.includes(revised)&&final.includes(local)&&!final.includes(old)&&!final.includes('何时必须介入'),report());
-  writeFileSync(join(f.root,'flow.json'),JSON.stringify({trace,report:JSON.parse(report()),tasks:s.tasks},null,2));
+  writeFileSync(join(process.env.EPISODE_EVIDENCE ?? f.root,'flow.json'),JSON.stringify({trace,report:JSON.parse(report()),tasks:s.tasks},null,2));
   t.diagnostic(report());
 });

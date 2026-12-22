@@ -48,6 +48,7 @@ export class NativeModelRecords {
       provider: options.provider, model: options.model, reasoningEffort: options.reasoningEffort ?? null,
       maxTokens: options.maxTokens ?? null, endedAt: null, startedAt: this.repo.now(), usage: null, usageStatus: 'missing',
       usageSource: 'dsh-native-adapter', adapterUsage: null, cost: null, priceStatus: 'unknown', finish: null });
+    let overload;
     let finish = null, usage = null, adapterUsage = null, usageStatus = 'missing', exhausted = false;
     try {
       for await (const chunk of next()) {
@@ -65,6 +66,12 @@ export class NativeModelRecords {
           finish = chunk.reason?.kind ?? 'unknown';
           if (subscription) {
             serviceTier = planTier(chunk);
+            const failure = chunk.reason?.failure;
+            if (finish === 'error' && failure?.code === 'CHATGPT_LEARNING_OVERLOADED') {
+              const responseId = / (resp_[a-zA-Z0-9_-]{1,128})$/.exec(failure.message)?.[1];
+              if (responseId && Number.isSafeInteger(failure.providerRetryAfterMs))
+                overload = { responseId, delay:failure.providerRetryAfterMs, requestId:failure.requestId ?? null };
+            }
             // The host requires plain protocol data. Consume the private tier here.
             const { [Symbol.for('arcfold.chatgptPlanTier')]: _tier, ...terminal } = chunk;
             yield terminal;
@@ -77,7 +84,7 @@ export class NativeModelRecords {
     } finally {
       const status = exhausted && ['stop', 'tool-calls', 'max-tokens'].includes(finish) ? 'response_received'
         : finish === 'error' ? 'failed' : finish === 'aborted' || options.signal?.aborted ? 'cancelled' : 'unknown';
-      this.write(requestId, { status, finish, usage, usageStatus, adapterUsage, endedAt: this.repo.now(),
+      this.write(requestId, { status, finish, ...(overload && exhausted ? { overload } : {}), usage, usageStatus, adapterUsage, endedAt: this.repo.now(),
         ...(subscription && status === 'response_received' ? { serviceTier } : {}) });
     }
   }

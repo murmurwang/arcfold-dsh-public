@@ -1,3 +1,6 @@
+import { submit } from './episode-submission.mjs';
+import { screen } from './episode-decisions.mjs';
+import { boundaryView } from './episode-horizon.mjs';
 import { progressFor, updateProgress } from './episode-summary.mjs';
 import { digest } from './contracts.mjs';
 import { episodePrompt } from './episode-prompt.mjs';
@@ -26,9 +29,15 @@ function material(s, source) {
     call: x.toolCallId ?? null, error: x.isError ?? null, origin: x.origin ?? null };
 }
 function makeScope(s,t,purpose,ids,refs,rootId) {
+  const excludedRefs=s.events.filter(e=>e.seq>t.cutoff).flatMap(e=>e.refs.map(r=>digest(r)));
+  check(!refs.some(r=>excludedRefs.includes(digest(r))),'FUTURE_SOURCE');
   const nodeIds = ids.filter(id => !s.allow || s.allow({ op: 'read', kind: 'goal', id }) === true);
-  const scope = s.core.freezeScope(s.repo, { purpose, batchId: t.id, cutoff: t.cutoff, rootId, nodeIds,
-    writableNodeIds: nodeIds.filter(id => !s.allow || s.allow({ op: 'write', kind: 'goal', id }) === true),
+  const scope = s.core.freezeScope(s.repo, { purpose, horizon:t.horizon, excludedRefs, batchId: t.id, cutoff: t.cutoff, rootId, nodeIds,
+    writableNodeIds: nodeIds.filter(id => {
+      const prior=t.horizon.goals.find(g=>g.id===id), node=s.repo.get('tree_nodes',id);
+      return prior?.name===node.name && prior.description===(node.description ?? '') &&
+        (!s.allow || s.allow({ op:'write',kind:'goal',id })===true);
+    }),
     sources: unique(refs.map(r => original(s,r)).filter(Boolean)), resolveSource: s.resolveSource, allow: s.allow });
   scope.sources = scope.sources.filter(r => authorized(s, scope, 'read', 'source', r));
   return scope;
@@ -42,17 +51,20 @@ function linkEvents(scope,events) {
   }
 }
 function options(s,t,scope) {
-  return { repo: s.repo, scope, maxBytes: s.maxBytes, checkpoint: t.checkpoint,
+  const rejected=new Set(s.repo.list('tree_jobs',j=>j.trigger?.taskId===t.id &&
+    j.providerRejected===true && j.error?.code==='CONTEXT_WINDOW_EXCEEDED')
+    .map(j=>digest({prompt:j.input.instructions,input:j.input.payload})));
+  return { repo: s.repo, scope, rejected, capacity:s.capacity, maxBytes: s.maxBytes, checkpoint: t.checkpoint,
     saveCheckpoint: checkpoint => s.patch(t,{ checkpoint }),
     invoke: packet => {
       const scope = packet.scope;
       check(scope.nodeIds.every(id => authorized(s,scope,'read','goal',{ id })), 'scope_changed');
-      const key = digest([t.id, t.retries ?? 0, packet.prompt, packet.input, scope.paths]);
+      const key = digest([t.id, packet.prompt, packet.input, scope.paths,scope.cutoff,scope.candidates]);
       const withRefs = scope.allow ? scope.sources.map(identity) : [];
       const checks = [...scope.sources.map(r => ({ kind:'source',op:'combine',...identity(r) })),
         ...scope.candidates.map(r => ({ kind:'candidate',op:'combine',...identity(r) }))];
-      if (t.kind === 'time') for (const hit of t.matches.filter(h => scope.candidates.some(c => same(c,h)))) {
-        checks.push({ kind:'candidate',op:'transfer',...identity(hit) });
+      if (t.kind === 'time') for (const hit of t.matches.filter(h => scope.candidates.some(c => c.id===h.id))) {
+        checks.push({ kind:'candidate',op:'transfer',...identity(scope.candidates.find(c=>c.id===hit.id)) });
         for (const f of hit.facts) for (const source of [f,...f.context])
           checks.push({ kind:'source',op:'transfer',...identity(source) });
       }
@@ -73,28 +85,26 @@ function options(s,t,scope) {
 }
 function observe(s,t,report) {
   const { complete, reason, calls, reads, expanded, unopened, unread } = report;
-  const audit = JSON.parse(JSON.stringify({ complete, reason, calls, reads, expanded, unopened, unread }));
+  const audit = JSON.parse(JSON.stringify({ checkpoint:report.checkpoint, complete, reason, calls, reads, expanded, unopened, unread }));
   s.patch(t,{ attempts: [...(t.attempts ?? []), audit] });
   if (!complete) throw failure(reason ?? 'unread',unread);
 }
-function commit(s,t,scope,groups) {
+async function commit(s,t,scope,groups,progress=null,decisions=null) {
   check(Array.isArray(groups),'invalid_groups');
-  const rejected = [];
-  for (const group of groups) {
-    check(group && Array.isArray(group.current) && Array.isArray(group.previous) &&
-      group.current.length + group.previous.length, 'invalid_group');
-    const groupId = digest([t.id,scope.purpose,group.current ?? null,group.previous ?? null]);
-    const result = s.core.receipt(s.repo,t.id,groupId) ??
-      s.core.commitGroup(s.repo,scope,{ ...group,groupId });
-    if (!result?.ok) rejected.push(...(result?.rejected?.length ? result.rejected : [{ reason: result?.reason ?? 'rejected' }]));
-    else s.patch(t, { committed: { ...t.committed, [groupId]: result.items } });
+  await submit(s,t,scope,decisions ?? [{groups}],progress,options,observe);
+  if (progress) {
+    const {part,summaries,input}=progress;
+    if (summaries.length) {
+      const turns=t.eventIds.map(id=>eventInput(s,s.repo.get('tree_episode_events',id),scope));
+      updateProgress(s.repo,scope,{...input,part,turns},summaries);
+    }
+    s.patch(t,{submission:null,extractedParts:[...(t.extractedParts ?? []),part]});
   }
-  if (rejected.length) throw failure('rejected', rejected);
 }
 function transfer(s,t,scope,matches,opened,newIds) {
   check(Array.isArray(matches),'invalid_matches');
-  const hits = structuredClone(t.hits ?? []), denied = [];
-  for (const m of matches) {
+  const hits = structuredClone(t.hits ?? []), denied = [], invalid=[];
+  for (const m of matches) try {
     check(m && typeof m.fact === 'string' && m.fact.trim() && typeof m.reason === 'string' && m.reason.trim() &&
       Array.isArray(m.sourceIds) && m.sourceIds.some(id => newIds.has(id)) &&
       m.sourceIds.every(id => scope.sources.some(r => r.id === id)), 'invalid_evidence');
@@ -110,8 +120,12 @@ function transfer(s,t,scope,matches,opened,newIds) {
     if (!hit) hits.push(hit = { ...identity(item), rootId: s.root(item.nodeId), facts: [] });
     for (const f of facts) if (newIds.has(f.id) && !hit.facts.some(r => same(f,r)))
       hit.facts.push({ ...f, reason:m.reason, fact:m.fact, context:facts.filter(x => !newIds.has(x.id)) });
+  } catch (err) {
+    if (!['invalid_evidence','not_expanded'].includes(err.code)) throw err;
+    invalid.push({proposal:m,reason:err.code});
   }
   s.patch(t,{ hits, denied: [...(t.denied ?? []), ...denied] });
+  return invalid;
 }
 function eventInput(s,e,scope) {
   const sources = e.refs.map(ref => scope.sources.find(r => digest(r.ref) === digest(ref)));
@@ -184,38 +198,56 @@ async function readPart(s,t,scope,input,candidates,path,extract,match,newIds,tok
     const disclosed = new Set([...newIds,...(input.background?.sources ?? []).map(r => r.id),
       ...(report.reads ?? []).filter(r => r.kind === 'source').map(r => r.id)]);
     const matchedScope = { ...scope,sources:scope.sources.filter(r => disclosed.has(r.id)) };
-    transfer(s,t,matchedScope,matches,[...items,...others.filter(i => [...(prior?.expanded ?? []),...(report.expanded ?? [])].some(r => same(i,r)))],newIds);
+    const opened=[...items,...others.filter(i=>[...(prior?.expanded ?? []),...(report.expanded ?? [])].some(r=>same(i,r)))];
+    const invalid=transfer(s,t,matchedScope,matches,opened,newIds);
+    if (invalid.length) {
+      // A bad reference cannot undo validated matches. Give the model the
+      // failed subset, not a request to repeat extraction or accepted work.
+      const retry={...payload,duties:['match'],reconsiderMatches:invalid};
+      for (const key of ['existing','progress','writableNodeIds','provisional']) delete retry[key];
+      const revised=await (s.reader ?? research.runWithReads)({...opts,input:retry,
+        prompt:episodePrompt(false,true,'')+'\n仅复核 reconsiderMatches 中无法执行的匹配，核对原件、编号和版本。可继续回查。撤回全部未决匹配时交空 matches。'});
+      observe(s,t,revised);
+      for (const r of revised.reads ?? []) if (r.kind==='source') disclosed.add(r.id);
+      const allowed=scope.sources.filter(r=>disclosed.has(r.id));
+      const remaining=transfer(s,t,{...scope,sources:allowed},revised.result.matches,
+        [...opened,...others.filter(i=>revised.expanded.some(r=>same(r,i)))],newIds);
+      s.patch(t,{matchCorrections:[...(t.matchCorrections ?? []),{invalid,output:revised.result,remaining}]});
+      if (remaining.length) throw failure('invalid_matches',remaining);
+    }
     s.patch(t,{ matched:[...(t.matched ?? []),token] });
   } catch (err) { errors.push(err); }
   if (extract) try {
     const allowed = new Set(input.existing.map(i => i.id));
-    const write = { ...scope,purpose:'extract',nodeIds:[...path],writableNodeIds:input.writableNodeIds,
+    const write = { ...scope,purpose:'extract',nodeIds:[...path],paths:Object.fromEntries([...path].map(id=>[id,scope.paths[id]])),writableNodeIds:input.writableNodeIds,
       candidates:scope.candidates.filter(c => allowed.has(c.id)) };
     const seen = new Set([...input.turns,...(input.background ? [input.background] : [])].flatMap(turn => turn.sources.map(r => r.id)));
     for (const id of newIds) seen.add(id);
     for (const r of report.reads ?? []) if (r.kind === 'source') seen.add(r.id);
-    write.sources = write.sources.filter(r => seen.has(r.id));
-    commit(s,t,write,groups);
-    // A split turn cannot advance a summary until all its fragments arrived.
-    if (report.result.summaries?.length) {
-      const completeTurns = t.eventIds.map(id => eventInput(s,s.repo.get('tree_episode_events',id),write));
-      updateProgress(s.repo,write,{...input,turns:completeTurns},report.result.summaries);
-    }
-    s.patch(t,{ extractedParts:[...(t.extractedParts ?? []),input.part] });
+    check(Array.isArray(groups),'invalid_groups');
+    const decision=screen(groups,input.existing,[...seen]);
+    decision.access.readable=write.sources.map(r=>r.id);
+    await commit(s,t,write,groups,{part:input.part,summaries:report.result.summaries ?? [],input:{progress:input.progress}},[decision]);
   } catch (err) { errors.push(err); }
   if (errors.length) throw errors[0];
 }
 
 export async function processBatch(s,t,events) {
   const first = events[0];
+  if (t.submission) {
+    const {scope,groups,progress}=t.submission;
+    await commit(s,t,{...scope,allow:s.allow,resolveSource:s.resolveSource},groups,progress);
+  }
   const path = new Set((first.paths ?? first.nodeIds.map(id => s.repo.ancestors(id).map(n => n.id))).flat());
-  const ids = s.repo.list('tree_nodes', n => !n.deleted).map(n => n.id);
+  const frozen=boundaryView(s,t);
+  const ids=frozen.map(g=>g.id);
   const rootId = s.root(first.nodeIds[0]);
   const previous = s.events.filter(e => e.seq < first.seq && !e.lateFor && e.sessionId === first.sessionId &&
     e.nodeIds.some(id => first.nodeIds.includes(id)) && (!s.allow ||
       (e.paths ?? [e.nodeIds]).flat().every(id => s.allow({op:'read',kind:'goal',id}) === true)));
   const refs = events.flatMap(e => e.refs);
   const scope = makeScope(s,t,'match',ids,[...refs,...previous.flatMap(e => e.refs)],rootId);
+  scope.writableNodeIds=scope.writableNodeIds.filter(id=>path.has(id));
   check([...path].every(id => scope.nodeIds.includes(id)), 'path_denied');
   scope.sources = scope.sources.filter(x => authorized(s,scope,'combine','source',x));
   linkEvents(scope,[...previous,...events]);
@@ -223,19 +255,25 @@ export async function processBatch(s,t,events) {
   const prior = previous.at(-1);
   const background = prior && prior.refs.every(ref => scope.sources.some(r => digest(r.ref) === digest(ref))) ?
     eventInput(s,prior,scope) : null;
-  const rows = s.core.learningView(s.repo,scope);
+  const rows = s.core.learningView(s.repo,scope).filter(r=>!Object.values(t.committed ?? {}).flat().some(i=>i.id===r.id));
   scope.candidates = rows.map(identity);
   const existing = rows.filter(r => path.has(r.nodeId) && combine(s,scope,r));
-  const created = new Set(Object.values(t.committed ?? {}).flat().map(i => i.id));
-  const candidates = rows.filter(r => !created.has(r.id) && r.questions.length && combine(s,scope,r) && (!t.only || same(t.only,r)) &&
+  const candidates = rows.filter(r => r.questions.length && combine(s,scope,r) && (!t.only || same(t.only,r)) &&
     (!t.only || !r.sourceRefs.some(ref => refs.some(f => digest(f) === digest(ref)))));
   candidates.sort((a,b) => Number(s.root(a.nodeId) !== rootId) - Number(s.root(b.nodeId) !== rootId));
-  const progress = t.only ? [] : progressFor(s.repo,scope,first.nodeIds);
-  const fixed = { progress, cutoff:t.cutoff, background, goals:[...path].map(id => pickGoal(s.repo.get('tree_nodes',id))),
+  const progress = t.only ? [] : progressFor(s.repo,scope,first.nodeIds)
+    .filter(r=>frozen.find(g=>g.id===r.nodeId)?.summary===r.base);
+  const fixed = { progress, cutoff:t.cutoff, background, goals:[...path].map(id => pickGoal(frozen.find(g=>g.id===id))),
     writableNodeIds:scope.writableNodeIds.filter(id => path.has(id)),existing:existing.map(project),
     history:previous.flatMap(e => e.refs.map(ref => scope.sources.find(r => digest(r.ref) === digest(ref))).filter(Boolean)
       .map(r => ({ ...identity(r),turnId:e.turnId,at:e.at }))) };
-  const limit = s.maxBytes ?? 96000;
+  const full = { ...fixed, turns, part:1,parts:1,duties:t.only?['match']:['extract',...(candidates.length?['match']:[])],
+    items:candidates.filter(i=>path.has(i.nodeId)).map(project),
+    directory:candidates.filter(i=>!path.has(i.nodeId)).map(i=>directory(i,s.root(i.nodeId))) };
+  const estimate=research.estimateEpisode({...options(s,t,scope),input:full,
+    prompt:episodePrompt(!t.only,!!candidates.length,s.core.cognitionPrompt),candidates});
+  const limit = estimate.ok ? Infinity : s.maxBytes ?? Math.floor(bytes(full) *
+    Math.min(1,(estimate.inputLimit ?? Infinity)/(estimate.input || 1),(estimate.transport ?? Infinity)/(estimate.bodyBytes || 1)));
   const overhead = bytes(fixed) + bytes(episodePrompt(!t.only,!!candidates.length,s.core.cognitionPrompt)) + 1000;
   const parts = partition(turns,Math.max(0,Math.floor((limit-overhead)*0.8)));
   const partSize = parts.reduce((n,p) => Math.max(n,bytes(p)),0);
@@ -258,7 +296,7 @@ export async function processBatch(s,t,events) {
     for (const batch of batches) {
       const match = !!batch.length;
       if (!match && !extract) continue;
-      const batchScope = { ...scope,purpose:match ? 'match':'extract',
+      const batchScope = { ...scope,purpose:match ? 'match':'extract', writableNodeIds:extract ? scope.writableNodeIds : [],
         candidates:unique([...batch,...(extract ? existing : [])]).map(identity) };
       const token = { part:index+1,candidates:batch.map(identity) };
       if (t.partial?.[digest(token.candidates)]?.part >= index+1) { extract=false; continue; }
@@ -267,7 +305,7 @@ export async function processBatch(s,t,events) {
       extract = false;
     }
   }
-  if (!error || t.matched?.length) {
+  if (!error || t.matched?.length || t.hits?.length) {
     for (const rootId of new Set((t.hits ?? []).map(h => h.rootId))) {
       const prior = s.tasks.filter(x => x.parent === t.id && x.rootId === rootId).flatMap(x => x.matches);
       const matches = t.hits.filter(h => h.rootId === rootId).map(h => ({ ...h,
@@ -280,18 +318,45 @@ export async function processBatch(s,t,events) {
 }
 
 export async function researchRoot(s,t) {
-  const ids = s.repo.list('tree_nodes',n => !n.deleted).map(n => n.id).filter(id => s.root(id) === t.rootId);
+  if (t.submission) {
+    const {scope,groups}=t.submission;
+    return commit(s,t,{...scope,allow:s.allow,resolveSource:s.resolveSource},groups);
+  }
+  const frozen=boundaryView(s,t);
+  const ids=frozen.map(g=>g.id).filter(id=>s.root(id)===t.rootId);
   const history = s.events.filter(e => e.seq <= t.cutoff && e.nodeIds.some(id => ids.includes(id)));
-  const matches = t.matches ?? [];
+  const matches = structuredClone(t.matches ?? []);
   const incoming = matches.flatMap(m => m.facts.flatMap(f => [f,...f.context]));
   const scope = makeScope(s,t,t.kind,ids,incoming.map(f => f.ref),t.rootId);
   check(scope.nodeIds.includes(t.rootId),'root_denied');
-  const goals = scope.nodeIds.map(id => pickGoal(s.repo.get('tree_nodes',id)));
+  // A completed extraction or a sibling task can revise the matched item
+  // before this pass begins. Keep the original match and show both versions.
+  scope.horizon=structuredClone(t.horizon);
+  for (const match of matches) {
+    const saved=scope.horizon.versions[match.id], row=s.repo.get('tree_items',match.id);
+    if (!saved || row?.activeVersion===match.version || row?.lifecycle!=='active' ||
+        row.userProtected || !ids.includes(row.nodeId) || !scope.nodeIds.includes(saved.nodeId) ||
+        !Number.isInteger(row.cognitionCause?.cutoff) || row.cognitionCause.cutoff>t.cutoff) continue;
+    const old=s.repo.get('tree_item_versions',digest(['item_version',match.id,match.version]));
+    if (!old || old.sourceRefs.some(r=>!original(s,r) || scope.excludedRefs.includes(digest(r))) ||
+        s.allow && (!s.allow({op:'read',kind:'candidate',...identity(match),purpose:t.kind,rootId:t.rootId}) ||
+          old.sourceRefs.some(r=>!s.allow({op:'use',kind:'candidate',...identity(match),sourceRef:r,purpose:t.kind,rootId:t.rootId})))) continue;
+    match.matchedVersion={version:match.version,nodeId:saved.nodeId,content:old.content,questions:old.questions ?? []};
+    match.version=row.activeVersion;
+    scope.horizon.versions[row.id]={version:match.version,nodeId:row.nodeId,protected:false};
+  }
+  const goals = scope.nodeIds.map(id => pickGoal(frozen.find(g=>g.id===id)));
   const items = s.core.learningView(s.repo,scope);
+  const unavailable=Object.entries(scope.horizon.versions).filter(([id,v])=>ids.includes(v.nodeId) &&
+    !items.some(i=>i.id===id && i.version===v.version)).map(([id,v])=>({id,version:v.version}));
+  if (unavailable.length) s.patch(t,{unavailable});
+  if (t.kind==='space' && unavailable.some(v=>t.changes?.some(c=>c.itemId===v.id) &&
+      s.repo.get('tree_items',v.id)?.activeVersion!==v.version))
+    throw failure('stale-space',unavailable);
   const refs = [...items.flatMap(i => i.sourceRefs),...history.filter(e => e.nodeIds.every(id => scope.nodeIds.includes(id))).flatMap(e => e.refs)];
   scope.sources = unique([...scope.sources,...refs.map(r => original(s,r)).filter(Boolean)]);
   scope.sources = scope.sources.filter(r => authorized(s,scope,'read','source',r));
-  linkEvents(scope,[...history,...s.events.filter(e => incoming.some(f => e.refs.some(r => r.sha256 === f.ref.sha256)))]);
+  linkEvents(scope,[...history,...s.events.filter(e => e.seq<=t.cutoff && incoming.some(f => e.refs.some(r => r.sha256 === f.ref.sha256)))]);
   scope.candidates = items.map(identity);
   for (const m of matches) {
     check(authorized(s,scope,'transfer','candidate',m,m.facts.map(identity)) &&
@@ -300,13 +365,5 @@ export async function researchRoot(s,t) {
   const report = await (s.research ?? research.runResearch)({ ...options(s,t,scope),mode:t.kind,
     goals,items,matches,changes:t.changes ?? [] });
   observe(s,t,report);
-  if (t.kind === 'time') {
-    scope.itemSources = Object.fromEntries(matches.map(m => {
-      const item = items.find(i => same(i,m));
-      const ids = item.sourceRefs.map(ref => scope.sources.find(r => digest(r.ref) === digest(ref))?.id);
-      return [m.id,[...ids,...m.facts.flatMap(f => [f.id,...f.context.map(r => r.id)]),
-        ...(report.reads ?? []).filter(r => r.kind === 'source').map(r => r.id)]];
-    }));
-  }
-  commit(s,t,scope,report.result.groups);
+  await commit(s,t,scope,report.result.groups,null,report.result.decisions ?? [report.result]);
 }

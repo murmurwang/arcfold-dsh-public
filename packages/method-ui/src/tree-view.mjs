@@ -162,6 +162,18 @@ function Parameter({ source, node, parameter, onDone }) {
   const [value, setValue] = useState(String(parameter.value)), days = parameter.name === 'retentionDays';
   return h('section', null, field(days ? '结束后保留在候选中的天数' : '离开多久后整理（小时）', value, setValue, { type: 'number', min: 1, max: days ? 365 : 168 }), h('small', null, parameter.local?.actor.kind === 'user' ? '由你设置，后台不会覆盖。' : '当前值来自默认设置或上级事项。'), h(Command, { source, endpoint: 'parameters.set', payload: () => ({ nodeId: node.id, name: parameter.name, value: Number(value), expectedRevision: parameter.local?.revision ?? 0 }), onDone }, '保存设置'));
 }
+function ResearchStatus({ nodes }) {
+  const notices = nodes.flatMap(node => (node.researchDelays ?? []).map((entry,i) => {
+    const phase = { read:'历史提取与匹配', time:'时间研究', space:'空间研究' }[entry.kind];
+    const reason = entry.retryAt != null
+      ? '模型服务过载。最早于 ' + new Date(entry.retryAt).toLocaleString() + ' 重新核对权限并继续。'
+      : entry.error === 'JOB_STALE' ? '授权或研究材料已变化，已停止本次处理。'
+      : ['RESULT_UNKNOWN','LEARNING_UNKNOWN'].includes(entry.error) ? '上次请求的结果尚未确认，暂不重复发送。'
+      : '本次接续未完成，已保留研究进度。';
+    return h('p', { key:node.id + ':' + i, role:'status' }, node.name + '的' + phase + '暂停。' + reason);
+  }));
+  return notices.length ? h('div', { className:'tree-research-status' }, notices) : null;
+}
 export function TreeView({ source }) {
   const state = useSource(source), [revision, setRevision] = useState(0), [drawer, setDrawer] = useState(false);
   const selected = state.nodes.some(n => n.id === state.selection) ? state.selection : state.current.paths?.[0]?.at(-1)?.id ?? state.nodes.find(n => !n.parentId)?.id;
@@ -173,6 +185,7 @@ export function TreeView({ source }) {
       button('目标树', () => setDrawer(false), { 'aria-pressed': true })),
       button('刷新', reload, { className: 'tree-refresh' })),
     state.error && h('p', { role: 'alert' }, state.error), h(AttributionRange, { source, state }),
+    h(ResearchStatus, { nodes: state.nodes }),
     h('div', { className: 'tree-columns' + (drawer ? ' tree-drawer-open' : ''), onKeyDown: e => { if (e.key === 'Escape') setDrawer(false); } },
         drawer && button('关闭目标列表', () => setDrawer(false), { className: 'tree-scrim', tabIndex: -1 }),
         h(TreeNavigation, { nodes: state.nodes, selected, navigate }),

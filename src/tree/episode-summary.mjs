@@ -5,7 +5,14 @@ import { authorize } from './cognition.mjs';
 // request receives a prior summary, never a directory-only match.
 function previous(repo,node,scope) {
   const row = node.currentSummaryId && repo.get('tree_summaries',node.currentSummaryId);
-  if (!row || row.sourceRefs.some(ref => scope.resolveSource(ref)?.sha256 !== ref.sha256)) return null;
+  if (!row || row.sourceRefs.some(ref => {
+    const source=scope.resolveSource(ref);
+    return !source || source.revoked || source.deleted || source.sha256!==ref.sha256 ||
+      scope.excludedRefs?.includes(digest(ref)) || scope.allow && !scope.allow({
+        purpose:scope.purpose,rootId:scope.rootId,op:'read',kind:'source',
+        id:source.id ?? digest(['native-source',ref]),version:1
+      });
+  })) return null;
   for (const id of row.throughTurnIds) {
     const turn = repo.get('tree_turns',id);
     if (!turn?.nodeIds.includes(node.id) || turn.assignmentRevision !== row.assignmentVersions[id]) return null;
