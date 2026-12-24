@@ -469,3 +469,24 @@ test('goal tree shows a scoped research delay and removes it after resumption',a
   await dom.click('刷新');
   assert.doesNotMatch(document.body.textContent,/模型服务过载/);
 });
+
+test('goal tree folds research delays into one line and merges repeated reasons',async t=>{
+  const f=uiFixture(t),a=f.create('合成目标甲'),b=f.create('合成目标乙'),retryAt=Date.now()+349000;
+  const rows=[...Array.from({length:3},()=>[a,'time','JOB_STALE']),[a,'space','JOB_STALE'],[a,'time','RESULT_UNKNOWN'],[b,'time','JOB_STALE'],
+    [b,'space','OVERLOAD_WAIT',retryAt+60000],[b,'space','OVERLOAD_WAIT',retryAt]];
+  f.repo.transaction(()=>rows.forEach(([rootId,kind,error,at],i)=>f.repo.save('tree_episode_tasks',{id:'delay-'+i,rootId,kind,
+    status:at?'waiting':'failed',cutoff:1,error,...(at?{retryAt:at}:{})})));
+  const dom=await domFixture(t,f);
+  await dom.render(React.createElement(TreeView,{source:dom.source}));
+  const box=document.querySelector('.tree-research-status');
+  assert.equal(box.tagName,'DETAILS'); assert.equal(box.open,false);
+  assert.equal(box.querySelector('summary').textContent,'5 项后台研究暂停');
+  const lines=[...box.querySelectorAll('li')].map(li=>li.textContent);
+  assert.equal(lines.length,5);
+  assert.equal(lines.filter(x=>x==='合成目标甲的时间研究暂停。授权或研究材料已变化，已停止本次处理。（3 次）').length,1);
+  assert.equal(lines.filter(x=>x==='合成目标甲的时间研究暂停。上次请求的结果尚未确认，暂不重复发送。').length,1);
+  const overload=lines.filter(x=>x.includes('模型服务过载')); assert.equal(overload.length,1);
+  assert.ok(overload[0].includes(new Date(retryAt).toLocaleString()),'the earliest retry time is shown');
+  box.open=true; await dom.click('刷新');
+  assert.equal(document.querySelector('.tree-research-status').open,true,'refreshing keeps the list open');
+});
