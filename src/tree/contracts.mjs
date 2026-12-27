@@ -1,7 +1,7 @@
 import { MEASUREMENT_LABELS, MEASUREMENT_SIGNAL_FORMAT } from './measurement-signals.mjs';
 import { createHash } from 'node:crypto';
-import { DomainError, canonicalJson, jsonClone } from '../store.mjs';
-export { canonicalJson, jsonClone };
+import { DomainError, canonicalJson, jsonClone, sortedJson } from '../store.mjs';
+export { canonicalJson, jsonClone, sortedJson };
 export const SCHEMA = 'arcfold.goal-tree/v3';
 export const SCHEMA_VERSION = 1;
 export const CONTRACT = 'arcfold.tree.v3.1';

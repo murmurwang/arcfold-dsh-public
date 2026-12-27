@@ -26,6 +26,7 @@ async function openBrowser(url) {
 function firstReadyTunnel(connect, signal) {
   return (options, callback) => {
     let done = false, started = 0, failed = 0, stagger, deadline;
+    let recovered = false, onlyResets = true;
     const controller = new AbortController();
     const finish = (error, socket) => {
       if (done) { socket?.destroy(); return; }
@@ -43,7 +44,25 @@ function firstReadyTunnel(connect, signal) {
       connect({ ...options, signal: controller.signal }, (error, socket) => {
         if (done) { socket?.destroy(); return; }
         if (!error) return finish(null, socket);
-        if (++failed === started) finish(error);
+        // This connector has never handed a socket to the HTTP client.
+        // A reset can precede the stagger, or close both racing handshakes.
+        // Recover once here, never by replaying the HTTP request.
+        const reset = error.code === 'ECONNRESET' || error.code === 'UND_ERR_SOCKET';
+        onlyResets &&= reset;
+        if (++failed !== started) return;
+        if (onlyResets && !recovered && !signal?.aborted) {
+          recovered = true;
+          clearTimeout(stagger);
+          start();
+          return;
+        }
+        if (reset) {
+          const failure = new Error('Subscription handshake reset', { cause: error });
+          failure.code = error.code;
+          failure.planHandshakeReset = true;
+          return finish(failure);
+        }
+        finish(error);
       });
     };
     if (signal?.aborted) return cancel();

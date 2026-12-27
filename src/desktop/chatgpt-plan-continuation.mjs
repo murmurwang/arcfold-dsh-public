@@ -10,6 +10,13 @@ export function planContinuation(uri, fallback, open = (url, options) => new Web
   const dispatcher = new ProxyAgent({ uri, allowH2: false });
   let idle, closed = false;
   const connections = new Set();
+  // Only new calls may take the alternate transport. Never replay a sent frame.
+  const interruptedUntil = new Map();
+  function pause(key) {
+    interruptedUntil.delete(key);
+    interruptedUntil.set(key, performance.now() + 600_000);
+    if (interruptedUntil.size > 128) interruptedUntil.delete(interruptedUntil.keys().next().value);
+  }
   function drop(row) {
     if (!row || !connections.delete(row)) return;
     clearTimeout(row.timer);
@@ -29,6 +36,9 @@ export function planContinuation(uri, fallback, open = (url, options) => new Web
       return fallback(url, init);
     const { input, stream, ...body } = JSON.parse(init.body);
     if (!stream || body.store !== false || !Array.isArray(input)) return fallback(url, init);
+    const route = hash(headers['session-id']);
+    if (interruptedUntil.get(route) > performance.now()) return fallback(url, init);
+    interruptedUntil.delete(route);
     const key = hash([headers.Authorization, headers['session-id'], body]);
     let row = idle;
     if (row) {
@@ -67,6 +77,12 @@ export function planContinuation(uri, fallback, open = (url, options) => new Web
     }
     const { socket } = row;
     if (signal.aborted || closed) { drop(row); throw new Error('Transport stopped'); }
+    // WebSocket.send silently discards frames in CLOSING/CLOSED.
+    if (socket.readyState !== 1) {
+      drop(row);
+      pause(route);
+      return fallback(url, init);
+    }
     const frame = JSON.stringify({ ...body, type: 'response.create', input: input.slice(row.prefix.length),
       ...(row.id ? { previous_response_id: row.id } : {}) });
     let completed, bytes = 0, ended = false;
@@ -80,7 +96,14 @@ export function planContinuation(uri, fallback, open = (url, options) => new Web
           if (error) { drop(row); controller.error(error); }
           else controller.close();
         }
-        const fail = () => finish(new Error('Continuation interrupted'));
+        const fail = event => {
+          if (ended) return;
+          if (!signal.aborted && !closed) pause(route);
+          const error = new Error('Continuation interrupted');
+          error.planStage = bytes ? 'socket-data' : 'socket-empty';
+          error.planEvent = event?.type === 'close' ? 'close' : event?.type === 'error' ? 'error' : 'frame';
+          finish(error);
+        };
         signal.addEventListener('abort', fail, { once: true });
         socket.onclose = socket.onerror = fail;
         socket.onmessage = ({ data }) => {

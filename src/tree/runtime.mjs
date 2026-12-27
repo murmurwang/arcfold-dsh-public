@@ -48,6 +48,17 @@ const program = { kind: 'program', id: 'tree-runtime' };
 const done = new Set(['committed', 'failed', 'invalid_output', 'stale', 'cancelled']);
 const busy = new Set(['NODE_BUSY', 'NODE_ORDER', 'LEARNING_UNKNOWN', 'LEARNING_PAUSED', 'chatgpt_background_paused', 'WORKER_BUSY', 'WRITER_BUSY']);
 
+function sameDurablePrefix(before, events) {
+  if (events.length < before.length) return false;
+  // Compare exactly the canonical representation used by the original check.
+  // Bound temporary objects and strings to one batch, even for long sessions.
+  for (let start = 0; start < before.length; start += 128) {
+    const end = Math.min(start + 128, before.length);
+    if (canonicalJson(before.slice(start, end)) !== canonicalJson(events.slice(start, end))) return false;
+  }
+  return true;
+}
+
 // Keep preparation and the last synchronous dispatch check in one admission
 // interval. Requests already on the wire may overlap; no paid request is retried.
 class AdmissionQueue {
@@ -65,6 +76,24 @@ class AdmissionQueue {
     });
   }
   drain() { while (this.active < this.limit && this.waiters.length) this.waiters.shift().grant(); }
+}
+
+// Keep one immutable validated copy. Raw reader arrays can be released
+// immediately after the first source lookup, including on recovery.
+class RuntimeSources extends NativeSources {
+  #validatedLogs = new WeakSet();
+  constructor(logs) {
+    super({ readSession: id => ({ sessionId: id, durable: logs.has(id), events: logs.get(id) }) });
+    this.logs = logs;
+  }
+  events(id) {
+    const current = this.logs.get(id);
+    if (this.#validatedLogs.has(current)) return current;
+    const events = super.events(id);
+    this.#validatedLogs.add(events);
+    this.logs.set(id, events);
+    return events;
+  }
 }
 
 class RuntimeContextBuilder extends ContextBuilder {
@@ -113,12 +142,13 @@ export class TreeRuntime {
     learningExamplesAndAnswerReview = false, answerReviewModel = null, answerReviewCatalog = async () => [], readReviewDocument }) {
     Object.assign(this, { repo: repository, host, createUserMessage, defineTool, modelConfig, resourcesFor });
     this.logs = new Map(); this.mainAgents = new Map(); this.settlements = new Map(); this.workers = new Map(); this.closed = false;
-    this.admissions = new AdmissionQueue(1); this.requestSlots = new AdmissionQueue(2); this.mainAdmissions = new Map(); this.shutdown = new AbortController();
+    this.admissions = new AdmissionQueue(1); this.requestSlots = new AdmissionQueue(nativeModels ? 3 : 2);
+    this.workerSlots = nativeModels ? new AdmissionQueue(1) : this.requestSlots; this.mainAdmissions = new Map(); this.shutdown = new AbortController();
     this.enabled = true;
     this.nativeModels = nativeModels;
     this.answerReview = new AnswerReview({ enabled: learningExamplesAndAnswerReview, defaultModel: answerReviewModel,
       runtime: this, catalog: answerReviewCatalog, readDocument: readReviewDocument });
-    this.sources = new NativeSources({ readSession: id => ({ sessionId: id, durable: this.logs.has(id), events: this.logs.get(id) }) });
+    this.sources = new RuntimeSources(this.logs);
     this.resolveSource = evidenceResolver(repository, ref => this.sources.resolve(ref));
     // Host-frozen logs are replaced on refresh. Array identity also catches a
     // rewritten middle event; length/last cover synthetic append-only hosts.
@@ -230,7 +260,7 @@ export class TreeRuntime {
     const reader = await this.host.sessionPersistence.open(session.id, 'read');
     try {
       const packet = await reader.read(), events = packet.events;
-      if (digest(events.slice(0, before.length)) !== digest(before)) fail('NATIVE_NOT_DURABLE', 'Native durable prefix disagrees with observation');
+      if (!sameDurablePrefix(before, events)) fail('NATIVE_NOT_DURABLE', 'Native durable prefix disagrees with observation');
       this.logs.set(session.id, events); return events;
     } finally { await reader.close(); }
   }
@@ -307,7 +337,8 @@ export class TreeRuntime {
     });
     const recovered = await timing.step('recover-model-owner', () => this.owner.recover(job =>
       ['submitted', 'unknown'].includes(job.status) || !retiredConsolidation(job) &&
-      (job.role !== 'learning' || ['episode-v1', CHECKPOINT_LEARNING].includes(job.input.outputProtocol))));
+      (job.role !== 'learning' || ['episode-v1', CHECKPOINT_LEARNING].includes(job.input.outputProtocol)),
+      { history: id => this.logs.get(id) }));
     timing.step('recover-cancel-prepared', () => {
       for (const job of this.repo.list('tree_jobs', row => row.role === 'answer_review' && ['queued', 'prepared'].includes(row.status)))
         this.jobs.transition(job.id, 'cancelled', { error: { code: 'ANSWER_REVIEW_INTERRUPTED', message: 'Turn interrupted before review submission' } });
@@ -340,7 +371,21 @@ export class TreeRuntime {
     // receipt. Only reopen its exact task, never infer success from a timeout.
     this.episodes?.reconcileRecovered(recovered ?? []);
     const replayStarted = performance.now();
-    timing.step('recover-replay-committed', () => this.withReadScope(() => { for (const job of this.repo.list('tree_jobs', j => j.role && j.status === 'committed' && !retiredJob(j))) this.afterCommit(job); }));
+    timing.step('recover-replay-committed', () => this.withReadScope(() => {
+      // Only these jobs have afterCommit effects. Snapshot their ordered IDs
+      // without materializing the entire history of model inputs and outputs.
+      const ids = new Set();
+      this.repo.list('tree_jobs', j => {
+        if (j.status === 'committed' && !j.trigger?.nativeCompaction &&
+            (j.role === 'script_writer' || j.role === 'learning' && j.input?.outputProtocol === CHECKPOINT_LEARNING ||
+             j.role === 'verification' && j.input?.outputProtocol === REFLECTION_PROTOCOL)) ids.add(j.id);
+        return false;
+      });
+      for (const id of ids) {
+        const job = this.repo.get('tree_jobs', id);
+        if (job && !retiredJob(job)) this.afterCommit(job);
+      }
+    }));
     this.diagnostic('recovery_timing', { code: 'RECOVERY_TIMING', message: 'Committed job recovery completed' }, { durationMs: Math.round(performance.now() - replayStarted) });
     timing.step('recover-kick', () => this.kick()); return recovered;
   }
@@ -442,9 +487,27 @@ export class TreeRuntime {
     entry.release();
     if (!preparationOnly) { entry.slot(); this.mainAdmissions.delete(sessionId); }
   }
+  recoverFailedMain(sessionId, nativeTurn, events) {
+    // Settlement can itself fail under a write lock. Only a flushed error
+    // ending for this exact older turn permits releasing its ownership.
+    for (const job of this.repo.list('tree_jobs', j => j.role === 'main' && j.status === 'submitted' &&
+      j.nativeSessionId === sessionId && j.trigger.nativeSessionId === sessionId && j.trigger.nativeTurn < nativeTurn)) {
+      const turn = job.trigger.nativeTurn;
+      const start = events.find(e => e.type === 'turn/start' && e.data.turn === turn);
+      const end = start && events.find(e => e.type === 'turn/end' && e.seq > start.seq && e.data.turn === turn);
+      if (end?.data.reason?.kind !== 'error') fail('MAIN_RESULT_UNKNOWN', '上一轮尚未核实结束，暂不能开始新一轮。');
+      try { this.owner.consume(job.id, events); }
+      catch (error) {
+        if (error.code !== 'RESULT_UNKNOWN' || this.jobs.get(job.id).status !== 'submitted') throw error;
+        this.jobs.transition(job.id, 'unknown', { error: { code: error.code, message: error.message } });
+      }
+    }
+  }
   async prepareAdmitted(payload, decision) {
     const { agent, turn: nativeTurn, signal } = payload, sessionId = agent.session.id;
-    signal.throwIfAborted(); await this.freezeSession(agent.session);
+    signal.throwIfAborted();
+    const events = await this.freezeSession(agent.session);
+    if (decision.messages.length) this.recoverFailedMain(sessionId, nativeTurn, events);
     if (this.nativeModels) payload = { ...payload, modelSelection: this.mainJob(sessionId, nativeTurn)?.modelConfig
       ?? await captureNativeSelection(this.host, agent, payload.modelSelection, signal) };
     if (this.nativeModels) await this.host.get('arcfoldChatGPTPlan')?.beforeTurn?.(agent, payload.modelSelection, signal);
@@ -801,7 +864,7 @@ export class TreeRuntime {
       trigger: { kind: 'threshold', reason: 'threshold', nativeCompaction: true },
       input: { scope: { nodeIds, ancestorPaths: nodeIds.map(id => this.repo.ancestors(id).map(n => n.id)), treeRevision: this.repo.meta().treeRevision }, sources, knownItems: [], changeReceipts: [],
         allowedIds: { nodeIds, subjectIds: [], fileIds: [] }, nativeCompaction: { sessionId: agent.session.id, inputHash: digest(input), previous,
-          instruction: '只压缩给定原文与先前安全检查点，保留用户决定、助手建议的区别及工具结果。不要加入节点理解、方法或程序注入文字。' } } });
+          instruction: '只压缩给定原文与先前安全检查点，保留用户决定、助手建议的区别及工具结果。不要加入节点理解、方法或程序注入文字。必须区分用户要求、条件成立、执行动作、执行回执。仅凭条件成立不可断言动作已经执行或状态已经改变。若无执行证据，在摘要各处均要将要求写为应当做什么，明确实际是否执行未知。不得将助手确认收到当成完成。' } } });
     const cancel = () => this.owner.handles.get(job.id)?.agent.cancel({ kind: 'user', message: 'Main compaction cancelled' }, { keepInbox: false });
     signal?.addEventListener('abort', cancel, { once: true });
     let completed;
@@ -867,7 +930,7 @@ export class TreeRuntime {
     let started = false;
     for (const job of ready.filter(j => !['main', 'attribution'].includes(j.role))) {
       if (!this.backgroundCanRun(job)) continue;
-      if (this.workers.size >= 2 || this.workers.has(job.id)) continue;
+      if (this.workers.size >= (this.nativeModels ? 1 : 2) || this.workers.has(job.id)) continue;
       if (job.role === 'script_writer' && [...this.workers.keys()].some(id => this.jobs.get(id).role === 'script_writer')) continue;
       try { this.jobs.prepare(job.id); }
       catch (error) {
@@ -954,7 +1017,7 @@ export class TreeRuntime {
     return end < batch.ids.length;
   }
   async runWorker(id) {
-    const slot = await this.requestSlots.acquire(this.shutdown.signal);
+    const slot = await this.workerSlots.acquire(this.shutdown.signal);
     try {
       const result = await this.owner.run(id), release = await this.admissions.acquire(this.shutdown.signal);
       try {

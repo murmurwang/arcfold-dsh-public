@@ -59,11 +59,11 @@ test('420 jobs and 7000 history events exercise the complete recovery callback w
   const afterCommit = runtime.afterCommit.bind(runtime), episodes = runtime.signals.readEpisodes.bind(runtime.signals);
   runtime.afterCommit = job => { afterCommitCalls++; return afterCommit(job); };
   runtime.signals.readEpisodes = () => { episodeBuilds++; return episodes(); };
-  const expectedCallbacks = repo.list('tree_jobs', j => j.role && j.status === 'committed').length;
+  const expectedCallbacks = repo.list('tree_jobs', j => ['learning', 'verification', 'script_writer'].includes(j.role) && j.status === 'committed').length;
   assert.equal(repo.list('tree_jobs', j => j.role === 'learning' && j.status === 'committed').length, 85);
   const timing = new StartupTiming({ directory: f.dir });
   const start = performance.now(); await runtime.recover(timing); const elapsed = performance.now() - start; timing.finish();
-  assert.equal(afterCommitCalls, expectedCallbacks, 'all original callbacks run');
+  assert.equal(afterCommitCalls, expectedCallbacks, 'every job with follow-up work is replayed; main jobs have none');
   assert.equal(episodeBuilds, 0, 'job recovery does not rebuild archived feedback episodes');
   assert.ok(elapsed < 5000, `full recovery took ${elapsed.toFixed(1)} ms`);
   assert.ok(repo.list('tree_jobs', j => j.role === 'verification').length > 0);

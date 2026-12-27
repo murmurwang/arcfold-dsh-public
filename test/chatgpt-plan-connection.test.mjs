@@ -84,6 +84,10 @@ async function fixture(t, mode) {
     track(s);
     if (mode === 'blocked') return s.end('HTTP/1.1 502 Bad Gateway\r\n\r\n');
     const index = stats.tunnels;
+    if (index <= ({ resetFirst: 1, resetBoth: 2, resetAll: 9 }[mode] ?? 0)) {
+      s.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      return setTimeout(() => s.resetAndDestroy(), mode === 'resetBoth' && index === 1 ? 5600 : 20);
+    }
     if (['lag', 'bothSlow', 'cancelDial', 'postWait', 'badFirst'].includes(mode)) {
       s.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       if (mode === 'cancelDial') return;
@@ -164,6 +168,27 @@ for (const mode of ['lag', 'bothSlow', 'cancelDial', 'postWait', 'badFirst'])
     assert.equal(stats.requests, mode === 'cancelDial' ? 0 : 1);
     assert.equal(stats.tunnels, ['cancelDial', 'postWait'].includes(mode) ? 1 : 2);
   });
+
+// A reset during the handshake happens before any request can be sent.
+for (const [mode, tunnels] of [['resetFirst', 2], ['resetBoth', 3]])
+  test(mode + ' recovers and sends the request once', { timeout: 25000 }, async (t) => {
+    const { stats, post } = await fixture(t, mode);
+    assert.equal(await post(), 'startend');
+    assert.deepEqual([stats.requests, stats.tunnels], [1, tunnels]);
+  });
+test('lasting handshake resets stop after one extra attempt and say nothing was sent', { timeout: 25000 }, async (t) => {
+  const { stats, uri, url } = await fixture(t, 'resetAll');
+  const adapter = new ChatGPTPlanAdapter({
+    session: { request: (_a, _m, send) => send('synthetic', AbortSignal.timeout(15000)) },
+    assertRequest() {},
+    fetcher: (_, init) => proxyPlanInference(uri, url, init),
+  });
+  await assert.rejects(async () => {
+    for await (const chunk of adapter.stream({ provider: 'chatgpt-plan-test', model: 'gpt-6.3-astra',
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'synthetic' }] }] })) assert.fail(chunk.type);
+  }, (e) => e.code === 'CHATGPT_NETWORK_FAILED' && e.message.includes('尚未发送'));
+  assert.deepEqual([stats.requests, stats.tunnels], [0, 2]);
+});
 
 for (const mode of ['old', 'h2']) test('only completed requests share idle tunnels ' + mode, async t => {
   const { stats, uri, url } = await fixture(t, mode);

@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { randomUUID, createHash } from 'node:crypto';
 import { mkdirSync, existsSync, openSync, readSync, closeSync, chmodSync, realpathSync, statSync, lstatSync, copyFileSync, writeFileSync, fsyncSync } from 'node:fs';
 import { dirname, resolve, join } from 'node:path';
-import { SCHEMA, SCHEMA_VERSION, IMMUTABLE_KINDS, canonicalJson, jsonClone, digest, fail, text, integer, shape, validateRecord } from './contracts.mjs';
+import { SCHEMA, SCHEMA_VERSION, IMMUTABLE_KINDS, canonicalJson, sortedJson, jsonClone, digest, fail, text, integer, shape, validateRecord } from './contracts.mjs';
 const APPLICATION_ID = 0x41544633;
 const TABLES = [
   "CREATE TABLE schema_meta (format TEXT PRIMARY KEY,version INTEGER NOT NULL,user_id TEXT NOT NULL)",
@@ -20,7 +20,9 @@ const schemaHash = digest(TABLES);
 const LIGHT_OMIT = Object.freeze({
   tree_jobs: ['$.nativeMessage', '$.rawMessage', '$.prompt', '$.outputEnvelope', '$.inputRevisionSet',
     '$.input.context', '$.input.sources', '$.input.constraints', '$.input.knownItems', '$.input.exposures', '$.input.effects',
-    '$.input.learningHistory', '$.input.epochSeed', '$.input.changeReceipts', '$.input.trace', '$.input.candidates', '$.input.clusters'],
+    '$.input.learningHistory', '$.input.epochSeed', '$.input.changeReceipts', '$.input.trace', '$.input.candidates', '$.input.clusters',
+    '$.input.understandings', '$.input.catalog', '$.input.methods', '$.input.review', '$.input.earlierSignalSources', '$.input.modeling', '$.input.modelBatch'],
+  tree_exposures: ['$.components', '$.methodInstructions', '$.visibleItemVersions'],
 });
 const byCreated = (a, b) => a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
 function pathParts(path) { return path.slice(2).split('.'); }
@@ -61,7 +63,7 @@ function durableJson(filename, data) {
 const recordsHash = db => digest(db.prepare('SELECT kind,id,revision,body FROM records ORDER BY kind,id').all().map(r => ({ ...r })));
 
 export class TreeRepository {
-  #db; #depth = 0; #changes = new Map(); #closed = false; #nodeIndexes = new Map(); #lightCaches = new Map(); #writeVersion = 0;
+  #db; #depth = 0; #changes = new Map(); #closed = false; #nodeIndexes = new Map(); #lightCaches = new Map(); #writeVersion = 0; #root = null;
   constructor({ treeFilename, userId, legacyFilename, now = () => new Date().toISOString() }) {
     text(userId, 'userId', 512); text(treeFilename, 'treeFilename', 4096);
     if (treeFilename !== ':memory:' && !treeFilename.startsWith('/')) fail('DATABASE_PATH', 'Explicit absolute treeFilename required');
@@ -136,16 +138,25 @@ export class TreeRepository {
     const indexes = db.prepare("SELECT name FROM sqlite_schema WHERE type='index' AND sql IS NOT NULL ORDER BY name").all().map(r => r.name);
     if (canonicalJson(indexes) !== canonicalJson(['hook_run_identity', 'learning_node_identity', 'turn_native_identity'])) fail('UNKNOWN_SCHEMA', 'Incomplete uniqueness constraints');
   }
+  #boundary(sql) {
+    // SQLite leaves a busy COMMIT open. Retry only the boundary once,
+    // never the callback (which may have non-database side effects).
+    try { this.#db.exec(sql); }
+    catch (error) {
+      if (error.errcode !== 5) throw error;
+      this.#db.exec(sql);
+    }
+  }
   transaction(fn) {
     if (this.#closed) fail('STORE_CLOSED', 'Tree repository is closed');
     if (typeof fn !== 'function' || fn.constructor.name === 'AsyncFunction') fail('ASYNC_TRANSACTION', 'Transactions must be synchronous');
     const nested = this.#depth > 0, name = `tree_sp_${this.#depth}`, changes = new Map(this.#changes);
-    this.#db.exec(nested ? `SAVEPOINT ${name}` : 'BEGIN IMMEDIATE'); this.#depth++;
+    nested ? this.#db.exec(`SAVEPOINT ${name}`) : this.#boundary('BEGIN IMMEDIATE'); this.#depth++;
     try {
       const result = fn();
       if (result?.then) { Promise.resolve(result).catch(() => {}); fail('ASYNC_TRANSACTION', 'No model, file-copy or network operation inside transactions'); }
-      this.#db.exec(nested ? `RELEASE ${name}` : 'COMMIT'); return result;
-    } catch (e) { this.#db.exec(nested ? `ROLLBACK TO ${name}; RELEASE ${name}` : 'ROLLBACK'); this.#changes = changes; this.#nodeIndexes.clear(); this.#staleLightCaches(); this.#writeVersion++; throw e; }
+      nested ? this.#db.exec(`RELEASE ${name}`) : this.#boundary('COMMIT'); return result;
+    } catch (e) { this.#db.exec(nested ? `ROLLBACK TO ${name}; RELEASE ${name}` : 'ROLLBACK'); this.#changes = changes; this.#nodeIndexes.clear(); this.#root = null; this.#staleLightCaches(); this.#writeVersion++; throw e; }
     finally { this.#depth--; }
   }
   readVersion() { return `${this.#writeVersion}:${this.#db.prepare('PRAGMA data_version').get().data_version}`; }
@@ -253,7 +264,14 @@ export class TreeRepository {
     }).result;
   }
   meta() { return this.get('tree_meta', this.metaId); }
-  rootId() { return this.meta().rootNodeId; }
+  // assertTree asks for the root once per goal on every write. The metadata body
+  // also holds diagnostics and grows for good, so parse it only when it changed.
+  rootId() {
+    const row = this.#db.prepare("SELECT revision,updated_at FROM records WHERE kind='tree_meta' AND id=?").get(this.metaId);
+    const stamp = row && `${row.revision}:${row.updated_at}`;
+    if (!row || this.#root?.stamp !== stamp) this.#root = { stamp, id: this.meta().rootNodeId };
+    return this.#root.id;
+  }
   save(kind, record, expectedRevision = null) {
     if (!this.#depth) fail('TRANSACTION_REQUIRED', 'Writes require a domain transaction');
     const copy = jsonClone(record); validateRecord(kind, copy);
@@ -273,7 +291,8 @@ export class TreeRepository {
     for (const field of ['reviews', 'exportAudit']) if (old?.[field] && canonicalJson(copy[field]?.slice(0, old[field].length) ?? null) !== canonicalJson(old[field])) fail('IMMUTABLE_HISTORY', 'History must be append-only');
     const at = this.now(); if (new Date(at).toISOString() !== at) fail('CLOCK_INVALID', 'Host UTC timestamp required');
     const saved = { ...copy, revision: old ? old.revision + 1 : 1, createdAt: old?.createdAt ?? at, updatedAt: at };
-    const body = canonicalJson(saved);
+    // copy is already a private, checked JSON value: sort it without cloning again.
+    const body = sortedJson(saved);
     this.#db.prepare('INSERT INTO records VALUES (?,?,?,?,?,?) ON CONFLICT(kind,id) DO UPDATE SET revision=excluded.revision,updated_at=excluded.updated_at,body=excluded.body')
       .run(kind, saved.id, saved.revision, saved.createdAt, saved.updatedAt, body);
     this.#writeVersion++;
