@@ -49,9 +49,27 @@ function walk(value, modelProjection = true) {
   }));
 }
 
+// Keep the complete extraction list. Matching still has its own ordered
+// membership, and a retry without the extraction list must stand alone.
+function episodeView(payload) {
+  const { duties, items, existing } = payload;
+  if (!duties?.includes('extract') || !duties.includes('match') ||
+      !items?.length || !existing?.length) return payload;
+  const originals = new Map();
+  for (const row of existing) {
+    originals.set(row.id, originals.has(row.id) ? null : canonicalJson(row));
+  }
+  return { ...payload, items: items.map(row => {
+    const original = originals.get(row.id);
+    if (!original || !row.id || !Number.isInteger(row.version) || original !== canonicalJson(row)) return row;
+    const ref = { id:row.id, version:row.version, fullText:'全文和未解问题见 existing 中同编号同版本的认识，已展开' };
+    return Buffer.byteLength(canonicalJson(ref)) < Buffer.byteLength(original) ? ref : row;
+  }) };
+}
+
 /** Deterministic model-facing view of a frozen auxiliary job input. */
 export function modelView(input) {
-  if (input.role === 'learning' && input.outputProtocol === 'episode-v1') return { ...input.payload, role:input.role, jobId:input.jobId, outputProtocol:input.outputProtocol };
+  if (input.role === 'learning' && input.outputProtocol === 'episode-v1') return { ...episodeView(input.payload), role:input.role, jobId:input.jobId, outputProtocol:input.outputProtocol };
   if (input.role === 'answer_review') return { ...pick(input, ['role', 'jobId']), ...input.review };
   if (input.role === 'learning' && input.outputProtocol === CHECKPOINT_LEARNING) {
     return walk({ ...pick(input, ['role', 'jobId', 'outputProtocol', 'catalog', 'summary', 'episode', 'signalTypes', 'earlierSignalSources']),

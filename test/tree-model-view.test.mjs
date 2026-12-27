@@ -1,3 +1,4 @@
+import { projected } from '../src/tree/episode-capacity.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { modelView } from '../src/tree/model-view.mjs';
@@ -225,3 +226,30 @@ for (const nativeModels of [false, true]) {
     assert.deepEqual(archivedEvent.data, message);
   });
 }
+
+test('joint episode shares only complete, unambiguous matches without changing the frozen job', () => {
+  const a = { id:'a', version:1, content:'原文'.repeat(100), questions:[{ question:'适用范围？' }] };
+  const b = { ...a, id:'b' };
+  const before = { role:'learning', outputProtocol:'episode-v1', jobId:'job', payload:{
+    duties:['extract','match'], existing:[a,b], items:[structuredClone(b),structuredClone(a)],
+    turns:[{ sources:[{ id:'s', role:'tool', text:'完整结果' }] }], directory:[{ id:'other', version:1 }]
+  }};
+  const frozen = structuredClone(before);
+  const view = modelView(before);
+  const request = projected({}, { input:before.payload, prompt:"合成任务" }, before.jobId);
+  assert.equal(request.messages.at(-1).content[0].text, canonicalJson(view));
+  assert.deepEqual(view.items.map(i => [i.id,i.version]), [['b',1],['a',1]]);
+  assert.ok(view.items.every(i => i.fullText.includes('existing') && !('content' in i)));
+  assert.ok(Buffer.byteLength(canonicalJson(view.items)) < Buffer.byteLength(canonicalJson(before.payload.items)));
+  const items = view.items.map(i => view.existing.find(e => e.id === i.id && e.version === i.version));
+  assert.deepEqual({...view,items}, {...before.payload, role:before.role, jobId:before.jobId, outputProtocol:before.outputProtocol});
+  assert.deepEqual(before,frozen);
+  for (const changes of [
+    { existing:[a,a] }, { existing:[{...a, version:2}] }, { existing:[{...a, questions:[]}] },
+    { duties:['extract'] }, { duties:['match'] }, { existing:[] }, { existing:undefined },
+    { existing:[{id:'a',version:1}], items:[{id:'a',version:1}] },
+  ]) {
+    const payload = {...before.payload,...changes};
+    assert.deepEqual(modelView({...before,payload}).items,payload.items);
+  }
+});
