@@ -90,58 +90,60 @@ export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch, solCon
   }
 
   async function models(accountId, signal, { directory = false } = {}) {
-    return authorized(accountId, async (token, bound, sessionId, fastModels) => {
-      // Only the desktop directory can reuse a listing. Authorization runs
-      // first under the account lock, even on a hit. Reads never extend it.
-      const prior = catalog.get(accountId);
-      const age = Date.now() - prior?.listedAt;
-      if (directory && sessionId && prior?.sessionId === sessionId && prior.models.length && age >= 0 && age < 60000)
-        return prior.models.map(row => ({ ...row }));
-      const listing = { accountId, sessionId };
-      latestListing = listing;
-      // A transient directory outage may keep the last display list visible.
-      // Never extend its lifetime or grant permission to send from that list.
-      const unavailable = () => {
-        bound.throwIfAborted();
-        if (latestListing !== listing) throw changed();
-        if (prior) prior.displayOnly = true;
-        const elapsed = Date.now() - prior?.listedAt;
-        if (directory && sessionId && prior?.sessionId === sessionId && prior.models.length &&
-            elapsed >= 0 && elapsed < 15 * 60000) return prior.models.map(row => ({ ...row }));
-        throw chatGPTPlanError('chatgpt_models_unavailable', '暂时无法读取 ChatGPT 可用模型。');
-      };
-      if (prior && !directory) delete prior.listedAt;
+    return authorized(accountId, (token, bound, sessionId, fastModels) =>
+      listAuthorized(accountId, token, bound, sessionId, fastModels, directory), signal);
+  }
 
-      let response;
-      try { response = await fetcher(modelEndpoint, { redirect: 'error',
-        headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.any([bound, AbortSignal.timeout(15000)]) }); }
-      catch { return unavailable(); }
+  async function listAuthorized(accountId, token, bound, sessionId, fastModels, directory) {
+    // Only the desktop directory can reuse a listing. Authorization runs
+    // first under the account lock, even on a hit. Reads never extend it.
+    const prior = catalog.get(accountId);
+    const age = Date.now() - prior?.listedAt;
+    if (directory && sessionId && prior?.sessionId === sessionId && prior.models.length && age >= 0 && age < 60000)
+      return prior.models.map(row => ({ ...row }));
+    const listing = { accountId, sessionId };
+    latestListing = listing;
+    // A transient directory outage may keep the last display list visible.
+    // Never extend its lifetime or grant permission to send from that list.
+    const unavailable = () => {
       bound.throwIfAborted();
-      if (listing !== latestListing) throw changed();
-      if (response.status === 401 || response.status === 403) {
-        catalog.delete(accountId);
-        throw denied();
-      }
-      if (response.status === 408 || response.status === 429 || response.status >= 500) return unavailable();
-      if (!response.ok) throw chatGPTPlanError('chatgpt_models_unavailable', '暂时无法读取 ChatGPT 可用模型。');
-      const body = await response.json().catch(() => null);
-      if (!Array.isArray(body?.models)) throw chatGPTPlanError('chatgpt_models_unavailable', 'ChatGPT 模型列表格式不可用。');
-      bound.throwIfAborted();
-      const seen = new Set();
-      const models = body.models
-        .filter(item => item?.visibility === 'list' && CHATGPT_PLAN_MODELS.includes(item.slug)
-          && typeof item.display_name === 'string' && !seen.has(item.slug) && seen.add(item.slug))
-        .map(item => {
-          const speed = fastSpeed(item);
-          return { id: item.slug, label: item.display_name,
-            ...(speed ? { speed, fast: fastModels[item.slug] === speed } : {}) };
-        });
-      if (listing !== latestListing) throw changed();
-      const sol = solConsolidation && body.models.some(item => item?.slug === 'gpt-6.2-sol' &&
-        item.visibility === 'list' && Array.isArray(item.service_tiers) && item.service_tiers.some(t => t?.id === 'ultrafast'));
-      catalog.set(accountId, { models, sessionId, listedAt: Date.now(), sol });
-      return models.map(row => ({ ...row }));
-    }, signal);
+      if (latestListing !== listing) throw changed();
+      if (prior) prior.displayOnly = true;
+      const elapsed = Date.now() - prior?.listedAt;
+      if (directory && sessionId && prior?.sessionId === sessionId && prior.models.length &&
+          elapsed >= 0 && elapsed < 15 * 60000) return prior.models.map(row => ({ ...row }));
+      throw chatGPTPlanError('chatgpt_models_unavailable', '暂时无法读取 ChatGPT 可用模型。');
+    };
+    if (prior && !directory) delete prior.listedAt;
+    let response;
+    try { response = await fetcher(modelEndpoint, { redirect: 'error',
+      headers: { Authorization: 'Bearer ' + token }, signal: AbortSignal.any([bound, AbortSignal.timeout(15000)]) }); }
+    catch { return unavailable(); }
+    bound.throwIfAborted();
+    if (listing !== latestListing) throw changed();
+    if (response.status === 401 || response.status === 403) {
+      catalog.delete(accountId);
+      throw denied();
+    }
+    if (response.status === 408 || response.status === 429 || response.status >= 500) return unavailable();
+    if (!response.ok) throw chatGPTPlanError('chatgpt_models_unavailable', '暂时无法读取 ChatGPT 可用模型。');
+    const body = await response.json().catch(() => null);
+    if (!Array.isArray(body?.models)) throw chatGPTPlanError('chatgpt_models_unavailable', 'ChatGPT 模型列表格式不可用。');
+    bound.throwIfAborted();
+    const seen = new Set();
+    const models = body.models
+      .filter(item => item?.visibility === 'list' && CHATGPT_PLAN_MODELS.includes(item.slug)
+        && typeof item.display_name === 'string' && !seen.has(item.slug) && seen.add(item.slug))
+      .map(item => {
+        const speed = fastSpeed(item);
+        return { id: item.slug, label: item.display_name,
+          ...(speed ? { speed, fast: fastModels[item.slug] === speed } : {}) };
+      });
+    if (listing !== latestListing) throw changed();
+    const sol = solConsolidation && body.models.some(item => item?.slug === 'gpt-6.2-sol' &&
+      item.visibility === 'list' && Array.isArray(item.service_tiers) && item.service_tiers.some(t => t?.id === 'ultrafast'));
+    catalog.set(accountId, { models, sessionId, listedAt: Date.now(), sol });
+    return models.map(row => ({ ...row }));
   }
 
   return Object.freeze({
@@ -228,13 +230,22 @@ export function createChatGPTPlanSession({ vault, oauth, fetcher = fetch, solCon
       return { disconnected: true, remoteRevoked: removed ? await oauth.revoke(removed) : null };
     },
     async request(accountId, model, send, signal) {
-      if (!catalog.has(accountId) || catalog.get(accountId).displayOnly) await models(accountId, signal);
-      const dispatched = await authorized(accountId, (token, bound, sessionId, fastModels) => {
-        const available = catalog.get(accountId);
-        const row = model === 'gpt-6.2-sol' && available?.sol ? { id: model } :
-          available?.models.find(item => item.id === model);
-        if (available?.sessionId !== sessionId || available.displayOnly || !row)
-          throw chatGPTPlanError('chatgpt_model_unavailable', '此模型已不在 ChatGPT 订阅的可用列表中，请重新选择。');
+      const dispatched = await authorized(accountId, async (token, bound, sessionId, fastModels) => {
+        // Recheck a negative or stale entry once, under this login's existing
+        // lock. Never retry the message or use a display-only fallback to send.
+        const lookup = () => {
+          const entry = catalog.get(accountId);
+          if (!entry || entry.sessionId !== sessionId || entry.displayOnly) return;
+          return model === 'gpt-6.2-sol' && entry.sol ? { id: model } :
+            entry.models.find(item => item.id === model);
+        };
+        let row = lookup();
+        if (!row) {
+          await listAuthorized(accountId, token, bound, sessionId, fastModels, false);
+          bound.throwIfAborted();
+          row = lookup();
+          if (!row) throw chatGPTPlanError('chatgpt_model_unavailable', '当前账号最新的订阅列表不含此模型，本轮未发送。请重新选择模型。');
+        }
         // Start the request under the account lock but never hold it while
         // waiting for headers. Observe rejection immediately, even if the
         // vault is still releasing its file lock when the send fails.

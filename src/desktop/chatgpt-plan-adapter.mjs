@@ -104,8 +104,18 @@ function remoteFailure(code, status, param, requestId, role) {
 const transportDetail = cause => diagnosticCodes.has(cause?.code) ? '（' + cause.code + '）' : '';
 const timedOut = receiving => new LlmError(
   (receiving ? '接收 ChatGPT 订阅回复超时' : '等待 ChatGPT 订阅回复超时') + '，结果未确认。', 'CHATGPT_RESPONSE_TIMEOUT');
-const interrupted = cause => new LlmError(
-  'ChatGPT 订阅回复中断' + transportDetail(cause) + '，本次调用的工具请求未执行。', 'CHATGPT_STREAM_INTERRUPTED');
+const interrupted = (cause, stage = '') => {
+  const detail = {
+    'socket-data': '长连接已收到数据', 'socket-empty': '长连接尚未收到数据',
+    'early-end': '未收到完整结束标记', 'incomplete': '服务端返回未完成',
+    'read': '读取回复失败', 'cancel': '请求已取消',
+  }[stage] ?? '';
+  const event = ['socket-data', 'socket-empty'].includes(stage)
+    ? ({ close: '连接关闭', error: '连接错误', frame: '消息收发失败' }[cause?.planEvent] ?? '') : '';
+  const hint = [detail, event].filter(Boolean).join('，');
+  return new LlmError('ChatGPT 订阅回复中断' + transportDetail(cause) +
+    (hint ? '（' + hint + '）' : '') + '，本次调用的工具请求未执行，未自动重发。', 'CHATGPT_STREAM_INTERRUPTED');
+};
 
 function sendFailure(error) {
   if (error?.code === 'chatgpt_proxy_invalid') {
@@ -113,6 +123,10 @@ function sendFailure(error) {
   }
   const cause = error?.cause ?? error;
   const code = cause?.code;
+  if (cause?.planHandshakeReset === true && (code === 'ECONNRESET' || code === 'UND_ERR_SOCKET')) {
+    return { failure: new LlmError('建立 ChatGPT 订阅连接时被重置，本步请求尚未发送' +
+      transportDetail(cause) + '。', 'CHATGPT_NETWORK_FAILED') };
+  }
   const dnsFailure = cause?.syscall === 'getaddrinfo' && (code === 'EAI_AGAIN' || code === 'ENOTFOUND');
   // These errors describe socket setup, before the POST can go over that connection.
   // A reset, a response timeout, or missing headers alone cannot prove that.
@@ -267,7 +281,7 @@ async function* responseChunks(response, model, toolNames, signal, requestedTier
     }
     if (!['response.created','response.in_progress','response.metadata','response.completed'].includes(value.type) ||
         value.response?.output?.length) outputSeen = true;
-    if (value.type === 'response.incomplete') throw interrupted();
+    if (value.type === 'response.incomplete') throw interrupted(undefined, 'incomplete');
     if (value.type === 'response.created') {
       if (identity || typeof value.response?.id !== 'string' || !value.response.id || value.response.model !== model)
         throw malformed('created');
@@ -290,10 +304,10 @@ async function* responseChunks(response, model, toolNames, signal, requestedTier
       if (completed) break;
     }
     parser.feed(decoder.decode());
-  } catch (error) { throw error instanceof LlmError ? error : interrupted(error?.cause ?? error); }
+  } catch (error) { throw error instanceof LlmError ? error : interrupted(error?.cause ?? error, error?.planStage ?? 'read'); }
   signal.throwIfAborted();
   if (failed) throw failed;
-  if (!completed) throw interrupted();
+  if (!completed) throw interrupted(undefined, 'early-end');
   // Deliver tool calls only after a successful terminal event and recheck the entire output first.
   const blocks = completedBlocks(completed, toolNames);
   const output = replayOutput(completed.output);
@@ -424,7 +438,7 @@ export class ChatGPTPlanAdapter extends LlmAdapter {
       } finally { response.settlePlan?.(replay); }
     } catch (error) {
       if (deadline?.aborted && requestSignal?.reason === deadline.reason) throw timedOut(receiving);
-      if (requestSignal?.aborted || options.signal?.aborted) throw interrupted();
+      if (requestSignal?.aborted || options.signal?.aborted) throw interrupted(undefined, 'cancel');
       if (error instanceof LlmError) {
         if (dispatchedSession) await this.session.recordFailure?.(accountId, dispatchedSession, error.code);
         throw error;

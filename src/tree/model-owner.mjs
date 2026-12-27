@@ -195,7 +195,15 @@ export class TreeModelOwner {
     const job = this.jobFor(options.sessionId); this.assertProjection(job, options); const position = nativePosition(session, job.role !== 'answer_review' && nativeModel(job.modelConfig));
     const invocation = this.jobs.repo.list('tree_invocations', i => i.jobId === job.id && i.nativeSessionId === session.id && i.stepStartSeq === position.stepStartSeq)[0];
     if (!invocation || invocation.state !== 'admitted' || invocation.requestHash !== requestHash(options)) fail('INVOCATION_GUARD', 'Request did not pass the exact tree step guard');
-    return { requestId: invocation.ledgerRequestId, metadata: { ...(job.trigger.repairEvidence ?? {}), owner: 'arcfold-dsh-tree-v3', sessionId: session.id, turn: position.turn, step: position.step, stepStartSeq: position.stepStartSeq, nativeThroughSeq: position.events.at(-1).seq, nativeRetry: position.retryCount, nativePrefixHash: digest(position.events), role: job.role, treeJobId: job.id, treeInvocationId: invocation.id, treeInputHash: job.inputHash, promptHash: job.promptHash, modelConfigHash: job.modelConfigHash, modelVersion: job.modelConfig.modelVersion, treePriceVersion: job.modelConfig.priceVersion, budgetScope: job.modelConfig.budgetScope, stage: job.modelConfig.stage } };
+    // Hashing a long session's whole log takes over a second, and this runs twice
+    // per request. Native requests never record the value, so compute it only if
+    // it is read; the metered transport still stores it with every request.
+    let prefixHash;
+    const prefix = () => prefixHash ??= digest(position.events);
+    const lazy = nativeModel(job.modelConfig);
+    const identity = { requestId: invocation.ledgerRequestId, metadata: { ...(job.trigger.repairEvidence ?? {}), owner: 'arcfold-dsh-tree-v3', sessionId: session.id, turn: position.turn, step: position.step, stepStartSeq: position.stepStartSeq, nativeThroughSeq: position.events.at(-1).seq, nativeRetry: position.retryCount, ...(lazy ? {} : { nativePrefixHash: prefix() }), role: job.role, treeJobId: job.id, treeInvocationId: invocation.id, treeInputHash: job.inputHash, promptHash: job.promptHash, modelConfigHash: job.modelConfigHash, modelVersion: job.modelConfig.modelVersion, treePriceVersion: job.modelConfig.priceVersion, budgetScope: job.modelConfig.budgetScope, stage: job.modelConfig.stage } };
+    if (lazy) Object.defineProperty(identity.metadata, 'nativePrefixHash', { enumerable: true, get: prefix });
+    return identity;
   }
   assertRequest(options) {
     const identity = this.identity(options), job = this.jobFor(options.sessionId);
@@ -243,9 +251,11 @@ export class TreeModelOwner {
       this.jobs.assertCurrent(job); return decision;
     });
   }
-  async readEvents(sessionId, ownedHandle) {
+  async readEvents(sessionId, ownedHandle, history) {
     const live = this.host.sessions.get(sessionId);
     if (live && live !== ownedHandle?.agent.session) fail('LIVE_SESSION', 'Cannot recover another live native owner');
+    const kept = history?.(sessionId);
+    if (kept?.length) return kept;
     let reader;
     try { reader = await this.host.sessionPersistence.open(sessionId, 'read'); }
     catch (e) { if (e?.name === 'SessionPersistenceNotFoundError') return null; throw e; }
@@ -402,14 +412,17 @@ export class TreeModelOwner {
       return this.jobs.transition(id, state, { error: { code: e.code ?? 'HOST_ERROR', message: e.message } });
     } finally { if (onAbort) signal.removeEventListener('abort', onAbort); if (deadline !== undefined) this.timers.clearTimeout(deadline); if (handle) await handle.dispose(); this.handles.delete(id); }
   }
-  async recover(allowed = () => true) {
+  // history: durable logs the caller has just read in this same recovery. Many
+  // unsettled jobs share one long conversation; without it each job read and
+  // decompressed that whole file again.
+  async recover(allowed = () => true, { history } = {}) {
     const results = [];
     const retired = this.jobs.repo.list('tree_jobs', j => j.role && !TERMINAL_JOBS.includes(j.status) && retiredJob(j));
     for (const job of retired) this.jobs.transition(job.id, 'stale', { error: { code: 'ROLE_RETIRED', message: 'This background job is no longer supported' } });
     for (const job of this.jobs.repo.list('tree_jobs', j => ['submitted', 'unknown', 'result_received', 'validated'].includes(j.status) && j.role && !retiredJob(j) && allowed(j))) {
       let events;
       try {
-        events = await this.readEvents(job.nativeSessionId);
+        events = await this.readEvents(job.nativeSessionId, undefined, history);
         results.push(this.consume(job.id, events));
       }
       catch (e) {

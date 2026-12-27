@@ -98,6 +98,10 @@ function feedback(s,t,scope,entry) {
   const goals=horizon?.goals.filter(g=>scope.nodeIds.includes(g.id)) ?? [];
   const availableSources=entry.access?.sources ?? current.sources.map(x=>x.id);
   const instructions={
+    ...(t.kind==='space' ? {
+      SOURCE_REQUIRED:'核对每项引用。改写用户明确表达的内容，须在新版本中引用旧版未用过的用户原件；没有新增依据时保留原意或撤回改写。',
+      USER_SOURCE_REQUIRED:'需要新增的用户本人原件，助手推断不能代替。缺少依据时保留原意或撤回改写。'
+    } : {}),
     'unseen-evidence':'有引用未在这次研究中取得。可回查原件，先核对再引用。',
     'missing-disposition':'有指定认识没有交代去向，包括每条旧问题的决定。',
     'question-disposition':'没有逐一交代旧问题的去向或理由。',

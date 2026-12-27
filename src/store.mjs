@@ -43,8 +43,10 @@ export function jsonClone(value) {
   return JSON.parse(JSON.stringify(value));
 }
 
-export function canonicalJson(value) {
-  const item = jsonClone(value);
+export function canonicalJson(value) { return sortedJson(jsonClone(value)); }
+
+/** canonicalJson for a value that jsonClone has already checked and copied. */
+export function sortedJson(item) {
   function sorted(value) {
     if (Array.isArray(value)) return value.map(sorted);
     if (value && typeof value === 'object')
